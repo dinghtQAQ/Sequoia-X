@@ -7,7 +7,8 @@
 ## 简介 | Introduction
 
 Sequoia-X V2 是面向 A 股市场的量化选股系统，基于现代 Python 工程化标准从零重构。
-系统以 OOP 架构、向量化计算和增量数据更新为核心设计原则，每日收盘后自动选股并推送至 Bark。
+系统提供历史数据回填、策略研究与每日条件计划。日常计划仅使用已通过验证的单策略版本，
+收盘后导入明确的行情及账户快照，冻结结果后可选择推送至 Bark。
 
 数据层使用 [baostock](http://baostock.com)（免费、无需注册、无限流）拉取历史及增量日 K 数据（后复权），
 存储于本地 SQLite，彻底规避东方财富反爬问题。
@@ -17,13 +18,15 @@ Sequoia-X V2 是面向 A 股市场的量化选股系统，基于现代 Python �
 ## 两种运行模式
 
 ```bash
-python main.py               # 日常模式：增量补数据 + 跑策略 + Bark 推送（2~3分钟）
+python main.py               # 日常模式：冻结计划；缺少输入或通过版本时明确报告原因
 python main.py --backfill     # 回填模式：全市场历史K线一次性灌入（约12分钟）
 ```
 
 ---
 
 ## 内置策略 | Strategies
+
+下列为可研究的策略实现；日常计划只消费独立验证通过的 MA/flag 完整单策略版本。
 
 | 策略 | 说明 |
 |---|---|
@@ -73,11 +76,8 @@ python main.py --backfill
 python main.py
 ```
 
-建议配合 crontab 每个交易日收盘后自动执行：
-
-```cron
-15 19 * * 1-5 cd /root/Sequoia-X && .venv/bin/python main.py >> log.txt 2>&1
-```
+正式生成条件计划须提供研究登记簿、完整通过报告、当日可审计行情与明确持仓/订单快照。
+运行参数、数据格式、历史版本和可选 Bark 通知见 [每日条件计划](docs/daily-plan.md)。
 
 ---
 

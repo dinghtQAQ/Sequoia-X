@@ -2,10 +2,14 @@
 
 import json
 from datetime import date
+from typing import TYPE_CHECKING
 
 import requests
 
 from sequoia_x.core.config import Settings
+
+if TYPE_CHECKING:
+    from sequoia_x.planning.models import FrozenPlan
 from sequoia_x.core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -78,7 +82,9 @@ class BarkNotifier:
         symbol_text = "\n".join(lines) if lines else "（无选股结果）"
         return {
             "title": f"Sequoia-X 选股播报 | {strategy_name}",
-            "body": f"日期：{today}\n策略：{strategy_name}\n选股数量：{len(symbols)}\n{symbol_text}",
+            "body": (
+                f"日期：{today}\n策略：{strategy_name}\n选股数量：{len(symbols)}\n{symbol_text}"
+            ),
             "group": group,
         }
 
@@ -99,8 +105,22 @@ class BarkNotifier:
         Raises:
             不抛出异常，HTTP 失败时记录 ERROR 日志。
         """
-        url = self.settings.get_webhook_url(webhook_key)
         payload = self._build_message(symbols, strategy_name, webhook_key)
+        self._post(payload, webhook_key)
+
+    def send_plan(self, frozen: "FrozenPlan") -> bool:
+        """只展示一份已冻结计划；不查询名称、行情或机器今天的日期。"""
+        from sequoia_x.planning.reporting import render_plan
+
+        payload = {
+            "title": f"Sequoia-X 每日条件计划 | {frozen.plan.request.signal_date}",
+            "body": render_plan(frozen),
+            "group": "daily-plan",
+        }
+        return self._post(payload, "daily-plan")
+
+    def _post(self, payload: dict, webhook_key: str) -> bool:
+        url = self.settings.get_webhook_url(webhook_key)
 
         try:
             resp = requests.post(
@@ -116,7 +136,9 @@ class BarkNotifier:
                     f"HTTP状态={resp.status_code} Bark响应={resp.text}"
                 )
             else:
-                logger.info(f"Bark 推送成功 [{webhook_key}]，共 {len(symbols)} 只股票")
+                logger.info(f"Bark 推送成功 [{webhook_key}]")
+                return True
 
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError) as exc:
             logger.error(f"Bark 推送请求异常 [{webhook_key}]：{exc}")
+        return False

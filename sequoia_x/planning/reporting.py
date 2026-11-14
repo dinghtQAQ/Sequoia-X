@@ -1,0 +1,96 @@
+"""报告和通知共用冻结内容，不读取机器当前日期或重新计算行情。"""
+
+from .models import FrozenPlan
+
+STATUS = {
+    "ready": "计划已生成",
+    "no_candidates": "无候选",
+    "data_unavailable": "缺数据/数据未就绪",
+    "no_approved_strategy": "无通过策略",
+}
+STATE = {
+    "candidate": "候选（条件待核实）",
+    "pending_entry": "待触发",
+    "holding": "持仓",
+    "pending_exit": "待退出",
+    "invalidated": "已失效/已拒绝",
+}
+
+
+def render_plan(frozen: FrozenPlan) -> str:
+    if frozen.plan_id != frozen.plan.plan_id:
+        raise ValueError("冻结计划内容指纹不符，不能展示或通知")
+    plan = frozen.plan
+    lines = [
+        f"Sequoia-X 每日条件计划 | {plan.request.signal_date}",
+        f"状态：{STATUS[plan.status]}",
+        f"计划：{frozen.plan_id} | 修订：{frozen.revision} | 父版本：{frozen.parent_id or '无'}",
+        f"修订依据：{plan.request.revision_reason}",
+        f"数据截止：{plan.request.data_cutoff.isoformat()}",
+        f"策略：{plan.strategy_version or '无通过版本'} | 单策略：{plan.strategy_family or '无'}",
+        f"研究来源：{plan.evidence_kind or '无'} | 报告：{plan.report_id or '无'}",
+        f"行情：{plan.market_snapshot_id or '缺失'} | 账户：{plan.account_snapshot_id or '缺失'}",
+        f"下一市场交易日：{plan.next_session or '未核实'}",
+        plan.ordering_basis,
+    ]
+    if plan.market_manifest:
+        lines.append(
+            f"行情来源：{plan.market_manifest.source}"
+            f" | 来源版本：{plan.market_manifest.source_version}"
+        )
+    if plan.account:
+        lines.append(
+            f"账户来源：{plan.account.source} | 账户证据类型：{plan.account.evidence_kind}"
+        )
+    if plan.report_file_sha256:
+        lines.append(f"原始研究报告 SHA256：{plan.report_file_sha256}")
+    lines.extend(f"原因：{reason}" for reason in plan.reasons)
+    for item in plan.items:
+        lines.extend(
+            [
+                "",
+                f"{item.display_order}. {item.symbol} [{STATE[item.state]}] ({item.kind})",
+                f"信号日：{item.signal_date} | 截止：{item.data_cutoff.isoformat()}"
+                f" | 版本：{item.strategy_version or '无'}",
+                f"冻结协议：{item.protocol_id or '无'} | 版本报告：{item.report_id or '无'}",
+                f"顺序依据：{item.ordering_basis} | 收益排序分数：NA",
+                f"原始收盘价：{item.raw_close if item.raw_close is not None else '未就绪'}"
+                f" | 行情日：{item.raw_close_date or '缺失'}",
+            ]
+        )
+        lines.extend(f"依据/拒绝理由：{reason}" for reason in item.reasons)
+        if item.market_state:
+            state = item.market_state
+            lines.append(
+                f"行情状态：{state.effective_date} | 上市={state.listed} | 停牌={state.suspended}"
+                f" | ST={state.is_st} | 板块={state.board}"
+            )
+        if item.features:
+            lines.append(
+                "信号特征：" + ", ".join(f"{name}={value:g}" for name, value in item.features)
+            )
+        if item.order:
+            order = item.order
+            lines.extend(
+                [
+                    f"条件：{order.side} | {order.trigger} | 申报日：{order.session or '待核实'}",
+                    f"申报价格范围：{order.minimum_price} ~ {order.maximum_price}"
+                    f" | 限价：{order.limit_price} | 规则来源：{order.rules_source or '未核实'}",
+                    f"请求数量：{order.requested_quantity}"
+                    f" | 条件可申报数量：{order.planned_quantity}"
+                    f" | 资金预算：{order.cash_budget:.2f}",
+                    f"有效期：{order.valid_until or '待核实'} 当日 | 实际成交价：无（未执行）",
+                ]
+            )
+            lines.extend(f"失效/执行限制：{reason}" for reason in order.invalidation)
+        if item.holding_sessions is not None:
+            lines.append(
+                f"已持有市场交易日：{item.holding_sessions}"
+                f" | 最早退出日：{item.exit_not_before or '待后续日历核实'}"
+            )
+        if item.exit_rule:
+            lines.append(f"退出规则：{item.exit_rule}")
+        if item.max_position_fraction is not None:
+            lines.append(f"单仓资金上限：{item.max_position_fraction:.2%}")
+    lines.extend(("", *plan.limitations))
+    return "\n".join(lines)

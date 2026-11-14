@@ -1,0 +1,229 @@
+"""每日计划的输入与冻结输出；价格是申报条件，不是成交承诺。"""
+
+from datetime import date, datetime
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+
+from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
+from sequoia_x.research.protocol import FrozenModel
+
+
+class PlanRequest(FrozenModel):
+    study_id: str
+    signal_date: date
+    data_cutoff: datetime
+    revision_reason: str = "日常计算"
+
+    @field_validator("data_cutoff")
+    @classmethod
+    def zoned(cls, value: datetime) -> datetime:
+        if value.utcoffset() is None:
+            raise ValueError("数据截止必须带时区")
+        return value
+
+
+class MarketSnapshot(FrozenModel):
+    snapshot: DatasetSnapshot
+    as_of: datetime
+    sync_failures: tuple[str, ...] = ()
+    next_session_rules: tuple[SecurityState, ...] = ()
+    rules_source: str | None = None
+
+    @field_validator("sync_failures")
+    @classmethod
+    def ordered_failures(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(set(values)))
+
+    @field_validator("next_session_rules")
+    @classmethod
+    def ordered_rules(cls, values: tuple[SecurityState, ...]) -> tuple[SecurityState, ...]:
+        return tuple(sorted(values, key=lambda rule: (rule.effective_date, rule.symbol)))
+
+    @field_validator("as_of")
+    @classmethod
+    def zoned(cls, value: datetime) -> datetime:
+        return PlanRequest.zoned(value)
+
+    @model_validator(mode="after")
+    def unique_rules(self) -> "MarketSnapshot":
+        keys = [(rule.symbol, rule.effective_date) for rule in self.next_session_rules]
+        if len(set(keys)) != len(keys):
+            raise ValueError("下一交易日的申报规则不能重复")
+        if self.next_session_rules and not self.rules_source:
+            raise ValueError("申报规则须提供可追踪来源")
+        return self
+
+    @property
+    def snapshot_id(self) -> str:
+        return "sha256:" + sha256(self.model_dump_json().encode()).hexdigest()
+
+
+class AccountPosition(FrozenModel):
+    position_id: str
+    symbol: str
+    strategy_version: str
+    signal_id: str
+    signal_date: date
+    acquired_on: date
+    quantity: int = Field(gt=0)
+    available_quantity: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def consistent(self) -> "AccountPosition":
+        if self.available_quantity > self.quantity or self.signal_date >= self.acquired_on:
+            raise ValueError("持仓可卖数量或信号/入场日期不一致")
+        return self
+
+
+class AccountOrder(FrozenModel):
+    order_id: str
+    symbol: str
+    strategy_version: str
+    signal_id: str
+    signal_date: date
+    side: Literal["buy", "sell"]
+    valid_on: date
+    quantity: int = Field(gt=0)
+    cash_budget: float | None = Field(default=None, ge=0)
+    status: Literal["pending", "cancelled", "filled", "expired"]
+
+    @model_validator(mode="after")
+    def dates(self) -> "AccountOrder":
+        if self.signal_date >= self.valid_on:
+            raise ValueError("订单有效日必须晚于收盘信号日")
+        return self
+
+
+class AccountSnapshot(FrozenModel):
+    account_id: str
+    source: str
+    evidence_kind: Literal["manual", "paper_trading", "real_fills"]
+    as_of: datetime
+    complete: bool = False
+    available_cash: float = Field(ge=0)
+    nav: float = Field(gt=0)
+    positions: tuple[AccountPosition, ...]
+    orders: tuple[AccountOrder, ...]
+
+    @field_validator("positions")
+    @classmethod
+    def ordered_positions(cls, values: tuple[AccountPosition, ...]) -> tuple[AccountPosition, ...]:
+        return tuple(sorted(values, key=lambda position: position.position_id))
+
+    @field_validator("orders")
+    @classmethod
+    def ordered_orders(cls, values: tuple[AccountOrder, ...]) -> tuple[AccountOrder, ...]:
+        return tuple(sorted(values, key=lambda order: order.order_id))
+
+    @field_validator("as_of")
+    @classmethod
+    def zoned(cls, value: datetime) -> datetime:
+        return PlanRequest.zoned(value)
+
+    @model_validator(mode="after")
+    def unique_records(self) -> "AccountSnapshot":
+        for records, name in ((self.positions, "position_id"), (self.orders, "order_id")):
+            values = [getattr(item, name) for item in records]
+            if len(set(values)) != len(values):
+                raise ValueError(f"账户快照 {name} 不能重复")
+        signal_ids = [position.signal_id for position in self.positions]
+        if len(set(signal_ids)) != len(signal_ids):
+            raise ValueError("同一信号的持仓须合并部分成交，不能重复导入")
+        return self
+
+    @property
+    def snapshot_id(self) -> str:
+        return "sha256:" + sha256(self.model_dump_json().encode()).hexdigest()
+
+
+class ConditionalOrder(FrozenModel):
+    side: Literal["buy", "sell"]
+    session: date | None
+    trigger: str
+    valid_until: date | None
+    minimum_price: float | None = None
+    maximum_price: float | None = None
+    limit_price: float | None = None
+    rules_source: str | None = None
+    rules: SecurityState | None = None
+    requested_quantity: int = Field(ge=0)
+    planned_quantity: int = Field(ge=0)
+    cash_budget: float = Field(default=0, ge=0)
+    actual_fill_price: None = None
+    invalidation: tuple[str, ...]
+
+
+class PlanItem(FrozenModel):
+    item_id: str
+    kind: Literal["candidate", "position", "order"]
+    symbol: str
+    signal_date: date
+    data_cutoff: datetime
+    strategy_version: str | None
+    protocol_id: str | None = None
+    experiment_id: str | None = None
+    report_id: str | None = None
+    execution_policy_id: str | None = None
+    display_order: int = Field(gt=0)
+    ordering_basis: str
+    ranking_score: None = None
+    state: Literal["candidate", "pending_entry", "holding", "pending_exit", "invalidated"]
+    reasons: tuple[str, ...]
+    signal_id: str | None = None
+    features: tuple[tuple[str, float], ...] = ()
+    raw_close: float | None = None
+    raw_close_date: date | None = None
+    market_state: SecurityState | None = None
+    order: ConditionalOrder | None = None
+    exit_rule: str | None = None
+    max_position_fraction: float | None = None
+    holding_sessions: int | None = None
+    exit_not_before: date | None = None
+
+
+class DailyPlan(FrozenModel):
+    schema_version: Literal[1] = 1
+    planner_version: Literal["daily-plan-v1"] = "daily-plan-v1"
+    planner_fingerprint: str
+    request: PlanRequest
+    status: Literal["ready", "no_candidates", "data_unavailable", "no_approved_strategy"]
+    reasons: tuple[str, ...]
+    strategy_version: str | None
+    strategy_family: Literal["ma", "flag"] | None
+    protocol_id: str | None
+    experiment_id: str | None
+    report_id: str | None
+    report_sha256: str | None
+    report_file_sha256: str | None
+    evidence_kind: str | None
+    research_fingerprint: str | None
+    execution_policy_id: str | None
+    selection_policy_id: str | None
+    market_snapshot_id: str | None
+    market_input_id: str | None
+    market_manifest: DatasetManifest | None
+    market_as_of: datetime | None
+    sync_failures: tuple[str, ...]
+    account: AccountSnapshot | None
+    account_snapshot_id: str | None
+    next_session: date | None
+    ordering_basis: str
+    items: tuple[PlanItem, ...]
+    limitations: tuple[str, ...] = (
+        "条件申报价格不等于实际成交价；本计划不提交订单。",
+        "未验证收益排序，展示顺序不代表收益优先级；不估计单股胜率或承诺收益。",
+        "单策略研究通过不代表 MA/flag 共享资金联合策略通过。",
+    )
+
+    @property
+    def plan_id(self) -> str:
+        return "sha256:" + sha256(self.model_dump_json().encode()).hexdigest()
+
+
+class FrozenPlan(FrozenModel):
+    plan_id: str
+    revision: int = Field(gt=0)
+    parent_id: str | None
+    plan: DailyPlan
