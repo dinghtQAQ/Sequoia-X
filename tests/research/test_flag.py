@@ -364,12 +364,11 @@ def test_selected_window_retains_episode_origin_but_has_no_prior_window_orders(
 
 @pytest.mark.parametrize(("state_changes", "execution_reason"), [
     ({}, None),
-    ({"is_st": True, "limit_up": 18.9, "limit_down": 17.1},
-     "risk_warning_rules_not_supported"),
+    ({"is_st": True, "limit_up": 18.9, "limit_down": 17.1}, None),
     ({"board": "UNVERIFIED_BOARD"}, "unsupported_or_unverified_board"),
     ({"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
      "unsupported_unbounded_price_limit"),
-], ids=["supported", "st", "unverified-board", "unbounded-limits"])
+], ids=["supported", "supported-st-exit", "unverified-board", "unbounded-limits"])
 def test_unsupported_held_flag_position_retains_pre_maturity_risk(
     tmp_path, protocol_data, state_changes: dict[str, object], execution_reason: str | None,
 ) -> None:

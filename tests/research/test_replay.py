@@ -815,3 +815,105 @@ def test_dividend_paid_at_day_end_cannot_fund_that_opening_exit_fee(protocol_dat
     completed = replay_trade(snapshot, frozen, signal, 100, numeric_policy)
     assert completed.exit_date == days[62]
     assert completed.daily[-1].cash == 99
+
+
+@pytest.mark.parametrize("limit_up,limit_down", [(10.5, 9.5), (11, 9)])
+def test_existing_sse_position_can_sell_after_becoming_risk_warning(limit_up, limit_down):
+    on = date(2026, 7, 10)
+    result = quote_open_fill(
+        bar(on, open=10, high=10.5, low=9.5, close=10),
+        state(on, is_st=True, limit_up=limit_up, limit_down=limit_down),
+        "sell", 100, 0, policy(), acquired_on=date(2026, 4, 13),
+    )
+
+    assert result.status == "filled"
+    assert result.submitted_quantity == result.quantity == 100
+    assert result.market_price == 10
+    assert result.price == 9.9
+    assert result.limit_price == limit_down
+    assert result.gross == 990
+    assert result.commission == 5
+    assert result.stamp_tax == 0.99
+    assert result.transfer_fee == 0.1
+    assert result.slippage_cost == 10
+    assert result.cash_delta == 983.91
+
+
+@pytest.mark.parametrize(
+    "bar_change,state_change,acquired,reason",
+    [
+        ({}, {}, None, "t_plus_one"),
+        ({}, {}, date(2026, 7, 10), "t_plus_one"),
+        ({"open": 9.5, "high": 9.5, "low": 9.5, "close": 9.5}, {},
+         date(2026, 4, 13), "open_at_limit_down"),
+        ({"volume": 0}, {}, date(2026, 4, 13), "invalid_execution_data"),
+        ({}, {"board": "STAR"}, date(2026, 4, 13), "unsupported_or_unverified_board"),
+        ({}, {"lot_size": 200}, date(2026, 4, 13), "unsupported_quantity_unit"),
+        ({}, {"limit_rule": "unknown"}, date(2026, 4, 13), "unknown_price_limit_rule"),
+        ({}, {"limit_down": None}, date(2026, 4, 13), "missing_price_limits"),
+        ({}, {"available_on": date(2026, 7, 13)},
+         date(2026, 4, 13), "state_not_yet_known"),
+        ({}, {"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
+         date(2026, 4, 13), "unsupported_unbounded_price_limit"),
+        ({"price_basis": "back_adjusted"}, {},
+         date(2026, 4, 13), "execution_requires_raw_price"),
+        ({"available_on": date(2026, 7, 13)}, {},
+         date(2026, 4, 13), "execution_bar_not_available_on_session"),
+        ({"high": 11}, {}, date(2026, 4, 13), "raw_prices_outside_verified_price_limits"),
+        ({"status": "suspended"}, {"suspended": True}, date(2026, 4, 13), "not_tradable"),
+        ({"open": 9.6, "high": 9.6, "low": 9.6, "close": 9.6}, {},
+         date(2026, 4, 13), "slipped_price_outside_observed_range"),
+    ],
+)
+def test_risk_warning_exit_keeps_normal_execution_restrictions(
+    bar_change, state_change, acquired, reason,
+):
+    on = date(2026, 7, 10)
+    values = dict(open=10, high=10.5, low=9.5, close=10)
+    values.update(bar_change)
+    known = dict(is_st=True, limit_up=10.5, limit_down=9.5)
+    known.update(state_change)
+    result = quote_open_fill(
+        bar(on, **values), state(on, **known), "sell", 100, 2000, policy(),
+        acquired_on=acquired,
+    )
+    assert result.status == "unfilled"
+    assert result.quantity == 0
+    assert result.cash_delta == 0
+    assert result.reason == reason
+
+
+@pytest.mark.parametrize("scenario,reason", [
+    ("missing_bar", "missing_bar_or_state"),
+    ("missing_state", "missing_bar_or_state"),
+    ("missing_fee", "missing_fee_schedule"),
+    ("exhausted_capacity", "insufficient_capacity_or_lot"),
+    ("cash_for_fee", "insufficient_cash_for_execution_costs"),
+])
+def test_risk_warning_exit_keeps_source_capacity_and_fee_requirements(scenario, reason):
+    on = date(2026, 7, 10)
+    market = None if scenario == "missing_bar" else bar(
+        on, open=10, high=10.5, low=9.5, close=10,
+    )
+    known = None if scenario == "missing_state" else state(
+        on, is_st=True, limit_up=10.5, limit_down=9.5,
+    )
+    execution = policy()
+    if scenario == "missing_fee":
+        execution = policy(fees=(FeeSchedule(
+            effective_from=date(2027, 1, 1), commission_rate=0.0003, min_commission=5,
+            stamp_tax_rate=0.001, transfer_fee_rate=0.0001,
+        ),))
+    elif scenario == "cash_for_fee":
+        execution = policy(fees=(FeeSchedule(
+            effective_from=date(2020, 1, 1), commission_rate=0, min_commission=2000,
+            stamp_tax_rate=0, transfer_fee_rate=0,
+        ),))
+    result = quote_open_fill(
+        market, known, "sell", 100, 0, execution, acquired_on=date(2026, 4, 13),
+        used_volume=1000 if scenario == "exhausted_capacity" else 0,
+    )
+    assert result.status == "unfilled"
+    assert result.quantity == 0
+    assert result.cash_delta == 0
+    assert result.reason == reason
