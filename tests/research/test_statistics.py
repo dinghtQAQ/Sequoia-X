@@ -408,7 +408,7 @@ def test_report_keeps_unsupported_pre_maturity_position_and_exit_risk(tmp_path, 
     )
     raw = sample.model_dump(mode="json")
     for state in raw["states"][7:]:
-        state.update(is_st=True, limit_up=10.5, limit_down=9.5)
+        state.update(board="UNVERIFIED_BOARD", limit_up=10.5, limit_down=9.5)
     sample = DatasetSnapshot.model_validate(raw)
     values = frozen.protocol.model_dump(mode="json")
     values.update(
@@ -454,7 +454,7 @@ def test_report_keeps_unsupported_pre_maturity_position_and_exit_risk(tmp_path, 
     assert report.candidate.closed_trades == 0
     assert report.candidate.net_win_rate is report.candidate.net_expectancy is None
     assert not candidate.execution_qualified
-    assert any("risk_warning_rules_not_supported" in gap for gap in report.diagnostic_gaps)
+    assert any("unsupported_or_unverified_board" in gap for gap in report.diagnostic_gaps)
     assert report.decision.status == "insufficient_evidence"
     assert report.b0_version is None
     saved = record_report(report, tmp_path / "pre-maturity-reports")
