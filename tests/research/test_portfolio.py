@@ -2,6 +2,7 @@
 
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -912,8 +913,6 @@ def test_pay_date_cash_cannot_pre_fund_auction_sale_fees(
 @pytest.mark.parametrize(
     "state_change,reason",
     [
-        ({"is_st": True, "limit_up": 10.5, "limit_down": 9.5},
-         "risk_warning_rules_not_supported"),
         ({"board": "UNKNOWN"}, "unsupported_or_unverified_board"),
         ({"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
          "unsupported_unbounded_price_limit"),
@@ -1076,3 +1075,61 @@ def test_exit_preview_shares_one_symbol_capacity_across_open_lots(
     assert result.execution_qualified is True
     assert len(result.orders) == len(result.fills) == 2
     assert all(fill.side == "buy" for fill in result.fills)
+
+
+@pytest.mark.parametrize("strategy", ["ma", "flag"])
+def test_position_becoming_st_keeps_maturity_exit_without_early_liquidation(
+    tmp_path: Path, protocol_data: dict, strategy: Literal["ma", "flag"],
+) -> None:
+    from sequoia_x.research.portfolio import PortfolioPolicy, run_portfolio
+    from sequoia_x.research.protocol import DateWindow
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=63, symbols=("600337",),
+        state_changes={
+            (index, "600337"): {"is_st": True, "limit_up": 10.5, "limit_down": 9.5}
+            for index in range(18, 63)
+        },
+    )
+    execution = _execution()
+    selection = PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
+    frozen = _frozen(
+        tmp_path, protocol_data, sample, execution, selection,
+        initial_capital=11000, max_position_fraction=1,
+    )
+    signals = (Signal(symbol="600337", signal_date=sample.calendar[0], strategy=strategy),)
+    benchmark = {day: 11000 for day in sample.calendar}
+
+    prefix = run_portfolio(
+        sample, frozen, execution, selection, signals=signals, benchmark=benchmark,
+        window=DateWindow(start=sample.calendar[0], end=sample.calendar[30]),
+    )
+    assert prefix.trades[0].status == "open"
+    assert prefix.trades[0].remaining_quantity == 1000
+    assert prefix.trades[0].net_pnl is None
+    assert prefix.daily_nav[-1].cash == 1000
+    assert prefix.daily_nav[-1].market_value == 10000
+    assert prefix.daily_nav[-1].nav == 11000
+    assert len(prefix.orders) == len(prefix.fills) == 1
+    assert prefix.fills[0].side == "buy"
+    assert prefix.metrics.unexitable_exposure == 0
+    assert prefix.execution_qualified
+
+    result = run_portfolio(
+        sample, frozen, execution, selection, signals=signals, benchmark=benchmark,
+    )
+    trade = result.trades[0]
+    assert trade.entry_date == sample.calendar[1]
+    assert trade.exit_date == sample.calendar[61]
+    assert trade.status == "closed"
+    assert trade.remaining_quantity == 0
+    assert trade.entry_cash == trade.exit_cash == 10000
+    assert trade.net_pnl == 0
+    assert result.daily_nav[-1].cash == result.daily_nav[-1].nav == 11000
+    assert result.daily_nav[-1].positions == ()
+    assert [(fill.side, fill.quantity) for fill in result.fills] == [("buy", 1000), ("sell", 1000)]
+    assert result.metrics.unexitable_exposure == 0
+    assert result.execution_qualified
+    assert result.evidence_kind == "synthetic"
+    assert result.data_qualified is False

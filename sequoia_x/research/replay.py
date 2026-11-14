@@ -128,7 +128,7 @@ def quote_open_fill(
         return reject("state_not_yet_known")
     if not state.listed or state.suspended:
         return reject("not_tradable")
-    if state.is_st:
+    if state.is_st and side == "buy":
         return reject("risk_warning_rules_not_supported")
     if state.board != "SSE_MAIN":
         return reject("unsupported_or_unverified_board")
