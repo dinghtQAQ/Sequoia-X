@@ -2,11 +2,13 @@
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from datetime import date as Date
+from functools import cached_property
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -160,16 +162,40 @@ class DatasetSnapshot(FrozenModel):
             )
         )
 
-    @property
+    @cached_property
     def snapshot_id(self) -> str:
         # 模型已规范记录顺序；不含读取时间、导出路径等易变信息。
         return "sha256:" + sha256(self.model_dump_json().encode()).hexdigest()
 
-    def bars_as_of(self, on: Date) -> tuple[DailyBar, ...]:
+    @cached_property
+    def _bars_by_symbol(self) -> dict[str, tuple[DailyBar, ...]]:
+        grouped: dict[str, list[DailyBar]] = {}
+        for bar in self.bars:
+            grouped.setdefault(bar.symbol, []).append(bar)
+        return {symbol: tuple(bars) for symbol, bars in grouped.items()}
+
+    @cached_property
+    def _states_by_symbol(self) -> dict[str, dict[Date, SecurityState]]:
+        grouped: dict[str, dict[Date, SecurityState]] = {}
+        for state in self.states:
+            grouped.setdefault(state.symbol, {})[state.effective_date] = state
+        return grouped
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False,
+    ) -> "DatasetSnapshot":
+        copied = super().model_copy(update=update, deep=deep)
+        # Pydantic copies cached_property values; updated snapshots need fresh derived values.
+        for name in ("snapshot_id", "_bars_by_symbol", "_states_by_symbol"):
+            if name in copied.__dict__:
+                object.__delattr__(copied, name)
+        return copied
+
+    def bars_as_of(self, on: Date, *, symbol: str | None = None) -> tuple[DailyBar, ...]:
         cutoff = min(on, self.manifest.end, self.manifest.as_of)
         return tuple(
             bar
-            for bar in self.bars
+            for bar in (self.bars if symbol is None else self._bars_by_symbol.get(symbol, ()))
             if bar.date <= cutoff
             and bar.available_on <= cutoff
             and (bar.indicator_available_on is None or bar.indicator_available_on <= cutoff)
@@ -178,16 +204,8 @@ class DatasetSnapshot(FrozenModel):
     def state_at(self, symbol: str, on: Date) -> SecurityState | None:
         if on > min(self.manifest.end, self.manifest.as_of):
             return None
-        return next(
-            (
-                state
-                for state in self.states
-                if state.symbol == symbol
-                and state.effective_date == on
-                and state.available_on <= on
-            ),
-            None,
-        )
+        state = self._states_by_symbol.get(symbol, {}).get(on)
+        return state if state is not None and state.available_on <= on else None
 
     def actions_as_of(self, on: Date) -> tuple[CorporateAction, ...]:
         return tuple(
@@ -223,6 +241,7 @@ def audit_dataset(snapshot: DatasetSnapshot) -> DatasetAudit:
         if not getattr(manifest, name):
             reasons.append(message)
     sessions = tuple(day for day in snapshot.calendar if day <= manifest.end)
+    session_set, symbol_set = set(sessions), set(manifest.symbols)
     bars = {(bar.symbol, bar.date): bar for bar in snapshot.bars_as_of(manifest.as_of)}
     counts = {name: 0 for name in ("trading", "suspended", "missing", "anomalous")}
     missing_states = missing_bars = zero_volume = 0
@@ -241,7 +260,7 @@ def audit_dataset(snapshot: DatasetSnapshot) -> DatasetAudit:
     scoped_bars = [bar for bar in snapshot.bars if bar.date <= manifest.end]
     for bar in scoped_bars:
         label = f"{bar.symbol}/{bar.date}"
-        if bar.symbol not in manifest.symbols or bar.date not in sessions:
+        if bar.symbol not in symbol_set or bar.date not in session_set:
             reasons.append(f"行情不在声明股票池或交易日历内：{label}")
         if bar.available_on > bar.date:
             reasons.append(f"行情未能在对应交易日可知：{label}")
@@ -321,7 +340,7 @@ def audit_dataset(snapshot: DatasetSnapshot) -> DatasetAudit:
         if event_day in seen_action_days:
             reasons.append(f"同日公司行动缺少独立事件及修订身份：{action.symbol}/{action.ex_date}")
         seen_action_days.add(event_day)
-        if action.symbol not in manifest.symbols:
+        if action.symbol not in symbol_set:
             reasons.append(f"公司行动不在声明股票池：{action.symbol}")
         if action.ex_date <= manifest.end and action.available_on > action.ex_date:
             reasons.append(f"公司行动未能在生效日可知：{action.symbol}/{action.ex_date}")

@@ -375,7 +375,7 @@ def mark_position(
         return PositionMark(value=0, price=None, as_of=session, status="current", reason=None)
     prices = [
         item
-        for item in snapshot.bars_as_of(session)
+        for item in snapshot.bars_as_of(session, symbol=symbol)
         if item.symbol == symbol
         and item.price_basis == "raw"
         and item.close is not None
@@ -444,55 +444,105 @@ class Signal(FrozenModel):
         ).hexdigest()
 
 
+_SIGNAL_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+
+
+def _signal_row(
+    snapshot: DatasetSnapshot, symbol: str, session: date, item: DailyBar | None, on: date,
+) -> tuple[object, ...] | Literal["reset", "skip"]:
+    state = snapshot.state_at(symbol, session)
+    if state is not None and (not state.listed or state.suspended):
+        return "skip"
+    if state is None or item is None or item.status in ("missing", "anomalous"):
+        return "reset"
+    if item.status == "suspended" or item.volume is None or item.volume <= 0:
+        return "skip"
+    if snapshot.manifest.indicator_price_basis == "point_in_time_adjusted":
+        prices = (
+            item.indicator_open, item.indicator_high, item.indicator_low, item.indicator_close,
+        )
+        if item.indicator_available_on is None or item.indicator_available_on > on:
+            return "reset"
+    else:
+        prices = (item.open, item.high, item.low, item.close)
+        if item.price_basis != "raw":
+            return "reset"
+    if any(value is None for value in prices):
+        return "reset"
+    return (session, *prices, item.volume)
+
+
 def signal_frame(snapshot: DatasetSnapshot, symbol: str, on: date) -> "pd.DataFrame":
     """当时已知的指标帧。缺失/异常切断预热；停牌与零量沿恢复版入库行为跳过。"""
-    columns = ["date", "open", "high", "low", "close", "volume"]
-    empty = pd.DataFrame(columns=columns)
+    empty = pd.DataFrame(columns=_SIGNAL_COLUMNS)
     if on not in snapshot.calendar or symbol not in snapshot.manifest.symbols:
         return empty
     if snapshot.manifest.indicator_price_basis == "unverified_adjusted":
         return empty
-    bars = {item.date: item for item in snapshot.bars_as_of(on) if item.symbol == symbol}
-    rows: list[dict[str, object]] = []
+    bars = {item.date: item for item in snapshot.bars_as_of(on, symbol=symbol)}
+    rows: list[tuple[object, ...]] = []
     for session in snapshot.calendar:
         if session > on:
             break
-        state = snapshot.state_at(symbol, session)
-        item = bars.get(session)
-        if state is not None and (not state.listed or state.suspended):
-            if session == on:
-                return empty
-            continue
-        if state is None or item is None or item.status in ("missing", "anomalous"):
+        row = _signal_row(snapshot, symbol, session, bars.get(session), on)
+        if row == "reset":
             rows = []
-            continue
-        if item.status == "suspended" or item.volume is None or item.volume <= 0:
-            if session == on:
-                return empty
-            continue
-        if snapshot.manifest.indicator_price_basis == "point_in_time_adjusted":
-            prices = (
-                item.indicator_open,
-                item.indicator_high,
-                item.indicator_low,
-                item.indicator_close,
-            )
-            known = item.indicator_available_on
-            if known is None or known > on:
-                rows = []
-                continue
-        else:
-            prices = (item.open, item.high, item.low, item.close)
-            if item.price_basis != "raw":
-                rows = []
-                continue
-        if any(value is None for value in prices):
-            rows = []
-            continue
-        rows.append(dict(zip(columns, (session, *prices, item.volume))))
-    if not rows or rows[-1]["date"] != on:
+        elif row != "skip":
+            rows.append(row)
+    if not rows or rows[-1][0] != on:
         return empty
-    return pd.DataFrame(rows, columns=columns)
+    return pd.DataFrame(rows, columns=_SIGNAL_COLUMNS)
+
+
+def signal_segments(
+    snapshot: DatasetSnapshot, symbol: str, through: date,
+) -> tuple[pd.DataFrame, ...] | None:
+    """逐证券构造当日可知的连续输入；延迟可知的数据须保留逐时点重放。"""
+    if snapshot.manifest.indicator_price_basis == "unverified_adjusted":
+        return ()
+    visible = snapshot.bars_as_of(through, symbol=symbol)
+    if any(
+        item.available_on > item.date
+        or (item.indicator_available_on is not None and item.indicator_available_on > item.date)
+        for item in visible
+    ):
+        return None
+    bars = {item.date: item for item in visible}
+    segments: list[pd.DataFrame] = []
+    rows: list[tuple[object, ...]] = []
+    for session in snapshot.calendar:
+        if session > through:
+            break
+        row = _signal_row(snapshot, symbol, session, bars.get(session), through)
+        if row == "reset":
+            if rows:
+                segments.append(pd.DataFrame(rows, columns=_SIGNAL_COLUMNS))
+                rows = []
+        elif row != "skip":
+            rows.append(row)
+    if rows:
+        segments.append(pd.DataFrame(rows, columns=_SIGNAL_COLUMNS))
+    return tuple(segments)
+
+
+def _ma_signals(frame: pd.DataFrame, symbol: str) -> list[Signal]:
+    if len(frame) < 21:
+        return []
+    close = pd.Series(frame["close"], dtype=float)
+    volume = pd.Series(frame["volume"], dtype=float)
+    ma5 = pd.Series(close.rolling(5).mean())
+    ma20 = pd.Series(close.rolling(20).mean())
+    vol_ma20 = pd.Series(volume.rolling(20).mean())
+    selected = (
+        (ma5.shift(1) < ma20.shift(1)) & (ma5 > ma20) & (volume > vol_ma20 * 1.5)
+    )
+    return [Signal(
+        symbol=symbol, signal_date=frame.loc[index, "date"], strategy="ma",
+        features={
+            "ma5": float(ma5.loc[index]), "ma20": float(ma20.loc[index]),
+            "vol_ma20": float(vol_ma20.loc[index]),
+        },
+    ) for index in frame.index[selected]]
 
 
 def replay_ma_signals(
@@ -500,40 +550,29 @@ def replay_ma_signals(
     *,
     through: date | None = None,
 ) -> tuple[Signal, ...]:
-    """严格复用恢复版 MA 条件；不排序、不将信号日收盘价当成交价。"""
+    """严格复用恢复版 MA 条件及日期/证券顺序；不将信号日收盘价当成交价。"""
     cutoff = min(through or snapshot.manifest.end, snapshot.manifest.end, snapshot.manifest.as_of)
     signals: list[Signal] = []
-    for session in snapshot.calendar:
-        if session > cutoff:
-            break
-        if session < snapshot.manifest.start:
-            continue
-        for symbol in snapshot.manifest.symbols:
-            frame = signal_frame(snapshot, symbol, session)
-            if len(frame) < 21:
-                continue
-            close = pd.Series(frame["close"], dtype=float)
-            volume = pd.Series(frame["volume"], dtype=float)
-            ma5 = pd.Series(close.rolling(5).mean())
-            ma20 = pd.Series(close.rolling(20).mean())
-            vol_ma20 = pd.Series(volume.rolling(20).mean())
-            if (
-                ma5.iloc[-2] < ma20.iloc[-2]
-                and ma5.iloc[-1] > ma20.iloc[-1]
-                and frame["volume"].iloc[-1] > vol_ma20.iloc[-1] * 1.5
-            ):
-                signals.append(
-                    Signal(
-                        symbol=symbol,
-                        signal_date=session,
-                        strategy="ma",
-                        features={
-                            "ma5": float(ma5.iloc[-1]),
-                            "ma20": float(ma20.iloc[-1]),
-                            "vol_ma20": float(vol_ma20.iloc[-1]),
-                        },
+    for symbol in snapshot.manifest.symbols:
+        segments = signal_segments(snapshot, symbol, cutoff)
+        if segments is None:
+            for session in snapshot.calendar:
+                if session > cutoff:
+                    break
+                if session >= snapshot.manifest.start:
+                    frame = signal_frame(snapshot, symbol, session)
+                    signals.extend(
+                        signal for signal in _ma_signals(frame, symbol)
+                        if signal.signal_date == session
                     )
+        else:
+            for frame in segments:
+                signals.extend(
+                    signal for signal in _ma_signals(frame, symbol)
+                    if signal.signal_date >= snapshot.manifest.start
                 )
+    symbol_order = {symbol: index for index, symbol in enumerate(snapshot.manifest.symbols)}
+    signals.sort(key=lambda signal: (signal.signal_date, symbol_order[signal.symbol]))
     return tuple(signals)
 
 

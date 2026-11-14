@@ -1,5 +1,6 @@
 """恢复版 flag 的时点观察、形态归属和公共组合账户接入。"""
 
+from collections import Counter
 from collections.abc import Mapping
 from datetime import date
 from math import isfinite
@@ -11,7 +12,7 @@ from pydantic import Field
 from .dataset import DatasetSnapshot, audit_dataset
 from .portfolio import PortfolioPolicy, PortfolioResult, run_portfolio
 from .protocol import DateWindow, FrozenModel, FrozenProtocol
-from .replay import ExecutionPolicy, Signal, signal_frame
+from .replay import ExecutionPolicy, Signal, signal_frame, signal_segments
 
 
 class FlagCondition(FrozenModel):
@@ -54,6 +55,16 @@ def observe_flag(frame: pd.DataFrame, *, on: date) -> FlagCondition:
     high10, low10 = float(tail10["high"].max()), float(tail10["low"].min())
     previous_volume = float(recent["volume"].iloc[-21:-1].mean())
     volume = float(recent["volume"].iloc[-1])
+    return _condition_from_features(
+        on, high40=high40, low40=low40, high10=high10, low10=low10,
+        previous_volume=previous_volume, volume=volume,
+    )
+
+
+def _condition_from_features(
+    on: date, *, high40: float, low40: float, high10: float, low10: float,
+    previous_volume: float, volume: float,
+) -> FlagCondition:
     features = {
         "high40": high40, "low40": low40, "high10": high10, "low10": low10,
         "previous_vol_ma20": previous_volume, "volume": volume,
@@ -71,6 +82,45 @@ def observe_flag(frame: pd.DataFrame, *, on: date) -> FlagCondition:
     return FlagCondition(
         date=on, status="formed" if formed else "not_formed", formed=formed, features=features
     )
+
+
+def _segment_conditions(frame: pd.DataFrame) -> dict[date, FlagCondition]:
+    numeric = pd.DataFrame(
+        frame[["high", "low", "volume"]].apply(pd.to_numeric, errors="coerce")
+    )
+    valid = pd.Series([
+        all(isfinite(value) and value > 0 for value in row) and row[0] >= row[1]
+        for row in numeric.to_numpy()
+    ]).rolling(40).sum()
+    valid = pd.Series(valid)
+    high, low = pd.Series(numeric["high"]), pd.Series(numeric["low"])
+    volume = pd.Series(numeric["volume"])
+    high40, low40 = pd.Series(high.rolling(40).max()), pd.Series(low.rolling(40).min())
+    high10, low10 = pd.Series(high.rolling(10).max()), pd.Series(low.rolling(10).min())
+    # The original public observer uses the arithmetic mean of precisely these 20 values.
+    previous_volume = pd.Series(volume.shift(1).rolling(20).apply(
+        lambda values: values.mean(), raw=True,
+    ))
+    conditions: dict[date, FlagCondition] = {}
+    for index, on in enumerate(frame["date"]):
+        if index < 39:
+            condition = FlagCondition(
+                date=on, status="warmup", formed=None, reasons=("不足40根有效行情",),
+            )
+        elif valid.iloc[index] != 40:
+            condition = FlagCondition(
+                date=on, status="data_unavailable", formed=None,
+                reasons=("最近40根行情存在无效价格、缺失或零成交量",),
+            )
+        else:
+            condition = _condition_from_features(
+                on, high40=float(high40.iloc[index]), low40=float(low40.iloc[index]),
+                high10=float(high10.iloc[index]), low10=float(low10.iloc[index]),
+                previous_volume=float(previous_volume.iloc[index]),
+                volume=float(volume.iloc[index]),
+            )
+        conditions[on] = condition
+    return conditions
 
 
 class FlagObservation(FlagCondition):
@@ -125,38 +175,55 @@ def replay_flag_signals(
     cutoff = min(through or end, end, snapshot.manifest.as_of)
     observations: list[FlagObservation] = []
     signals: list[Signal] = []
-    active: dict[str, tuple[str, date]] = {}
-    for session in snapshot.calendar:
-        if session > cutoff:
-            break
-        for symbol in snapshot.manifest.symbols:
-            condition = observe_flag(signal_frame(snapshot, symbol, session), on=session)
+    for symbol in snapshot.manifest.symbols:
+        segments = signal_segments(snapshot, symbol, cutoff)
+        conditions = {}
+        if segments is not None:
+            for frame in segments:
+                conditions.update(_segment_conditions(frame))
+        active: tuple[str, date] | None = None
+        for session in snapshot.calendar:
+            if session > cutoff:
+                break
+            if segments is None:
+                condition = observe_flag(signal_frame(snapshot, symbol, session), on=session)
+            elif session in conditions:
+                condition = conditions[session]
+            else:
+                condition = FlagCondition(
+                    date=session, status="data_unavailable", formed=None,
+                    reasons=("缺少当日有效行情",),
+                )
             first = False
             signal = None
             if condition.formed:
-                if symbol not in active:
-                    active[symbol] = (f"flag:{symbol}:{session.isoformat()}", session)
+                if active is None:
+                    active = (f"flag:{symbol}:{session.isoformat()}", session)
                     first = True
                 if session >= start:
                     signal = Signal(
                         symbol=symbol, signal_date=session, strategy="flag",
-                        features=condition.features, episode_id=active[symbol][0],
+                        features=condition.features, episode_id=active[0],
                     )
                     signals.append(signal)
             elif condition.formed is False:
-                active.pop(symbol, None)
-            episode = active.get(symbol)
+                active = None
             observations.append(FlagObservation(
                 **condition.model_dump(), symbol=symbol,
                 in_research_window=session >= start,
-                episode_id=episode[0] if episode else None,
-                episode_start_date=episode[1] if episode else None,
+                episode_id=active[0] if active else None,
+                episode_start_date=active[1] if active else None,
                 is_episode_start=first, signal_id=signal.signal_id if signal else None,
             ))
+    symbol_order = {symbol: index for index, symbol in enumerate(snapshot.manifest.symbols)}
+    observations.sort(key=lambda item: (item.date, symbol_order[item.symbol]))
+    signals.sort(key=lambda item: (item.signal_date, symbol_order[item.symbol]))
 
     in_window = [item for item in observations if item.in_research_window]
     formed = [item for item in in_window if item.formed]
     days = sorted({item.date for item in in_window})
+    formed_by_date = Counter(item.date for item in formed)
+    starts_by_date = Counter(item.date for item in formed if item.is_episode_start)
     audit = audit_dataset(snapshot)
     coverage = FlagCoverage(
         total_observations=len(observations),
@@ -172,8 +239,8 @@ def replay_flag_signals(
         unavailable_observations=sum(item.status == "data_unavailable" for item in in_window),
         candidates_by_date=tuple(FlagCandidateDay(
             date=day,
-            formed_candidates=sum(item.date == day for item in formed),
-            episode_starts=sum(item.date == day and item.is_episode_start for item in formed),
+            formed_candidates=formed_by_date[day],
+            episode_starts=starts_by_date[day],
         ) for day in days),
     )
     return FlagReplay(
