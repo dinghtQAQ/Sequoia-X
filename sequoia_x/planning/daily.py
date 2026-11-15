@@ -4,7 +4,7 @@ import random
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from decimal import ROUND_DOWN, Decimal
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -22,6 +22,7 @@ from sequoia_x.research.replay import (
 )
 from sequoia_x.research.statistics import BaselineReport
 
+from .allocation import EntryAllocator
 from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_strategy
 from .models import (
     AccountSnapshot,
@@ -56,6 +57,7 @@ def planner_fingerprint() -> str:
             (root / name).read_bytes()
             for name in (
                 "models.py",
+                "allocation.py",
                 "approval.py",
                 "daily.py",
                 "reporting.py",
@@ -473,8 +475,6 @@ def generate_plan(
     candidates.extend(
         sorted(symbol for symbol, observation in observations.items() if not observation.signal)
     )
-    selected = 0
-    available_cash = Decimal(str(account.available_cash if account else 0))
     occupied = {position.symbol for position in positions}
     occupied.update(order.symbol for order in pending if order.side == "buy")
     symbol_budgets: dict[str, Decimal] = defaultdict(Decimal)
@@ -485,6 +485,20 @@ def generate_plan(
     for order in pending:
         if order.side == "buy" and order.cash_budget is not None:
             symbol_budgets[order.symbol] += Decimal(str(order.cash_budget))
+    allocator = (
+        EntryAllocator(
+            trading,
+            selection.daily_entry_slots,
+            nav=account.nav,
+            available_cash=account.available_cash,
+            occupied=occupied,
+            recorded_signals={position.signal_id for position in positions}
+            | {order.signal_id for order in orders},
+            symbol_budgets=symbol_budgets,
+        )
+        if trading and selection and account
+        else None
+    )
     signals_found = 0
     for symbol in candidates:
         signal = observations[symbol].signal
@@ -494,65 +508,30 @@ def generate_plan(
         if signal:
             signals_found += 1
             rejected = (*data_reasons, *capital_reasons, *approval_reasons) if blocked else ()
-            if not rejected and approved and trading and selection and market and account:
-                if symbol in occupied and trading.repeat_signal_policy == "ignore_while_open":
-                    rejected = ("已有持仓或待触发订单，忽略重复信号",)
-                elif any(position.signal_id == signal.signal_id for position in positions) or any(
-                    order.signal_id == signal.signal_id for order in orders
-                ):
-                    rejected = ("账户已记录该信号，不重复生成计划",)
-                elif selected >= selection.daily_entry_slots:
-                    rejected = ("达到冻结的每日入场名额上限",)
-                elif symbol not in occupied and len(occupied) >= trading.max_positions:
-                    rejected = ("达到冻结的同时持仓证券上限；不预用明日卖出名额",)
+            if not rejected and approved and allocator and market:
+                bar = bars.get(symbol)
+                allocation = allocator.propose(symbol, signal.signal_id, bar.close if bar else None)
+                if allocation.reasons:
+                    rejected = allocation.reasons
                 else:
-                    bar = bars.get(symbol)
-                    close = bar.close if bar else None
-                    budget = min(
-                        available_cash,
-                        max(
-                            Decimal(0),
-                            Decimal(str(account.nav)) * Decimal(str(trading.max_position_fraction))
-                            - symbol_budgets[symbol],
-                        ),
+                    condition, reasons = _condition(
+                        market,
+                        approved.execution,
+                        symbol=symbol,
+                        side="buy",
+                        session=next_session,
+                        quantity=allocation.quantity,
+                        budget=float(allocation.cash_budget),
                     )
-                    quantity = (
-                        int(
-                            (
-                                Decimal(str(account.nav))
-                                * Decimal(str(trading.max_position_fraction))
-                                / Decimal(str(close))
-                                / 100
-                            ).to_integral_value(rounding=ROUND_DOWN)
-                        )
-                        * 100
-                        if close
-                        else 0
-                    )
-                    if budget <= 0 or quantity <= 0:
-                        rejected = ("资金预算或单仓上限不足一个申报单位",)
+                    if condition.planned_quantity:
+                        state = "pending_entry"
+                    elif condition.rules is None:
+                        state = "candidate"
                     else:
-                        condition, reasons = _condition(
-                            market,
-                            approved.execution,
-                            symbol=symbol,
-                            side="buy",
-                            session=next_session,
-                            quantity=quantity,
-                            budget=float(budget),
-                        )
-                        if condition.planned_quantity:
-                            state = "pending_entry"
-                        elif condition.rules is None:
-                            state = "candidate"
-                        else:
-                            rejected = reasons
-                        if not rejected:
-                            rejected = reasons
-                            selected += 1
-                            available_cash -= budget
-                            symbol_budgets[symbol] += budget
-                            occupied.add(symbol)
+                        rejected = reasons
+                    if not rejected:
+                        rejected = reasons
+                        allocator.reserve(symbol, allocation)
         items.append(
             item(
                 item_id=signal.signal_id if signal else f"screen:{on}:{symbol}",
