@@ -63,6 +63,13 @@ def ref(path: Path) -> dict:
     return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
+def verify_ref(expected: dict, path: Path | None = None) -> dict:
+    actual = ref(path or Path(expected["path"]))
+    if actual["sha256"] != expected["sha256"] or actual["bytes"] != expected["bytes"]:
+        raise ValueError(f"Frozen input SHA256 mismatch: {actual['path']}")
+    return actual
+
+
 def write(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf8") as stream:
@@ -447,8 +454,27 @@ def replay(out: Path) -> None:
 
 
 def statistics(out: Path) -> None:
+    binding = json.loads((out / "source-binding.json").read_text())
+    plan_ref = next(
+        item for item in binding["files"] if Path(item["path"]).name == "evaluation-plan.json"
+    )
+    verified = [verify_ref(plan_ref, out / "evaluation-plan.json")]
     config = json.loads((out / "evaluation-plan.json").read_text())
     rows = json.loads((out / "replay-results.json").read_text())
+    for row in rows:
+        verified.extend(
+            verify_ref(row[field]) for field in ("candidate_account", "baseline_account")
+        )
+    write(
+        out / "statistics-input-binding.json",
+        {
+            "verified_inputs": verified,
+            "replay_source_binding": ref(out / "source-binding.json"),
+            "replay_results": ref(out / "replay-results.json"),
+            "statistics_runner": ref(Path(__file__)),
+            "statistics_engine": ref(ROOT / "sequoia_x/research/statistics.py"),
+        },
+    )
     summaries = []
     for row in rows:
         candidate = PortfolioResult.model_validate_json(
@@ -457,6 +483,8 @@ def statistics(out: Path) -> None:
         baseline = PortfolioResult.model_validate_json(
             Path(row["baseline_account"]["path"]).read_text()
         )
+        if points(candidate) != row["candidate"] or points(baseline) != row["baseline"]:
+            raise ValueError("Replay point estimates and statistical accounts differ")
         calendar = tuple(day.date for day in baseline.daily_nav)
         assert calendar == tuple(day.date for day in candidate.daily_nav)
         for block_sessions in config["statistics"]["block_sessions"]:
