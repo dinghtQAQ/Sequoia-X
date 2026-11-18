@@ -540,12 +540,7 @@ class _SharedAccount:
             self.day_costs += _amount(adjustment.withholding_tax)
             # 没有可靠除权后价格时，只能沿用明确标为不可靠的总市场价值。
             # 净应收与税从旧股票总值移出，不能让缺价凭空增加净值。
-            lot.last_market_value = max(
-                Decimal(0),
-                lot.last_market_value
-                - _amount(adjustment.distribution_accrual)
-                - _amount(adjustment.withholding_tax),
-            )
+            lot.last_market_value = adjustment.carry_market_value(lot.last_market_value)
             if adjustment.events or adjustment.reasons:
                 self.action_events.append(
                     PortfolioCorporateAction(

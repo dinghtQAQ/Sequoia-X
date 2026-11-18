@@ -9,7 +9,7 @@ import pytest
 
 from sequoia_x.planning.daily import generate_plan
 from sequoia_x.planning.models import AccountSnapshot, MarketSnapshot, PlanRequest
-from sequoia_x.research.dataset import DatasetSnapshot
+from sequoia_x.research.dataset import CorporateAction, DatasetSnapshot
 from sequoia_x.research.registry import ResearchRegistry
 
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -474,7 +474,7 @@ def test_next_session_rules_and_current_cash_resolve_the_frozen_candidates(
     market = market_for()
     b_rule = market.next_session_rules[1]
     close_market = market.model_copy(update={"next_session_rules": (b_rule,)})
-    closing_account = account_for()
+    closing_account = account_for(available_cash=40000)
     close = generate_plan(
         registry, request_for(), market=close_market, account=closing_account, report=report
     )
@@ -505,7 +505,7 @@ def test_next_session_rules_and_current_cash_resolve_the_frozen_candidates(
     a, b = revised.items
     assert a.state == "invalidated" and a.order.planned_quantity == 0
     assert b.state == "pending_entry" and b.order.planned_quantity == 500
-    assert b.order.cash_budget == 30000 and b.order.close_reserved_cash == 30000
+    assert b.order.cash_budget == 30000 and b.order.close_reserved_cash == 10000
     assert b.order.submission_reserved_cash == 8801
     second = store.freeze(revised)
     assert second.parent_id == first.plan_id and revised.request.signal_date == ON
@@ -522,6 +522,55 @@ def test_next_session_rules_and_current_cash_resolve_the_frozen_candidates(
     )
     assert rejected.status == "data_unavailable"
     assert all(item.order is None for item in rejected.items)
+
+
+@pytest.mark.parametrize("is_st", [False, True])
+def test_unaffected_candidate_does_not_wait_for_earlier_rules(approved_example, is_st):
+    registry, report = approved_example
+    market = market_for()
+    known_rule = market.next_session_rules[1].model_copy(update={"is_st": is_st})
+    market = market.model_copy(update={"next_session_rules": (known_rule,)})
+    plan = generate_plan(
+        registry, request_for(), market=market, account=account_for(), report=report
+    )
+    first, second = plan.items
+    assert first.state == "candidate"
+    if is_st:
+        assert second.state == "invalidated" and second.order.planned_quantity == 0
+        assert "风险警示" in second.reasons[0]
+    else:
+        assert second.state == "pending_entry" and second.order.planned_quantity == 1700
+
+
+def test_pre_open_split_preserves_holding_value_for_account_checks(approved_example):
+    registry, report = approved_example
+    market = market_for(symbols=("600001", "600003"))
+    session = ON + timedelta(days=1)
+    cutoff = datetime.combine(session, datetime.min.time(), ZONE).replace(hour=9)
+    split = CorporateAction(symbol="600003", ex_date=session, available_on=ON, share_multiplier=2)
+    market = market.model_copy(
+        update={"snapshot": market.snapshot.model_copy(update={"actions": (split,)})}
+    )
+    position = position_for(market, quantity=1000, held_sessions=59) | {"symbol": "600003"}
+    closing = account_for(available_cash=84000, positions=(position,))
+    current = account_for(
+        as_of=cutoff,
+        available_cash=84000,
+        positions=(position | {"quantity": 2000, "available_quantity": 2000},),
+    )
+    plan = generate_plan(
+        registry,
+        request_for().model_copy(update={"data_cutoff": cutoff}),
+        market=market,
+        account=closing,
+        submission_account=current,
+        report=report,
+    )
+    assert plan.status == "ready", plan.reasons
+    entry = next(
+        item for item in plan.items if item.kind == "candidate" and item.symbol == "600001"
+    )
+    assert entry.state == "pending_entry" and entry.order.planned_quantity == 1700
 
 
 def position_for(market, *, held_sessions=60, version="ma-v1", quantity=100, **changes):

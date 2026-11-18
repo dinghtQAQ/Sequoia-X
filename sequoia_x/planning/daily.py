@@ -22,6 +22,7 @@ from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import (
     ExecutionPolicy,
     Signal,
+    apply_corporate_actions,
     quote_open_fill,
     replay_ma_signals,
     signal_frame,
@@ -54,6 +55,7 @@ ENTRY_REJECTION = {
     "repeat_signal_already_recorded": "账户已记录该信号，不重复生成计划",
     "daily_entry_slots": "达到冻结的每日入场名额上限",
     "allocation_below_lot": "单仓上限不足一个申报单位",
+    "risk_warning_rules_not_supported": "申报日为风险警示证券，当前规则不申报",
     "insufficient_cash_at_limit_or_lot": "资金预算或单仓上限不足一个申报单位（含费用）",
     "max_positions_pre_auction": "达到冻结的同时持仓证券上限；未使用同批卖出的名额",
     "awaiting_session_rules": "待核实申报日原始价格边界与申报规则",
@@ -139,14 +141,13 @@ def _market_time_reasons(request: PlanRequest, market: MarketSnapshot | None) ->
     return reasons
 
 
-def _input_reasons(
+def _market_input_reasons(
     request: PlanRequest,
     market: MarketSnapshot | None,
-    account: AccountSnapshot | None,
     approved: ApprovedStrategy | None,
 ) -> list[str]:
     on = request.signal_date
-    reasons = _market_time_reasons(request, market)
+    reasons = []
     if market:
         snapshot = market.snapshot
         if market.sync_failures:
@@ -163,8 +164,52 @@ def _input_reasons(
         )
         if any(symbol not in known for symbol in supplied_symbols):
             reasons.append("行情、状态或公司行动包含声明股票池外的证券")
-    reasons.extend(_account_input_reasons(request, market, account, on))
     return reasons
+
+
+def _position_values(
+    market: MarketSnapshot | None,
+    account: AccountSnapshot | None,
+    on: date,
+    *,
+    session: date | None = None,
+    closing_account: AccountSnapshot | None = None,
+) -> tuple[dict[str, Decimal], list[str]]:
+    if not market or not account or not account.positions:
+        return {}, []
+    snapshot = market.snapshot
+    closes = {
+        bar.symbol: Decimal(str(bar.close))
+        for bar in snapshot.bars_as_of(on)
+        if bar.date == on
+        and bar.price_basis == "raw"
+        and bar.status == "trading"
+        and bar.close is not None
+    }
+    before = (
+        {(position.symbol, position.signal_id): position for position in closing_account.positions}
+        if closing_account
+        else {}
+    )
+    ex_symbols = {action.symbol for action in snapshot.actions if action.ex_date == session}
+    values: dict[str, Decimal] = defaultdict(Decimal)
+    reasons = []
+    for position in account.positions:
+        symbol = position.symbol
+        price = closes.get(symbol, Decimal(0))
+        if session and symbol in ex_symbols:
+            prior = before.get((symbol, position.signal_id))
+            if prior:
+                adjusted = apply_corporate_actions(snapshot, symbol, session, prior.quantity)
+                if adjusted.quantity == position.quantity and not adjusted.reasons:
+                    values[symbol] += adjusted.carry_market_value(
+                        cash_amount(price * prior.quantity)
+                    )
+                    continue
+            reasons.append(f"{symbol}：申报前持仓与已核实的除权除息记录不符")
+            continue
+        values[symbol] += cash_amount(price * position.quantity)
+    return dict(values), reasons
 
 
 def _account_input_reasons(
@@ -172,6 +217,7 @@ def _account_input_reasons(
     market: MarketSnapshot | None,
     account: AccountSnapshot | None,
     account_date: date,
+    known_values: dict[str, Decimal],
 ) -> list[str]:
     on = request.signal_date
     close = datetime.combine(on, time(15), MARKET_ZONE)
@@ -206,21 +252,11 @@ def _account_input_reasons(
                 for position in account.positions
             ):
                 reasons.append("行情未覆盖现有持仓")
-            closes = {
-                bar.symbol: bar.close
-                for bar in market.snapshot.bars_as_of(on)
-                if bar.date == on
-                and bar.price_basis == "raw"
-                and bar.status == "trading"
-                and bar.close is not None
-            }
-            marked = sum(
-                position.quantity * closes[position.symbol]
-                for position in account.positions
-                if position.symbol in closes
-            )
-            if account.available_cash + marked > account.nav + 0.01:
-                reasons.append("账户可用现金与当日持仓市值超过声明净值，须核对快照")
+            marked = sum(known_values.values(), Decimal(0))
+            if cash_amount(account.available_cash) + marked > cash_amount(account.nav) + Decimal(
+                "0.01"
+            ):
+                reasons.append("账户可用现金与已知持仓市值超过声明净值，须核对快照")
     return reasons
 
 
@@ -339,6 +375,7 @@ def _entry_conditions(
     on: date,
     session: date | None,
     submission_account: AccountSnapshot | None,
+    position_values: dict[str, Decimal],
 ) -> dict[str, EntryCondition]:
     trading = approved.frozen.protocol.trading
     snapshot = market.snapshot
@@ -377,11 +414,7 @@ def _entry_conditions(
                 rejected[key] = "repeat_signal_while_open"
             elif entry.symbol in pending_symbols:
                 rejected[key] = "repeat_signal_pending_entry"
-    values: dict[str, Decimal] = defaultdict(Decimal)
-    for position in current.positions:
-        bar = bars.get(position.symbol)
-        value = cash_amount(Decimal(str(bar.close)) * position.quantity) if bar and bar.close else 0
-        values[position.symbol] += value
+    values: dict[str, Decimal] = defaultdict(Decimal, position_values)
     for order in active_buys:
         values[order.symbol] += cash_amount(order.cash_budget or 0)
     rules = _next_session_rules(market, session)
@@ -479,13 +512,25 @@ def generate_plan(
             submission_account.model_dump_json()
         )
     approved, approval_reasons = resolve_strategy(registry, request, report)
-    data_reasons = [*input_errors, *_input_reasons(request, market, account, approved)]
     on = request.signal_date
     next_session = _next_market_session(market, on)
+    clock_reasons = _market_time_reasons(request, market)
+    position_values, _ = _position_values(market, account, on)
+    data_reasons = [
+        *input_errors,
+        *clock_reasons,
+        *_market_input_reasons(request, market, approved),
+        *_account_input_reasons(request, market, account, on, position_values),
+    ]
     if next_session and _pre_open_cutoff(request, next_session):
+        position_values, value_reasons = _position_values(
+            market, submission_account, on, session=next_session, closing_account=account
+        )
+        account_reasons = _account_input_reasons(
+            request, market, submission_account, next_session, position_values
+        )
         data_reasons.extend(
-            "申报前账户：" + reason
-            for reason in _account_input_reasons(request, market, submission_account, next_session)
+            "申报前账户：" + reason for reason in (*value_reasons, *account_reasons)
         )
         if account and submission_account and account.account_id != submission_account.account_id:
             data_reasons.append("收盘账户与申报前账户的账户标识不一致")
@@ -507,7 +552,6 @@ def generate_plan(
     parts = _split_snapshot(market.snapshot) if market else {}
     bars: dict[str, DailyBar] = {}
     observations: dict[str, Observation] = {}
-    clock_reasons = _market_time_reasons(request, market)
     for symbol, part in parts.items():
         audit = audit_dataset(part)
         data_reasons.extend(f"{symbol}：{reason}" for reason in audit.reasons)
@@ -655,7 +699,15 @@ def generate_plan(
     )
     entry_conditions = (
         _entry_conditions(
-            signals, market, account, approved, bars, on, next_session, submission_account
+            signals,
+            market,
+            account,
+            approved,
+            bars,
+            on,
+            next_session,
+            submission_account,
+            position_values,
         )
         if not blocked and approved and market and account
         else {}

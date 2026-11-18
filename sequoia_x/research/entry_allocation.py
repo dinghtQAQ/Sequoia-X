@@ -107,7 +107,7 @@ def prepare_entry_submissions(
     cap = cash_amount(nav * Decimal(str(trading.max_position_fraction)))
     values = dict(symbol_values)
     submissions: dict[str, EntrySubmission] = {}
-    waiting = False
+    uncertain_symbols: set[str] = set()
     for key, entry in requests.items():
         symbol = entry.symbol
         state = states.get(symbol)
@@ -118,16 +118,30 @@ def prepare_entry_submissions(
             submissions[key] = EntrySubmission(reason=reason)
             free_cash += entry.reserved_cash
             continue
-        if waiting:
-            submissions[key] = EntrySubmission(reason="awaiting_prior_entry_rules")
-            continue
         value = values.get(symbol, Decimal(0))
-        budget = min(entry.reserved_cash + free_cash, entry.budget, max(Decimal(0), cap - value))
+        allocation = min(entry.budget, max(Decimal(0), cap - value))
+        budget = min(entry.reserved_cash + free_cash, allocation)
         # 只传入申报规则；整批确认前不读开盘价、成交量或任何成交结果。
-        quote = quote_open_fill(None, state, "buy", entry.quantity, float(budget), execution)
+        quote_cash = allocation if uncertain_symbols else budget
+        quote = quote_open_fill(None, state, "buy", entry.quantity, float(quote_cash), execution)
+        if uncertain_symbols and (quote.submitted_quantity or needs_session_rules(quote)):
+            # 已有收盘预留不能被前序使用。预留和名额都充足时，这笔仍可确定。
+            has_slot = (
+                symbol in values or len(values.keys() | uncertain_symbols) < trading.max_positions
+            )
+            if (
+                not quote.submitted_quantity
+                or symbol in uncertain_symbols
+                or not has_slot
+                or cash_amount(quote.reserved_cash) > entry.reserved_cash
+            ):
+                submissions[key] = EntrySubmission(reason="awaiting_prior_entry_rules")
+                if allocation > 0:
+                    uncertain_symbols.add(symbol)
+                continue
         if await_rules and budget > 0 and needs_session_rules(quote):
             submissions[key] = EntrySubmission(reason="awaiting_session_rules")
-            waiting = True
+            uncertain_symbols.add(symbol)
             continue
         reserved = cash_amount(quote.reserved_cash)
         free_cash += entry.reserved_cash - reserved

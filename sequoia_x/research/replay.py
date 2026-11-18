@@ -278,6 +278,15 @@ class ActionAdjustment(FrozenModel):
     events: tuple[str, ...]
     reasons: tuple[str, ...]
 
+    def carry_market_value(self, previous_value: Decimal) -> Decimal:
+        """在取得除权后价格前保留股票总值，并移出分红应收和税。"""
+        return max(
+            Decimal(0),
+            previous_value
+            - _money(_decimal(self.distribution_accrual))
+            - _money(_decimal(self.withholding_tax)),
+        )
+
 
 def apply_corporate_actions(
     snapshot: "DatasetSnapshot",

@@ -266,6 +266,7 @@ def replay(out: Path) -> bool:
         Path(__file__),
         ROOT / "sequoia_x/research/entry_allocation.py",
         ROOT / "sequoia_x/research/portfolio.py",
+        ROOT / "sequoia_x/research/replay.py",
         ROOT / "sequoia_x/planning/daily.py",
     )
     write(
@@ -357,6 +358,10 @@ def replay(out: Path) -> bool:
 
 
 def statistics(out: Path) -> None:
+    if not (out / "evaluation-plan.json").is_file() or not (out / "replay-results.json").is_file():
+        raise ValueError(
+            "Statistics requires the original frozen evaluation plan and replay results"
+        )
     binding = json.loads((out / "source-binding.json").read_text())
     plan_ref = next(
         item for item in binding["files"] if Path(item["path"]).name == "evaluation-plan.json"
@@ -441,7 +446,12 @@ def statistics(out: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--phase", choices=("replay", "statistics"), required=True)
+    parser.add_argument(
+        "--phase",
+        choices=("replay", "statistics"),
+        required=True,
+        help="replay checks B0 parity; statistics reads the original frozen comparison inputs",
+    )
     args = parser.parse_args()
     if args.phase == "replay":
         if not replay(args.out):
