@@ -108,6 +108,7 @@ def prepare_entry_submissions(
     values = dict(symbol_values)
     submissions: dict[str, EntrySubmission] = {}
     uncertain_symbols: set[str] = set()
+    guaranteed_cash = free_cash
     for key, entry in requests.items():
         symbol = entry.symbol
         state = states.get(symbol)
@@ -117,35 +118,37 @@ def prepare_entry_submissions(
         if reason is not None:
             submissions[key] = EntrySubmission(reason=reason)
             free_cash += entry.reserved_cash
+            guaranteed_cash += entry.reserved_cash
             continue
         value = values.get(symbol, Decimal(0))
         allocation = min(entry.budget, max(Decimal(0), cap - value))
         budget = min(entry.reserved_cash + free_cash, allocation)
         # 只传入申报规则；整批确认前不读开盘价、成交量或任何成交结果。
-        quote_cash = allocation if uncertain_symbols else budget
-        quote = quote_open_fill(None, state, "buy", entry.quantity, float(quote_cash), execution)
-        if uncertain_symbols and (quote.submitted_quantity or needs_session_rules(quote)):
-            # 已有收盘预留不能被前序使用。预留和名额都充足时，这笔仍可确定。
+        quote = quote_open_fill(None, state, "buy", entry.quantity, float(budget), execution)
+        reserved = cash_amount(quote.reserved_cash)
+        if await_rules and budget > 0 and needs_session_rules(quote):
+            reason = "awaiting_session_rules"
+            reserved = budget
+        elif uncertain_symbols and quote.submitted_quantity:
             has_slot = (
                 symbol in values or len(values.keys() | uncertain_symbols) < trading.max_positions
             )
             if (
-                not quote.submitted_quantity
-                or symbol in uncertain_symbols
+                symbol in uncertain_symbols
                 or not has_slot
-                or cash_amount(quote.reserved_cash) > entry.reserved_cash
+                or reserved > entry.reserved_cash + guaranteed_cash
             ):
-                submissions[key] = EntrySubmission(reason="awaiting_prior_entry_rules")
-                if allocation > 0:
-                    uncertain_symbols.add(symbol)
-                continue
-        if await_rules and budget > 0 and needs_session_rules(quote):
-            submissions[key] = EntrySubmission(reason="awaiting_session_rules")
+                reason = "awaiting_prior_entry_rules"
+        if reason is not None:
+            submissions[key] = EntrySubmission(reason=reason)
             uncertain_symbols.add(symbol)
+            # 区间两端分别假设这笔未申报或用尽可申报金额。
+            free_cash += entry.reserved_cash
+            guaranteed_cash = max(Decimal(0), guaranteed_cash + entry.reserved_cash - reserved)
             continue
-        reserved = cash_amount(quote.reserved_cash)
         free_cash += entry.reserved_cash - reserved
-        if free_cash < 0:
+        guaranteed_cash += entry.reserved_cash - reserved
+        if guaranteed_cash < 0:
             raise ArithmeticError("集合竞价事前预算超配")
         if quote.submitted_quantity:
             values[symbol] = value + reserved

@@ -111,6 +111,10 @@ def _pre_open_cutoff(request: PlanRequest, session: date | None) -> bool:
     return local.date() == session and local.time() < OPENING_AUCTION_START
 
 
+def _rules_date(market: MarketSnapshot) -> date:
+    return (market.rules_as_of or market.as_of).astimezone(MARKET_ZONE).date()
+
+
 def _market_time_reasons(request: PlanRequest, market: MarketSnapshot | None) -> list[str]:
     on = request.signal_date
     close = datetime.combine(on, time(15), MARKET_ZONE)
@@ -191,7 +195,10 @@ def _position_values(
         if closing_account
         else {}
     )
-    ex_symbols = {action.symbol for action in snapshot.actions if action.ex_date == session}
+    actions = [action for action in snapshot.actions if action.ex_date == session]
+    ex_symbols = {action.symbol for action in actions}
+    rules_date = _rules_date(market)
+    unverified = {action.symbol for action in actions if action.available_on > rules_date}
     values: dict[str, Decimal] = defaultdict(Decimal)
     reasons = []
     for position in account.positions:
@@ -199,7 +206,7 @@ def _position_values(
         price = closes.get(symbol, Decimal(0))
         if session and symbol in ex_symbols:
             prior = before.get((symbol, position.signal_id))
-            if prior:
+            if prior and symbol not in unverified:
                 adjusted = apply_corporate_actions(snapshot, symbol, session, prior.quantity)
                 if adjusted.quantity == position.quantity and not adjusted.reasons:
                     values[symbol] += adjusted.carry_market_value(
@@ -308,7 +315,7 @@ def _observe(
 
 
 def _next_session_rules(market: MarketSnapshot, session: date | None) -> dict[str, SecurityState]:
-    as_of = (market.rules_as_of or market.as_of).astimezone(MARKET_ZONE).date()
+    as_of = _rules_date(market)
     return {
         rule.symbol: rule
         for rule in market.next_session_rules

@@ -542,12 +542,39 @@ def test_unaffected_candidate_does_not_wait_for_earlier_rules(approved_example, 
         assert second.state == "pending_entry" and second.order.planned_quantity == 1700
 
 
-def test_pre_open_split_preserves_holding_value_for_account_checks(approved_example):
+@pytest.mark.parametrize("st_index", [0, 1])
+def test_guaranteed_cash_release_can_resolve_candidate_after_unknown_rules(
+    approved_example, st_index
+):
+    registry, report = approved_example
+    market = market_for(symbols=("600001", "600002", "600003"))
+    st_rule = market.next_session_rules[st_index].model_copy(update={"is_st": True})
+    market = market.model_copy(
+        update={"next_session_rules": (st_rule, market.next_session_rules[2])}
+    )
+    account = account_for(available_cash=75000)
+    plan = generate_plan(registry, request_for(), market=market, account=account, report=report)
+    assert plan.items[st_index].state == "invalidated"
+    assert plan.items[1 - st_index].state == "candidate"
+    third = plan.items[2]
+    assert third.order.close_reserved_cash == 15000
+    assert third.state == "pending_entry" and third.order.planned_quantity == 1700
+
+
+@pytest.mark.parametrize("known_at_close", [False, True])
+def test_pre_open_split_preserves_holding_value_for_account_checks(
+    approved_example, known_at_close
+):
     registry, report = approved_example
     market = market_for(symbols=("600001", "600003"))
     session = ON + timedelta(days=1)
     cutoff = datetime.combine(session, datetime.min.time(), ZONE).replace(hour=9)
-    split = CorporateAction(symbol="600003", ex_date=session, available_on=ON, share_multiplier=2)
+    split = CorporateAction(
+        symbol="600003",
+        ex_date=session,
+        available_on=ON if known_at_close else session,
+        share_multiplier=2,
+    )
     market = market.model_copy(
         update={"snapshot": market.snapshot.model_copy(update={"actions": (split,)})}
     )
@@ -558,9 +585,22 @@ def test_pre_open_split_preserves_holding_value_for_account_checks(approved_exam
         available_cash=84000,
         positions=(position | {"quantity": 2000, "available_quantity": 2000},),
     )
+    request = request_for().model_copy(update={"data_cutoff": cutoff})
+    if not known_at_close:
+        unverified = generate_plan(
+            registry,
+            request,
+            market=market,
+            account=closing,
+            submission_account=current,
+            report=report,
+        )
+        assert unverified.status == "data_unavailable"
+        assert any("除权除息记录" in reason for reason in unverified.reasons)
+        market = market.model_copy(update={"rules_as_of": cutoff})
     plan = generate_plan(
         registry,
-        request_for().model_copy(update={"data_cutoff": cutoff}),
+        request,
         market=market,
         account=closing,
         submission_account=current,
