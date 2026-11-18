@@ -3,16 +3,18 @@
 import hashlib
 import json
 import random
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from math import isfinite
 from typing import Literal
 
 from pydantic import Field
 
 from .dataset import DatasetSnapshot, audit_dataset
+from .entry_allocation import EntryRequest, prepare_entry_submissions, reserve_close_entries
+from .entry_allocation import cash_amount as _amount
 from .protocol import DateWindow, FrozenModel, FrozenProtocol
 from .replay import (
     DividendReceivable,
@@ -35,6 +37,12 @@ class PortfolioPolicy(FrozenModel):
     daily_entry_slots: int = Field(gt=0)
     selection: Literal["symbol_order", "seeded_shuffle"]
     seed: int = Field(ge=0)
+
+    def ordered_signals(self, signals: Iterable[Signal], session: date) -> list[Signal]:
+        candidates = sorted(signals, key=lambda signal: (signal.symbol, signal.signal_id))
+        if self.selection == "seeded_shuffle":
+            random.Random(f"{self.seed}:{session.isoformat()}").shuffle(candidates)
+        return candidates
 
     @property
     def policy_id(self) -> str:
@@ -274,10 +282,6 @@ def _benchmark_series(
     return tuple(rows)
 
 
-def _amount(value: float | int | Decimal) -> Decimal:
-    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
 def _fill_costs(fill: FillAttempt) -> Decimal:
     return sum(
         (
@@ -406,64 +410,61 @@ class _SharedAccount:
         known_nav: Decimal,
     ) -> dict[str, tuple[Decimal, FillAttempt]]:
         """在读取本轮拍卖结果前，冻结全部申报预算及潜在证券名额。"""
-        trading = self.frozen.protocol.trading
-        held = {lot.signal.symbol for lot in self.lots.values() if lot.quantity}
         symbol_values: dict[str, Decimal] = {}
         for lot in self.lots.values():
             if lot.quantity:
                 symbol_values[lot.signal.symbol] = (
                     symbol_values.get(lot.signal.symbol, Decimal(0)) + lot.last_market_value
                 )
-        free_budget = max(Decimal(0), opening_cash - self._reserved())
+        requests = {
+            order.order_id: EntryRequest(
+                order.symbol,
+                order.requested_quantity,
+                _amount(order.cash_budget),
+                _amount(order.frozen_cash),
+            )
+            for order in self.orders
+            if order.side == "buy" and order.status == "pending" and order.scheduled_for == session
+        }
+        submissions = prepare_entry_submissions(
+            requests,
+            self.frozen.protocol.trading,
+            self.execution,
+            nav=known_nav,
+            free_cash=max(Decimal(0), opening_cash - self._reserved()),
+            symbol_values=symbol_values,
+            states={
+                entry.symbol: self.snapshot.state_at(entry.symbol, session)
+                for entry in requests.values()
+            },
+        )
         prepared: dict[str, tuple[Decimal, FillAttempt]] = {}
         for position, order in enumerate(self.orders):
-            if order.side != "buy" or order.status != "pending" or order.scheduled_for != session:
+            result = submissions.get(order.order_id)
+            if result is None:
                 continue
-            own_reserve = _amount(order.frozen_cash)
-            if order.symbol not in held and len(held) >= trading.max_positions:
+            submission = result.quote
+            if submission is None:
+                assert result.reason == "max_positions_pre_auction"
                 self.orders[position] = order.model_copy(
                     update={
                         "status": "rejected",
-                        "reason": "max_positions_pre_auction",
+                        "reason": result.reason,
                         "frozen_cash": 0,
                         "unsubmitted_quantity": order.requested_quantity,
                     }
                 )
-                free_budget += own_reserve
                 continue
-            allocation = max(
-                Decimal(0),
-                _amount(known_nav * Decimal(str(trading.max_position_fraction)))
-                - symbol_values.get(order.symbol, Decimal(0)),
-            )
-            budget = min(own_reserve + free_budget, _amount(order.cash_budget), allocation)
-            # quote公开结果的submitted/reserved只依赖事前状态、限价、费用及预算。
-            # 后验open/volume只影响quantity，不参与这里的任何选择或预算决策。
-            submission = quote_open_fill(
-                self._bar(order.symbol, session),
-                self.snapshot.state_at(order.symbol, session),
-                "buy",
-                order.requested_quantity,
-                float(budget),
-                self.execution,
-            )
-            reserved = _amount(submission.reserved_cash)
-            free_budget += own_reserve - reserved
-            if free_budget < 0:
-                raise ArithmeticError("集合竞价事前预算超配")
-            if submission.submitted_quantity:
-                held.add(order.symbol)
-                symbol_values[order.symbol] = symbol_values.get(order.symbol, Decimal(0)) + reserved
             self.orders[position] = order.model_copy(
                 update={
-                    "frozen_cash": float(reserved),
+                    "frozen_cash": submission.reserved_cash,
                     "limit_price": submission.limit_price,
                     "submitted_quantity": submission.submitted_quantity,
                     "unsubmitted_quantity": submission.unsubmitted_quantity,
                     "reserved_cash": submission.reserved_cash,
                 }
             )
-            prepared[order.order_id] = budget, submission
+            prepared[order.order_id] = result.budget, submission
         return prepared
 
     def _buy_pending(
@@ -682,61 +683,34 @@ class _SharedAccount:
         return tuple(positions), tuple(flags)
 
     def _issue_orders(self, session: date, nav: Decimal) -> None:
-        candidates = sorted(
+        candidates = self.selection.ordered_signals(
             (signal for signal in self.signals if signal.signal_date == session),
-            key=lambda signal: (signal.symbol, signal.signal_id),
+            session,
         )
-        if self.selection.selection == "seeded_shuffle":
-            random.Random(f"{self.selection.seed}:{session.isoformat()}").shuffle(candidates)
+        if not candidates:
+            return
+        symbols = {signal.symbol for signal in candidates}
+        decisions = reserve_close_entries(
+            candidates,
+            self.frozen.protocol.trading,
+            self.selection.daily_entry_slots,
+            nav=nav,
+            available_cash=self.cash - self._reserved(),
+            universe=self.snapshot.manifest.symbols,
+            held={lot.signal.symbol for lot in self.lots.values() if lot.quantity},
+            pending={
+                order.symbol
+                for order in self.orders
+                if order.side == "buy" and order.status == "pending"
+            },
+            bars={symbol: self._bar(symbol, session) for symbol in symbols},
+            states={symbol: self.snapshot.state_at(symbol, session) for symbol in symbols},
+        )
         next_session = next((day for day in self.snapshot.calendar if day > session), None)
-        selected = 0
         for signal in candidates:
             lot = self.lots[signal.signal_id]
-            held = any(
-                item.quantity and item.signal.symbol == signal.symbol for item in self.lots.values()
-            )
-            pending = any(
-                order.side == "buy" and order.status == "pending" and order.symbol == signal.symbol
-                for order in self.orders
-            )
-            bar = self._bar(signal.symbol, session)
-            state = self.snapshot.state_at(signal.symbol, session)
-            reason = "next_session_day"
-            quantity = 0
-            budget = _amount(nav * Decimal(str(self.frozen.protocol.trading.max_position_fraction)))
-            if signal.symbol not in self.snapshot.manifest.symbols:
-                reason = "symbol_outside_frozen_universe"
-            elif selected >= self.selection.daily_entry_slots:
-                reason = "daily_entry_slots"
-            elif held and self.frozen.protocol.trading.repeat_signal_policy == "ignore_while_open":
-                reason = "repeat_signal_while_open"
-            elif (
-                pending and self.frozen.protocol.trading.repeat_signal_policy == "ignore_while_open"
-            ):
-                reason = "repeat_signal_pending_entry"
-            elif bar is None or bar.close is None or bar.price_basis != "raw" or state is None:
-                reason = "missing_signal_close_or_state"
-            elif not state.listed or state.suspended or bar.status != "trading":
-                reason = "signal_session_not_tradable"
-            else:
-                quantity = (
-                    int(
-                        (budget / Decimal(str(bar.close)) / state.lot_size).to_integral_value(
-                            rounding=ROUND_DOWN
-                        )
-                    )
-                    * state.lot_size
-                )
-                if quantity == 0:
-                    reason = "allocation_below_lot"
-            accepted = reason == "next_session_day"
-            reserved = (
-                min(max(Decimal(0), self.cash - self._reserved()), budget)
-                if accepted
-                else Decimal(0)
-            )
-            if accepted:
-                selected += 1
+            decision = decisions[signal.signal_id]
+            entry = decision if isinstance(decision, EntryRequest) else None
             self.orders.append(
                 PortfolioOrder(
                     order_id="buy:" + signal.signal_id,
@@ -747,12 +721,12 @@ class _SharedAccount:
                     side="buy",
                     created_on=session,
                     scheduled_for=next_session,
-                    requested_quantity=quantity,
+                    requested_quantity=entry.quantity if entry else 0,
                     filled_quantity=0,
-                    frozen_cash=float(reserved),
-                    cash_budget=float(budget if accepted else 0),
-                    status="pending" if accepted else "rejected",
-                    reason=reason,
+                    frozen_cash=float(entry.reserved_cash) if entry else 0,
+                    cash_budget=float(entry.budget) if entry else 0,
+                    status="rejected" if isinstance(decision, str) else "pending",
+                    reason=decision if isinstance(decision, str) else "next_session_day",
                     attempt_count=0,
                 )
             )

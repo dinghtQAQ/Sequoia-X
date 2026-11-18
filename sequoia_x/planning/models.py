@@ -4,7 +4,13 @@ from datetime import date, datetime
 from hashlib import sha256
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.protocol import FrozenModel
@@ -30,6 +36,7 @@ class MarketSnapshot(FrozenModel):
     sync_failures: tuple[str, ...] = ()
     next_session_rules: tuple[SecurityState, ...] = ()
     rules_source: str | None = None
+    rules_as_of: datetime | None = None
 
     @field_validator("sync_failures")
     @classmethod
@@ -46,6 +53,11 @@ class MarketSnapshot(FrozenModel):
     def zoned(cls, value: datetime) -> datetime:
         return PlanRequest.zoned(value)
 
+    @field_validator("rules_as_of")
+    @classmethod
+    def zoned_rules(cls, value: datetime | None) -> datetime | None:
+        return PlanRequest.zoned(value) if value is not None else None
+
     @model_validator(mode="after")
     def unique_rules(self) -> "MarketSnapshot":
         keys = [(rule.symbol, rule.effective_date) for rule in self.next_session_rules]
@@ -57,7 +69,8 @@ class MarketSnapshot(FrozenModel):
 
     @property
     def snapshot_id(self) -> str:
-        return "sha256:" + sha256(self.model_dump_json().encode()).hexdigest()
+        exclude = {"rules_as_of"} if self.rules_as_of is None else set()
+        return "sha256:" + sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 class AccountPosition(FrozenModel):
@@ -153,6 +166,17 @@ class ConditionalOrder(FrozenModel):
     cash_budget: float = Field(default=0, ge=0)
     actual_fill_price: None = None
     invalidation: tuple[str, ...]
+    close_reserved_cash: float | None = Field(default=None, ge=0)
+    submission_reserved_cash: float | None = Field(default=None, ge=0)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        # 从旧档案读取时保留原先参与内容哈希的字段集合。
+        for name in ("close_reserved_cash", "submission_reserved_cash"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
 
 class PlanItem(FrozenModel):
@@ -216,6 +240,16 @@ class DailyPlan(FrozenModel):
         "未验证收益排序，展示顺序不代表收益优先级；不估计单股胜率或承诺收益。",
         "单策略研究通过不代表 MA/flag 共享资金联合策略通过。",
     )
+    rules_as_of: datetime | None = None
+    submission_account: AccountSnapshot | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        for name in ("rules_as_of", "submission_account"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
     @property
     def plan_id(self) -> str:

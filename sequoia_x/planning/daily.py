@@ -1,8 +1,7 @@
 """生成可复算的收盘后单策略计划，不读取实时行情或发出交易。"""
 
-import random
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal
 from hashlib import sha256
@@ -10,7 +9,14 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, audit_dataset
+from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
+from sequoia_x.research.entry_allocation import (
+    EntryRequest,
+    cash_amount,
+    needs_session_rules,
+    prepare_entry_submissions,
+    reserve_close_entries,
+)
 from sequoia_x.research.flag import replay_flag_signals
 from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import (
@@ -22,9 +28,9 @@ from sequoia_x.research.replay import (
 )
 from sequoia_x.research.statistics import BaselineReport
 
-from .allocation import EntryAllocator
 from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_strategy
 from .models import (
+    AccountOrder,
     AccountSnapshot,
     ConditionalOrder,
     DailyPlan,
@@ -34,6 +40,7 @@ from .models import (
 )
 
 MARKET_ZONE = ZoneInfo("Asia/Shanghai")
+OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 INVALIDATION = (
     "核实申报日证券状态、原始涨跌停价格、数量单位及费用，否则不申报",
@@ -41,6 +48,20 @@ INVALIDATION = (
     "开盘涨停不假设买入，开盘跌停不假设卖出；停牌、资金或容量不足不虚构成交",
     "持仓或订单快照变化、信号撤销或数据修订时重新冻结计划，不能覆盖历史",
 )
+ENTRY_REJECTION = {
+    "repeat_signal_while_open": "已有持仓，忽略重复信号",
+    "repeat_signal_pending_entry": "已有待触发订单，忽略重复信号",
+    "repeat_signal_already_recorded": "账户已记录该信号，不重复生成计划",
+    "daily_entry_slots": "达到冻结的每日入场名额上限",
+    "allocation_below_lot": "单仓上限不足一个申报单位",
+    "insufficient_cash_at_limit_or_lot": "资金预算或单仓上限不足一个申报单位（含费用）",
+    "max_positions_pre_auction": "达到冻结的同时持仓证券上限；未使用同批卖出的名额",
+    "awaiting_session_rules": "待核实申报日原始价格边界与申报规则",
+    "awaiting_prior_entry_rules": "前序候选规则待核实，尚不能确定本股可用资金及持仓名额",
+}
+EntryCondition = tuple[
+    Literal["candidate", "pending_entry", "invalidated"], tuple[str, ...], ConditionalOrder | None
+]
 
 
 @dataclass(frozen=True)
@@ -52,20 +73,9 @@ class Observation:
 
 def planner_fingerprint() -> str:
     root = Path(__file__).parent
-    return sha256(
-        b"".join(
-            (root / name).read_bytes()
-            for name in (
-                "models.py",
-                "allocation.py",
-                "approval.py",
-                "daily.py",
-                "reporting.py",
-                "store.py",
-                "__main__.py",
-            )
-        )
-    ).hexdigest()
+    names = ("models.py", "approval.py", "daily.py", "reporting.py", "store.py", "__main__.py")
+    paths = [root / name for name in names] + [root.parent / "research" / "entry_allocation.py"]
+    return sha256(b"".join(path.read_bytes() for path in paths)).hexdigest()
 
 
 def _split_snapshot(snapshot: DatasetSnapshot) -> dict[str, DatasetSnapshot]:
@@ -90,12 +100,24 @@ def _split_snapshot(snapshot: DatasetSnapshot) -> dict[str, DatasetSnapshot]:
     }
 
 
+def _next_market_session(market: MarketSnapshot | None, on: date) -> date | None:
+    return next((day for day in market.snapshot.calendar if day > on), None) if market else None
+
+
+def _pre_open_cutoff(request: PlanRequest, session: date | None) -> bool:
+    local = request.data_cutoff.astimezone(MARKET_ZONE)
+    return local.date() == session and local.time() < OPENING_AUCTION_START
+
+
 def _market_time_reasons(request: PlanRequest, market: MarketSnapshot | None) -> list[str]:
     on = request.signal_date
     close = datetime.combine(on, time(15), MARKET_ZONE)
     reasons = []
-    if request.data_cutoff.astimezone(MARKET_ZONE).date() != on or request.data_cutoff < close:
-        reasons.append("截止时间必须为信号日收盘后（Asia/Shanghai）")
+    local = request.data_cutoff.astimezone(MARKET_ZONE)
+    if not (local.date() == on and local >= close) and not _pre_open_cutoff(
+        request, _next_market_session(market, on)
+    ):
+        reasons.append("截止时间须为信号日收盘后或下一交易日开盘集合竞价前（Asia/Shanghai）")
     if market is None:
         reasons.append("缺少明确的行情快照")
     else:
@@ -110,6 +132,10 @@ def _market_time_reasons(request: PlanRequest, market: MarketSnapshot | None) ->
             or not close <= market.as_of <= request.data_cutoff
         ):
             reasons.append("行情过期、越过截止时间或尚未收盘")
+        if market.rules_as_of and market.rules_as_of > request.data_cutoff:
+            reasons.append("申报规则来源时间晚于计划截止")
+        if any(bar.date > on for bar in snapshot.bars):
+            reasons.append("信号快照包含信号日之后的行情")
     return reasons
 
 
@@ -120,7 +146,6 @@ def _input_reasons(
     approved: ApprovedStrategy | None,
 ) -> list[str]:
     on = request.signal_date
-    close = datetime.combine(on, time(15), MARKET_ZONE)
     reasons = _market_time_reasons(request, market)
     if market:
         snapshot = market.snapshot
@@ -138,13 +163,26 @@ def _input_reasons(
         )
         if any(symbol not in known for symbol in supplied_symbols):
             reasons.append("行情、状态或公司行动包含声明股票池外的证券")
+    reasons.extend(_account_input_reasons(request, market, account, on))
+    return reasons
+
+
+def _account_input_reasons(
+    request: PlanRequest,
+    market: MarketSnapshot | None,
+    account: AccountSnapshot | None,
+    account_date: date,
+) -> list[str]:
+    on = request.signal_date
+    close = datetime.combine(on, time(15), MARKET_ZONE)
+    reasons = []
     if account is None:
         reasons.append("缺少明确的当前持仓/订单快照，不能假定空仓")
     else:
         if not account.complete or not close <= account.as_of <= request.data_cutoff:
             reasons.append("账户快照未声明完整、已过期或越过截止时间")
-        if account.as_of.astimezone(MARKET_ZONE).date() != on:
-            reasons.append("账户快照与信号交易日不一致")
+        if account.as_of.astimezone(MARKET_ZONE).date() != account_date:
+            reasons.append("账户快照与所需交易日不一致")
         if any(position.acquired_on > on for position in account.positions):
             reasons.append("持仓包含尚未发生的入场")
         if any(order.signal_date > on for order in account.orders):
@@ -233,27 +271,26 @@ def _observe(
     return Observation(signal, () if signal else ("当日未形成已验证策略的信号",), True)
 
 
-def _condition(
+def _next_session_rules(market: MarketSnapshot, session: date | None) -> dict[str, SecurityState]:
+    as_of = (market.rules_as_of or market.as_of).astimezone(MARKET_ZONE).date()
+    return {
+        rule.symbol: rule
+        for rule in market.next_session_rules
+        if rule.effective_date == session and rule.available_on <= as_of
+    }
+
+
+def _exit_condition(
     market: MarketSnapshot,
     execution: ExecutionPolicy,
     *,
     symbol: str,
-    side: Literal["buy", "sell"],
     session: date | None,
     quantity: int,
     budget: float = 0,
     acquired_on: date | None = None,
 ) -> tuple[ConditionalOrder, tuple[str, ...]]:
-    state = next(
-        (
-            rule
-            for rule in market.next_session_rules
-            if rule.symbol == symbol
-            and rule.effective_date == session
-            and rule.available_on <= market.snapshot.manifest.end
-        ),
-        None,
-    )
+    state = _next_session_rules(market, session).get(symbol)
     reasons = []
     price_low = price_high = limit = None
     planned = 0
@@ -263,7 +300,7 @@ def _condition(
         preview = quote_open_fill(
             None,
             state,
-            side,
+            "sell",
             quantity,
             budget,
             execution,
@@ -277,9 +314,9 @@ def _condition(
     else:
         reasons.append("数量或可用资金不足，不申报")
     return ConditionalOrder(
-        side=side,
+        side="sell",
         session=session,
-        trigger="信号后下一市场交易日开盘限价入场" if side == "buy" else EXIT_RULE,
+        trigger=EXIT_RULE,
         valid_until=session,
         minimum_price=price_low,
         maximum_price=price_high,
@@ -293,12 +330,140 @@ def _condition(
     ), tuple(reasons)
 
 
+def _entry_conditions(
+    signals: list[Signal],
+    market: MarketSnapshot,
+    account: AccountSnapshot,
+    approved: ApprovedStrategy,
+    bars: dict[str, DailyBar],
+    on: date,
+    session: date | None,
+    submission_account: AccountSnapshot | None,
+) -> dict[str, EntryCondition]:
+    trading = approved.frozen.protocol.trading
+    snapshot = market.snapshot
+    pending = _pending_buys(account, on)
+    close = reserve_close_entries(
+        signals,
+        trading,
+        approved.selection.daily_entry_slots,
+        nav=cash_amount(account.nav),
+        available_cash=cash_amount(account.available_cash),
+        universe=snapshot.manifest.symbols,
+        held={position.symbol for position in account.positions},
+        pending={order.symbol for order in pending},
+        recorded_signals=_account_signals(account),
+        bars=bars,
+        states={signal.symbol: snapshot.state_at(signal.symbol, on) for signal in signals},
+    )
+    current = submission_account or account
+    active_buys = _pending_buys(current, on)
+    held = {position.symbol for position in current.positions}
+    pending_symbols = {order.symbol for order in active_buys}
+    recorded = _account_signals(current)
+    free_cash = cash_amount(current.available_cash)
+    entries: dict[str, EntryRequest] = {}
+    rejected: dict[str, str] = {}
+    for key, entry in close.items():
+        if isinstance(entry, str):
+            continue
+        reserved = min(free_cash, entry.reserved_cash)
+        entries[key] = replace(entry, reserved_cash=reserved)
+        free_cash -= reserved
+        if key in recorded:
+            rejected[key] = "repeat_signal_already_recorded"
+        elif trading.repeat_signal_policy == "ignore_while_open":
+            if entry.symbol in held:
+                rejected[key] = "repeat_signal_while_open"
+            elif entry.symbol in pending_symbols:
+                rejected[key] = "repeat_signal_pending_entry"
+    values: dict[str, Decimal] = defaultdict(Decimal)
+    for position in current.positions:
+        bar = bars.get(position.symbol)
+        value = cash_amount(Decimal(str(bar.close)) * position.quantity) if bar and bar.close else 0
+        values[position.symbol] += value
+    for order in active_buys:
+        values[order.symbol] += cash_amount(order.cash_budget or 0)
+    rules = _next_session_rules(market, session)
+    submissions = prepare_entry_submissions(
+        entries,
+        trading,
+        approved.execution,
+        nav=cash_amount(current.nav),
+        free_cash=free_cash,
+        symbol_values=values,
+        states=rules,
+        await_rules=submission_account is None,
+        rejected=rejected,
+    )
+
+    result: dict[str, EntryCondition] = {}
+    for key, entry in close.items():
+        if isinstance(entry, str):
+            result[key] = ("invalidated", (ENTRY_REJECTION.get(entry, entry),), None)
+            continue
+        submission = submissions[key]
+        quote = submission.quote
+        rule = rules.get(entry.symbol)
+        sent = quote is not None and quote.submitted_quantity > 0
+        state: Literal["candidate", "pending_entry", "invalidated"]
+        reasons: tuple[str, ...]
+        if sent:
+            state = "pending_entry"
+            reasons = ()
+        else:
+            reason = submission.reason or (quote.reason if quote else "awaiting_session_rules")
+            if quote and needs_session_rules(quote):
+                reason = "awaiting_session_rules"
+            waiting = reason in ("awaiting_session_rules", "awaiting_prior_entry_rules")
+            state = "candidate" if waiting else "invalidated"
+            reasons = (ENTRY_REJECTION.get(reason, "申报条件未通过：" + reason),)
+            if waiting and submission_account:
+                reasons += ("申报前仍缺规则，本批不申报该证券",)
+        condition = ConditionalOrder(
+            side="buy",
+            session=session,
+            trigger="信号后下一市场交易日开盘限价入场",
+            valid_until=session,
+            minimum_price=rule.limit_down if sent and rule else None,
+            maximum_price=rule.limit_up if sent and rule else None,
+            limit_price=quote.limit_price if sent and quote else None,
+            rules_source=market.rules_source if rule else None,
+            rules=rule,
+            requested_quantity=entry.quantity,
+            planned_quantity=quote.submitted_quantity if quote else 0,
+            cash_budget=float(entry.budget),
+            close_reserved_cash=float(entry.reserved_cash),
+            submission_reserved_cash=(
+                None if state == "candidate" else (quote.reserved_cash if quote else 0)
+            ),
+            invalidation=INVALIDATION,
+        )
+        result[key] = (state, reasons, condition)
+    return result
+
+
+def _account_signals(account: AccountSnapshot) -> set[str]:
+    return {position.signal_id for position in account.positions} | {
+        order.signal_id for order in account.orders
+    }
+
+
+def _pending_buys(account: AccountSnapshot, on: date) -> list[AccountOrder]:
+    return [
+        order
+        for order in account.orders
+        if order.side == "buy" and order.status == "pending" and order.valid_on > on
+    ]
+
+
 def generate_plan(
     registry: ResearchRegistry,
     request: PlanRequest,
     *,
     market: MarketSnapshot | None,
     account: AccountSnapshot | None,
+    submission_account: AccountSnapshot | None = None,
     report: BaselineReport | None = None,
     input_errors: tuple[str, ...] = (),
     report_file_sha256: str | None = None,
@@ -309,12 +474,27 @@ def generate_plan(
         market = MarketSnapshot.model_validate_json(market.model_dump_json())
     if account:
         account = AccountSnapshot.model_validate_json(account.model_dump_json())
+    if submission_account:
+        submission_account = AccountSnapshot.model_validate_json(
+            submission_account.model_dump_json()
+        )
     approved, approval_reasons = resolve_strategy(registry, request, report)
     data_reasons = [*input_errors, *_input_reasons(request, market, account, approved)]
-    capital_reasons = _capital_reasons(account, approved, request.signal_date)
     on = request.signal_date
-    next_session = (
-        next((day for day in market.snapshot.calendar if day > on), None) if market else None
+    next_session = _next_market_session(market, on)
+    if next_session and _pre_open_cutoff(request, next_session):
+        data_reasons.extend(
+            "申报前账户：" + reason
+            for reason in _account_input_reasons(request, market, submission_account, next_session)
+        )
+        if account and submission_account and account.account_id != submission_account.account_id:
+            data_reasons.append("收盘账户与申报前账户的账户标识不一致")
+    elif submission_account:
+        data_reasons.append("申报前账户只用于下一交易日开盘集合竞价前的计划修订")
+    current_account = submission_account or account
+    capital_reasons = (
+        *_capital_reasons(account, approved, on),
+        *_capital_reasons(submission_account, approved, on),
     )
     version = approved.frozen.protocol.strategy_version if approved else None
     trading = approved.frozen.protocol.trading if approved else None
@@ -376,8 +556,8 @@ def generate_plan(
             **values,
         )
 
-    positions = account.positions if account else ()
-    orders = account.orders if account else ()
+    positions = current_account.positions if current_account else ()
+    orders = current_account.orders if current_account else ()
     pending = [order for order in orders if order.status == "pending" and order.valid_on > on]
     for order in sorted(orders, key=lambda order: order.order_id):
         active = order in pending
@@ -431,14 +611,13 @@ def generate_plan(
         # 混合版本禁止新入场，但有原通过契约的存量持仓仍按原规则退出。
         reasons = (*data_reasons, *approval_reasons, *contract_reasons)
         if not reasons and exit_contract and market and due and remaining > 0:
-            condition, reasons = _condition(
+            condition, reasons = _exit_condition(
                 market,
                 exit_contract.execution,
                 symbol=position.symbol,
-                side="sell",
                 session=next_session,
                 quantity=remaining,
-                budget=account.available_cash if account else 0,
+                budget=current_account.available_cash if current_account else 0,
                 acquired_on=position.acquired_on,
             )
         if existing_exit:
@@ -467,37 +646,19 @@ def generate_plan(
                 ),
             )
         )
-    candidates = sorted(
-        symbol for symbol, observation in observations.items() if observation.signal
-    )
-    if selection and selection.selection == "seeded_shuffle":
-        random.Random(f"{selection.seed}:{on.isoformat()}").shuffle(candidates)
+    signals = [observation.signal for observation in observations.values() if observation.signal]
+    if selection:
+        signals = selection.ordered_signals(signals, on)
+    candidates = [signal.symbol for signal in signals]
     candidates.extend(
         sorted(symbol for symbol, observation in observations.items() if not observation.signal)
     )
-    occupied = {position.symbol for position in positions}
-    occupied.update(order.symbol for order in pending if order.side == "buy")
-    symbol_budgets: dict[str, Decimal] = defaultdict(Decimal)
-    for position in positions:
-        bar = bars.get(position.symbol)
-        if bar and bar.close is not None:
-            symbol_budgets[position.symbol] += Decimal(str(bar.close)) * position.quantity
-    for order in pending:
-        if order.side == "buy" and order.cash_budget is not None:
-            symbol_budgets[order.symbol] += Decimal(str(order.cash_budget))
-    allocator = (
-        EntryAllocator(
-            trading,
-            selection.daily_entry_slots,
-            nav=account.nav,
-            available_cash=account.available_cash,
-            occupied=occupied,
-            recorded_signals={position.signal_id for position in positions}
-            | {order.signal_id for order in orders},
-            symbol_budgets=symbol_budgets,
+    entry_conditions = (
+        _entry_conditions(
+            signals, market, account, approved, bars, on, next_session, submission_account
         )
-        if trading and selection and account
-        else None
+        if not blocked and approved and market and account
+        else {}
     )
     signals_found = 0
     for symbol in candidates:
@@ -508,30 +669,8 @@ def generate_plan(
         if signal:
             signals_found += 1
             rejected = (*data_reasons, *capital_reasons, *approval_reasons) if blocked else ()
-            if not rejected and approved and allocator and market:
-                bar = bars.get(symbol)
-                allocation = allocator.propose(symbol, signal.signal_id, bar.close if bar else None)
-                if allocation.reasons:
-                    rejected = allocation.reasons
-                else:
-                    condition, reasons = _condition(
-                        market,
-                        approved.execution,
-                        symbol=symbol,
-                        side="buy",
-                        session=next_session,
-                        quantity=allocation.quantity,
-                        budget=float(allocation.cash_budget),
-                    )
-                    if condition.planned_quantity:
-                        state = "pending_entry"
-                    elif condition.rules is None:
-                        state = "candidate"
-                    else:
-                        rejected = reasons
-                    if not rejected:
-                        rejected = reasons
-                        allocator.reserve(symbol, allocation)
+            if signal.signal_id in entry_conditions:
+                state, rejected, condition = entry_conditions[signal.signal_id]
         items.append(
             item(
                 item_id=signal.signal_id if signal else f"screen:{on}:{symbol}",
@@ -580,4 +719,6 @@ def generate_plan(
         next_session=next_session,
         ordering_basis=ordering,
         items=tuple(items),
+        rules_as_of=market.rules_as_of if market else None,
+        submission_account=submission_account,
     )

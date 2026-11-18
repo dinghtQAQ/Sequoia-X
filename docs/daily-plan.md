@@ -58,16 +58,40 @@ MA 和 flag 分别通过不能组合为共享资金策略。账户中存在其�
 校验失败时，保留全量筛选记录及拒绝理由，暂停新条件单。停牌、零量或未形成信号
 不冒充当日候选；休市日不按缓存末行制造信号。
 
-`next_session_rules` 使用 `SecurityState` 结构，但 `effective_date` 是明确的下一市场
-交易日、`available_on` 不晚于信号日，来源写入 `rules_source`。规则必须在整个
-`MarketSnapshot.as_of` 时点已知，不能导入次日成交行情后倒填。只支持既有研究执行模型
-已核实的普通沪主板 `SSE_MAIN`、100 股单位和精确到分的有界限价。
+`next_session_rules` 使用 `SecurityState` 结构，`effective_date` 为下一市场交易日，
+`available_on` 不晚于规则的采集日。来源写入 `rules_source`，采集时间写入可选
+`rules_as_of`，省略时沿用 `MarketSnapshot.as_of`。规则采集时间不能晚于计划截止。
+只支持既有研究执行模型核实的沪主板 `SSE_MAIN`、100 股单位和精确到分的有界限价。
 
-若尚无已核实的次日规则，保留“候选（条件待核实）”：价格区间、限价为 null，
-可申报数量为 0，补齐条件后另存修订。不能用今日涨跌停价、复权收盘价或事后开盘价
-推算明日具体申报价。买入限价是已核实申报日涨停价，卖出限价是该日跌停价；
-同一数值执行模型按限价和费用核定可申报数量，不能预花同批卖款或日末股息。
-计划中的价格全是条件，`actual_fill_price` 始终为 null。
+## 收盘预留与申报前核算
+
+收盘按冻结的中性顺序和每日名额保留候选。每只保留由该时点净值算出的策略预算上限
+`cash_budget` 和请求数量。账户现金按顺序预留，记录为 `close_reserved_cash`。预留不足
+或为零的候选仍可参与下一步核算。
+
+申报前按已有持仓、有效买单、限价、整手单位及费用一次确定整批。`submission_reserved_cash`
+是实际申报所需的冻结金额。只有能申报的新证券占用本批的名额，已持有和已有挂买的证券
+继续占用名额。前序候选无法申报或用不完自己的预留，余额可供后序候选使用。
+同批卖款、日末股息、成交价低于限价带来的资金释放及成交后的名额，用于后续批次。
+
+收盘时规则尚未核实的候选以及受其资金和名额影响的后序候选显示“待核实”，可申报数量为 0。
+补齐规则后，沿用信号日的行情和收盘账户，并更新规则和申报前账户，另存一份修订。仍缺规则的
+候选不进入该批申报，后序候选可以使用释放的余额与名额。示例中的截止时间早于上交所 09:15
+开盘集合竞价，详见[上交所交易规则第 2.4.2 条](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)。
+
+```sh
+python main.py --study-id ma-baseline --date 2026-11-13 \
+  --cutoff 2026-11-16T09:00:00+08:00 \
+  --market /path/to/market-with-verified-rules.json --account /path/to/close-account.json \
+  --submission-account /path/to/pre-open-account.json \
+  --registry /path/to/research.sqlite \
+  --report /path/to/research-report.json --report-sha256 ORIGINAL_SHA256 \
+  --store /path/to/daily-plans.sqlite --revision-reason '申报前核对'
+```
+
+申报前快照须属于同一账户，在下一交易日集合竞价前采集。可用现金按该批申报前的已知余额
+导入，扣除已有买单冻结，不计当日派息或本批卖款。信号行情仍截止到信号日收盘。买入限价
+用已核实申报日涨停价，卖出限价用该日跌停价。`actual_fill_price` 保持 null。
 
 ## 账户输入 `AccountSnapshot`
 
@@ -99,8 +123,8 @@ MA 和 flag 分别通过不能组合为共享资金策略。账户中存在其�
 保留为失效记录。研究的 `ignore_while_open` 政策同时检查持仓和有效买单，相同
 `signal_id` 不重复计划；证券名额和资金由同一账户分配，不预用明日卖出释放的名额。
 有效买单还须提供明确的 `cash_budget`（含费用的原分配预算），缺失时暂停新计划。
-允许 `independent_signal_lots` 的通过版本也会从单证券仓位上限扣除已有市值和有效
-买单预算；退出按证券、原信号及挂单覆盖数量核对，只计划尚未覆盖的可卖余量。
+允许 `independent_signal_lots` 的通过版本在申报核算时也从单证券仓位上限扣除已有市值
+和有效买单预算。退出按证券、原信号及挂单覆盖数量核对，只计划尚未覆盖的可卖余量。
 
 ## 冻结、报告和通知
 

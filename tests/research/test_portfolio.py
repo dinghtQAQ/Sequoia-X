@@ -794,6 +794,48 @@ def test_opening_price_cannot_resize_pre_auction_allocation(
     assert result.daily_nav[-1].nav == 7000 + 300 * opening_price
 
 
+def test_opening_buys_reallocate_unused_cash_before_matching(tmp_path, protocol_data):
+    from sequoia_x.research.portfolio import PortfolioPolicy, run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=2,
+        changes={
+            (1, "AAA"): dict(open=8.8, high=8.8, low=8.8, close=8.8),
+            (1, "BBB"): dict(open=9.5, high=9.5, low=9.5, close=9.5),
+        },
+        state_changes={
+            (1, "AAA"): dict(limit_down=8, limit_up=9),
+            (1, "BBB"): dict(limit_down=9, limit_up=10),
+        },
+    )
+    execution = _execution()
+    selection = PortfolioPolicy(daily_entry_slots=2, selection="symbol_order", seed=7)
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        initial_capital=30000,
+        max_position_fraction=2 / 3,
+        max_positions=2,
+    )
+    signals = tuple(
+        Signal(symbol=symbol, signal_date=sample.calendar[0]) for symbol in ("AAA", "BBB")
+    )
+    result = run_portfolio(sample, frozen, execution, selection, signals=signals)
+
+    assert [order.cash_budget for order in result.orders] == [20000, 20000]
+    assert result.daily_nav[0].frozen_cash == 30000
+    assert [(fill.symbol, fill.reserved_cash) for fill in result.fills] == [
+        ("AAA", 18000),
+        ("BBB", 12000),
+    ]
+    assert [fill.quantity for fill in result.fills] == [2000, 1200]
+    assert result.daily_nav[-1].cash == 1000
+
+
 def test_pay_date_cash_cannot_fund_that_days_opening_buy(
     tmp_path: Path,
     protocol_data: dict,

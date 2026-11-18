@@ -42,6 +42,14 @@ def render_plan(frozen: FrozenPlan) -> str:
         lines.append(
             f"账户来源：{plan.account.source} | 账户证据类型：{plan.account.evidence_kind}"
         )
+    if plan.submission_account:
+        current = plan.submission_account
+        lines.append(
+            f"申报前账户来源：{current.source} | 快照时点：{current.as_of.isoformat()}"
+            f" | 账户摘要：{current.snapshot_id}"
+        )
+    if plan.rules_as_of:
+        lines.append(f"申报规则时点：{plan.rules_as_of.isoformat()}")
     if plan.report_file_sha256:
         lines.append(f"原始研究报告 SHA256：{plan.report_file_sha256}")
     lines.extend(f"原因：{reason}" for reason in plan.reasons)
@@ -71,6 +79,7 @@ def render_plan(frozen: FrozenPlan) -> str:
             )
         if item.order:
             order = item.order
+            budget_label = "资金预算" if order.close_reserved_cash is None else "资金预算上限"
             lines.extend(
                 [
                     f"条件：{order.side} | {order.trigger} | 申报日：{order.session or '待核实'}",
@@ -78,10 +87,14 @@ def render_plan(frozen: FrozenPlan) -> str:
                     f" | 限价：{order.limit_price} | 规则来源：{order.rules_source or '未核实'}",
                     f"请求数量：{order.requested_quantity}"
                     f" | 条件可申报数量：{order.planned_quantity}"
-                    f" | 资金预算：{order.cash_budget:.2f}",
+                    f" | {budget_label}：{order.cash_budget:.2f}",
                     f"有效期：{order.valid_until or '待核实'} 当日 | 实际成交价：无（未执行）",
                 ]
             )
+            if order.close_reserved_cash is not None:
+                cash = order.submission_reserved_cash
+                reserved = f"{cash:.2f}" if cash is not None else "待核实"
+                lines.append(f"收盘预留：{order.close_reserved_cash:.2f} | 申报需冻结：{reserved}")
             lines.extend(f"失效/执行限制：{reason}" for reason in order.invalidation)
         if item.holding_sessions is not None:
             lines.append(

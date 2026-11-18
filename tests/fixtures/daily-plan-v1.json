@@ -1,0 +1,89 @@
+{
+  "plan_id": "sha256:551f8ffdf256d9bc218c24d1f2545d483791a6d5a36bb3662fab6c92ada43459",
+  "revision": 1,
+  "parent_id": null,
+  "plan": {
+    "schema_version": 1,
+    "planner_version": "daily-plan-v1",
+    "planner_fingerprint": "legacy-fixture",
+    "request": {
+      "study_id": "legacy-study",
+      "signal_date": "2026-11-13",
+      "data_cutoff": "2026-11-13T18:00:00+08:00",
+      "revision_reason": "日常计算"
+    },
+    "status": "ready",
+    "reasons": [],
+    "strategy_version": "controlled-ma",
+    "strategy_family": "ma",
+    "protocol_id": null,
+    "experiment_id": null,
+    "report_id": null,
+    "report_sha256": null,
+    "report_file_sha256": null,
+    "evidence_kind": null,
+    "research_fingerprint": null,
+    "execution_policy_id": null,
+    "selection_policy_id": null,
+    "market_snapshot_id": null,
+    "market_input_id": null,
+    "market_manifest": null,
+    "market_as_of": null,
+    "sync_failures": [],
+    "account": null,
+    "account_snapshot_id": null,
+    "next_session": "2026-11-16",
+    "ordering_basis": "中性顺序",
+    "items": [
+      {
+        "item_id": "fixture",
+        "kind": "candidate",
+        "symbol": "600001",
+        "signal_date": "2026-11-13",
+        "data_cutoff": "2026-11-13T18:00:00+08:00",
+        "strategy_version": "controlled-ma",
+        "protocol_id": null,
+        "experiment_id": null,
+        "report_id": null,
+        "execution_policy_id": null,
+        "display_order": 1,
+        "ordering_basis": "中性顺序",
+        "ranking_score": null,
+        "state": "pending_entry",
+        "reasons": [],
+        "signal_id": null,
+        "features": [],
+        "raw_close": null,
+        "raw_close_date": null,
+        "market_state": null,
+        "order": {
+          "side": "buy",
+          "session": "2026-11-16",
+          "trigger": "信号后下一市场交易日开盘限价入场",
+          "valid_until": "2026-11-16",
+          "minimum_price": 9.0,
+          "maximum_price": 11.0,
+          "limit_price": 11.0,
+          "rules_source": "controlled-fixture",
+          "rules": null,
+          "requested_quantity": 1000,
+          "planned_quantity": 900,
+          "cash_budget": 10000.0,
+          "actual_fill_price": null,
+          "invalidation": [
+            "未触发则失效"
+          ]
+        },
+        "exit_rule": null,
+        "max_position_fraction": null,
+        "holding_sessions": null,
+        "exit_not_before": null
+      }
+    ],
+    "limitations": [
+      "条件申报价格不等于实际成交价；本计划不提交订单。",
+      "未验证收益排序，展示顺序不代表收益优先级；不估计单股胜率或承诺收益。",
+      "单策略研究通过不代表 MA/flag 共享资金联合策略通过。"
+    ]
+  }
+}

@@ -194,6 +194,35 @@ def test_approved_b0_uses_neutral_order_raw_prices_and_conditional_limits(approv
     )
 
 
+def test_close_cash_estimate_does_not_consume_unused_submission_budget(approved_example):
+    registry, report = approved_example
+    market = market_for(symbols=("600001", "600002", "600003"))
+    market = market.model_copy(
+        update={
+            "next_session_rules": (
+                market.next_session_rules[0].model_copy(update={"limit_up": 20.00}),
+                market.next_session_rules[1].model_copy(
+                    update={"limit_down": 9, "limit_up": 11.99}
+                ),
+                market.next_session_rules[2],
+            )
+        }
+    )
+    account = account_for(
+        available_cash=30000,
+        nav=66666.67,
+        positions=(position_for(market, quantity=2000, held_sessions=59) | {"symbol": "600003"},),
+    )
+    plan = generate_plan(registry, request_for(), market=market, account=account, report=report)
+    assert plan.status == "ready", plan.reasons
+    a, b = (item.order for item in plan.items if item.kind == "candidate" and item.order)
+    assert [a.planned_quantity, b.planned_quantity] == [900, 1000]
+    assert [a.cash_budget, b.cash_budget] == [20000, 20000]
+    assert [a.close_reserved_cash, b.close_reserved_cash] == [20000, 10000]
+    assert [a.submission_reserved_cash, b.submission_reserved_cash] == [18001.8, 11991.2]
+    assert a.actual_fill_price is b.actual_fill_price is None
+
+
 def test_report_and_mock_bark_share_the_same_frozen_date_and_full_content(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -436,6 +465,65 @@ def test_next_session_rules_must_be_known_before_cutoff(approved_example):
     assert all(item.order.limit_price is None for item in plan.items)
 
 
+def test_next_session_rules_and_current_cash_resolve_the_frozen_candidates(
+    tmp_path, approved_example
+):
+    from sequoia_x.planning.store import PlanStore
+
+    registry, report = approved_example
+    market = market_for()
+    b_rule = market.next_session_rules[1]
+    close_market = market.model_copy(update={"next_session_rules": (b_rule,)})
+    closing_account = account_for()
+    close = generate_plan(
+        registry, request_for(), market=close_market, account=closing_account, report=report
+    )
+    assert [item.state for item in close.items] == ["candidate", "candidate"]
+    assert [item.order.planned_quantity for item in close.items] == [0, 0]
+    assert "前序候选" in close.items[1].reasons[0]
+    store = PlanStore(tmp_path / "plans.sqlite")
+    first = store.freeze(close)
+
+    session = b_rule.effective_date
+    cutoff = datetime.combine(session, datetime.min.time(), ZONE).replace(hour=9)
+    request = request_for().model_copy(update={"data_cutoff": cutoff})
+    rules = (
+        market.next_session_rules[0].model_copy(update={"is_st": True, "available_on": session}),
+        b_rule,
+    )
+    open_market = market.model_copy(update={"rules_as_of": cutoff, "next_session_rules": rules})
+    current_account = account_for(as_of=cutoff, available_cash=9000)
+    revised = generate_plan(
+        registry,
+        request,
+        market=open_market,
+        account=closing_account,
+        submission_account=current_account,
+        report=report,
+    )
+    assert revised.status == "ready", revised.reasons
+    a, b = revised.items
+    assert a.state == "invalidated" and a.order.planned_quantity == 0
+    assert b.state == "pending_entry" and b.order.planned_quantity == 500
+    assert b.order.cash_budget == 30000 and b.order.close_reserved_cash == 30000
+    assert b.order.submission_reserved_cash == 8801
+    second = store.freeze(revised)
+    assert second.parent_id == first.plan_id and revised.request.signal_date == ON
+    assert store.get(first.plan_id) == first and store.get(second.plan_id) == second
+
+    late = request.model_copy(update={"data_cutoff": cutoff.replace(minute=15)})
+    rejected = generate_plan(
+        registry,
+        late,
+        market=open_market,
+        account=closing_account,
+        submission_account=current_account,
+        report=report,
+    )
+    assert rejected.status == "data_unavailable"
+    assert all(item.order is None for item in rejected.items)
+
+
 def position_for(market, *, held_sessions=60, version="ma-v1", quantity=100, **changes):
     acquired = [day for day in market.snapshot.calendar if day <= ON][-held_sessions]
     return dict(
@@ -541,6 +629,28 @@ def test_plan_archive_detects_tampering(tmp_path):
         connection.execute("UPDATE plans SET payload = replace(payload, '日常计算', '事后改写')")
     with pytest.raises(ValueError, match="完整性"):
         store.get(frozen.plan_id)
+
+
+def test_archive_reads_a_buy_plan_frozen_before_allocation_fields(tmp_path):
+    import sqlite3
+    from hashlib import sha256
+
+    from sequoia_x.planning.reporting import render_plan
+    from sequoia_x.planning.store import PlanStore
+
+    payload = (Path(__file__).parent / "fixtures/daily-plan-v1.json").read_text()
+    plan_id = json.loads(payload)["plan_id"]
+    store = PlanStore(tmp_path / "plans.sqlite")
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "INSERT INTO plans (plan_id, payload, digest) VALUES (?, ?, ?)",
+            (plan_id, payload, sha256(payload.encode()).hexdigest()),
+        )
+    frozen = store.get(plan_id)
+    assert frozen.plan.plan_id == plan_id
+    assert frozen.plan.items[0].order.planned_quantity == 900
+    assert "资金预算：10000.00" in render_plan(frozen)
+    assert "收盘预留" not in render_plan(frozen)
 
 
 def upgrade_contract(tmp_path, approved_example, *, independent=False):
@@ -674,7 +784,8 @@ def test_independent_lots_respect_existing_symbol_exposure_and_pending_budgets(
         item for item in plan.items if item.kind == "candidate" and item.symbol == "600001"
     )
     assert plan.status == "ready", plan.reasons
-    assert candidate.state == "invalidated" and candidate.order is None
+    assert candidate.state == "invalidated" and candidate.order.planned_quantity == 0
+    assert candidate.order.submission_reserved_cash == 0
     assert "单仓上限" in candidate.reasons[0]
 
 

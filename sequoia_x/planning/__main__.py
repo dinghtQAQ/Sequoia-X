@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> None:
     generate.add_argument("--cutoff", type=datetime.fromisoformat)
     generate.add_argument("--market", type=Path)
     generate.add_argument("--account", type=Path)
+    generate.add_argument("--submission-account", type=Path, help="开盘集合竞价前的最新账户快照")
     generate.add_argument("--report", type=Path)
     generate.add_argument("--report-sha256")
     generate.add_argument("--registry", type=Path, default=Path("data/research.sqlite"))
@@ -54,7 +55,7 @@ def main(argv: list[str] | None = None) -> None:
             frozen = store.get(args.plan_id)
         else:
             errors = []
-            market = account = report = None
+            market = report = None
             if args.market:
                 try:
                     market = MarketSnapshot.model_validate_json(
@@ -62,13 +63,18 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 except (ValueError, OSError) as error:
                     errors.append(f"行情输入不可用：{error}")
-            if args.account:
+
+            def read_account(path: Path | None, label: str) -> AccountSnapshot | None:
+                if path is None:
+                    return None
                 try:
-                    account = AccountSnapshot.model_validate_json(
-                        args.account.read_text(encoding="utf8")
-                    )
+                    return AccountSnapshot.model_validate_json(path.read_text(encoding="utf8"))
                 except (ValueError, OSError) as error:
-                    errors.append(f"账户输入不可用：{error}")
+                    errors.append(f"{label}输入不可用：{error}")
+                    return None
+
+            account = read_account(args.account, "收盘账户")
+            submission_account = read_account(args.submission_account, "申报前账户")
             if args.report or args.report_sha256:
                 try:
                     if not args.report or not args.report_sha256:
@@ -88,6 +94,7 @@ def main(argv: list[str] | None = None) -> None:
                     request,
                     market=market,
                     account=account,
+                    submission_account=submission_account,
                     report=report,
                     input_errors=tuple(errors),
                     report_file_sha256=args.report_sha256 if report else None,
