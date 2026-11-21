@@ -125,9 +125,7 @@ def summarize(
         or bool(early)
         or any(lot.valuation_status != "current" for lot in open_lots)
     )
-    coverage_met = (
-        not incomplete and not missing_events and minimum is not None and len(cohorts) >= minimum
-    )
+    minimum_met = len(cohorts) >= minimum if minimum is not None else None
     gaps = ["尚未取得前瞻样本的依赖调整、有效样本及功效证据"]
     if baseline is None:
         gaps.append("无可核对的已采用历史对照")
@@ -200,7 +198,8 @@ def summarize(
         observed_events=observed,
         missing_required_events=missing_events,
         minimum_mature_signal_dates=minimum,
-        collection_threshold_met=coverage_met,
+        event_coverage_met=not incomplete and not missing_events,
+        minimum_mature_signal_dates_met=minimum_met,
         reviewed_dates=tuple(sorted(review_dates)),
         missed_review_dates=missed_review_dates,
         next_review_date=next_review,

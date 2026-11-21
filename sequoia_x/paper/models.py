@@ -153,6 +153,7 @@ class PaperAlert(FrozenModel):
 
 class PaperSubmission(FrozenModel):
     kind: Literal["submission"] = "submission"
+    exit_only: bool = False
     status: Literal["registered", "paused"] = "registered"
     execution_gaps: tuple[str, ...] = ()
     recorded_at: datetime
@@ -292,7 +293,9 @@ class PaperReport(FrozenModel):
     observed_events: dict[CoverageEvent, int]
     missing_required_events: tuple[CoverageEvent, ...]
     minimum_mature_signal_dates: int | None
-    collection_threshold_met: bool
+    event_coverage_met: bool
+    minimum_mature_signal_dates_met: bool | None
+    collection_threshold_met: Literal[False] = False
     effective_sample_status: Literal["not_established"] = "not_established"
     reviewed_dates: tuple[date, ...]
     missed_review_dates: tuple[date, ...]

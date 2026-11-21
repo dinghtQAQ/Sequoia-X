@@ -3,6 +3,8 @@
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
+import pytest
+
 from sequoia_x.planning.store import PlanStore
 from sequoia_x.research.registry import ResearchRegistry
 from tests.test_planning import ON, ZONE, market_for
@@ -434,7 +436,7 @@ def test_64_session_paper_ledger_agrees_with_frozen_research_mechanics(
     account, clock, plans, registry, report, market = ready_run(
         tmp_path,
         approved_example,
-        minimum_mature_signal_dates=2,
+        minimum_mature_signal_dates=1,
     )
     first = account.history()[-1]
     assert first.kind == "day" and first.plan_id
@@ -491,6 +493,8 @@ def test_64_session_paper_ledger_agrees_with_frozen_research_mechanics(
     assert (
         final.portfolio_net_return == 0.00172 and final.evidence_status == "insufficient_evidence"
     )
+    assert final.event_coverage_met and final.minimum_mature_signal_dates_met
+    assert final.effective_sample_status == "not_established"
     assert not final.collection_threshold_met and final.mature_signal_dates == (ON,)
     assert plans.get(first.plan_id) == frozen_plan
 
@@ -703,9 +707,11 @@ def test_missing_preopen_rule_pauses_affected_security_and_execution_coverage(
     assert report.verified_execution_sessions == 0 and on in report.execution_gap_sessions
 
 
+@pytest.mark.parametrize("arrives_pre_open", [False, True])
 def test_old_position_exits_under_its_own_contract_after_new_approval(
     tmp_path,
     approved_example,
+    arrives_pre_open,
 ):
     from tests.test_planning import upgrade_contract
 
@@ -713,23 +719,25 @@ def test_old_position_exits_under_its_own_contract_after_new_approval(
         tmp_path,
         approved_example,
     )
+    upgraded_path = tmp_path / "reviewed-upgrade"
+    upgraded_path.mkdir()
     for count in range(1, 61):
         on = ON + timedelta(days=count)
         clock.set(on, 9)
         assert account.submit(plans, registry, market, report=original_report).kind == "submission"
-        observed = following(
-            market,
-            {
+        changes = {}
+        if count == 1:
+            changes = {
                 "600001": {"volume": 100},
                 "600002": {"open": 17.6, "high": 17.6},
             }
-            if count == 1
-            else None,
-        )
+        elif 55 <= count <= 59:
+            changes["600002"] = {"close": 14.9}
+        elif count == 60:
+            changes["600002"] = {"close": 17.5, "high": 17.5, "volume": 8000}
+        observed = following(market, changes)
         clock.set(on, 18)
-        if count == 60:
-            upgraded_path = tmp_path / "reviewed-upgrade"
-            upgraded_path.mkdir()
+        if count == 60 and not arrives_pre_open:
             registry, next_report = upgrade_contract(upgraded_path, approved_example)
         else:
             next_report = original_report
@@ -737,10 +745,19 @@ def test_old_position_exits_under_its_own_contract_after_new_approval(
         assert closing.kind == "day"
         market = observed
 
-    assert closing.exit_only
+    assert closing.exit_only is (not arrives_pre_open)
     assert closing.baseline.report_id == original_report.report_id
     on = ON + timedelta(days=61)
     clock.set(on, 9)
+    original_close = plans.get(closing.plan_id)
+    if arrives_pre_open:
+        registry, next_report = upgrade_contract(upgraded_path, approved_example)
+        candidate = next(
+            item
+            for item in original_close.plan.items
+            if item.kind == "candidate" and item.signal_id
+        )
+        assert candidate.order.planned_quantity > 0
     booked = account.submit(plans, registry, market, report=next_report)
     assert booked.kind == "submission", booked
     assert account.submit(plans, registry, market, report=next_report) == booked
@@ -751,6 +768,15 @@ def test_old_position_exits_under_its_own_contract_after_new_approval(
     assert actual_plan.strategy_version == "ma-v2"
     item = next(item for item in actual_plan.items if item.item_id == order.item_id)
     assert item.report_id == original_report.report_id
+    assert booked.exit_only
+    assert plans.get(original_close.plan_id) == original_close
+    if arrives_pre_open:
+        retained = next(item for item in actual_plan.items if item.signal_id == candidate.signal_id)
+        assert retained.symbol == candidate.symbol and retained.features == candidate.features
+        assert retained.display_order == candidate.display_order
+        assert retained.order.trigger == candidate.order.trigger
+        assert retained.order.planned_quantity == 0 and retained.state == "invalidated"
+        assert any("盘前" in reason for reason in retained.reasons)
 
     clock.set(on, 18)
     observed = following(market)

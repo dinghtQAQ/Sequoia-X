@@ -242,6 +242,28 @@ def _candidates(plan: DailyPlan) -> tuple[tuple, ...]:
     )
 
 
+def _retain_close_candidates(plan: DailyPlan, close: DailyPlan) -> DailyPlan:
+    items = [item for item in plan.items if item.kind != "candidate"]
+    for candidate in close.items:
+        if candidate.kind != "candidate":
+            continue
+        if candidate.order is not None:
+            candidate = candidate.model_copy(
+                update={
+                    "state": "invalidated",
+                    "reasons": (*candidate.reasons, "盘前通过版本变化，仅允许原持仓退出"),
+                    "order": candidate.order.model_copy(
+                        update={
+                            "planned_quantity": 0,
+                            "submission_reserved_cash": 0.0,
+                        }
+                    ),
+                }
+            )
+        items.append(candidate)
+    return plan.model_copy(update={"items": tuple(items), "ordering_basis": close.ordering_basis})
+
+
 def _order_batch(
     plan: DailyPlan,
     on: date,
@@ -254,6 +276,11 @@ def _order_batch(
         terms = item.order
         if terms is None:
             continue
+        if exit_only and item.kind == "candidate":
+            if terms.planned_quantity:
+                raise ReconciliationError("仅处理原持仓退出时不能申报入场")
+            continue
+
         if (
             item.signal_id is None
             or item.strategy_version is None
@@ -660,16 +687,22 @@ class PaperAccount:
             if approved is None:
                 return alert("approval_unavailable", reasons)
             prior_lots = outstanding(last.lots)
-            if last.exit_only:
-                if not _can_exit_original(registry, request, last.baseline, approved, prior_lots):
-                    return alert("original_exit_unavailable", ("原持仓退出契约无法核对",))
-                if (
-                    report_sha != close_plan.plan.report_sha256
-                    or report_file_sha256 != close_plan.plan.report_file_sha256
-                ):
-                    return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
-            elif _baseline(approved, report_file_sha256) != last.baseline:
+            reference = _baseline(approved, report_file_sha256)
+            exit_only = reference != last.baseline
+            if exit_only and not _can_exit_original(
+                registry,
+                request,
+                last.baseline,
+                approved,
+                prior_lots,
+            ):
                 return alert("baseline_mismatch", ("申报对照与收盘冻结对照不一致",))
+            if last.exit_only and not exit_only:
+                return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
+            changed_exit_approval = exit_only and (
+                reference.report_sha256 != close_plan.plan.report_sha256
+                or report_file_sha256 != close_plan.plan.report_file_sha256
+            )
             rules_at = (market.rules_as_of or market.as_of).astimezone(MARKET_ZONE)
             held = {lot.symbol for lot in prior_lots if lot.quantity}
             if rules_at > now or any(
@@ -698,14 +731,16 @@ class PaperAccount:
                 report=report,
                 report_file_sha256=report_file_sha256,
             )
-            if not _usable_plan(plan, last.exit_only):
+            if not _usable_plan(plan, exit_only):
                 return alert("blocked_submission_plan", plan.reasons or ("申报计划未就绪",))
             if plan.planner_fingerprint != close_plan.plan.planner_fingerprint:
                 return alert("planner_implementation_changed", ("收盘后计划实现指纹已变化",))
+            if changed_exit_approval:
+                plan = _retain_close_candidates(plan, close_plan.plan)
             if _candidates(plan) != _candidates(close_plan.plan):
                 return alert("changed_frozen_candidates", ("盘前修订不能更改收盘候选与入场请求",))
             try:
-                orders = _order_batch(plan, on, last.baseline, exit_only=last.exit_only)
+                orders = _order_batch(plan, on, last.baseline, exit_only=exit_only)
             except ReconciliationError as error:
                 return alert("invalid_order_batch", (str(error),))
             if (
@@ -726,6 +761,7 @@ class PaperAccount:
                 raise ReconciliationError("申报缺少输入指纹")
             gaps = submission_gaps(orders, opening, last.baseline.execution)
             record = PaperSubmission(
+                exit_only=exit_only,
                 status="paused" if gaps else "registered",
                 execution_gaps=gaps,
                 recorded_at=persisted,
