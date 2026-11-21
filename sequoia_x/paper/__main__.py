@@ -11,7 +11,7 @@ from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.statistics import BaselineReport, load_report
 
 from .account import PaperAccount
-from .models import PaperAlert, PaperConfig, PaperDay
+from .models import PaperAlert, PaperConfig, PaperDay, PaperSubmission
 
 
 def _inputs(
@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
         print(result.model_dump_json())
         if isinstance(result, PaperAlert) or (
-            isinstance(result, PaperDay) and result.status == "paused"
+            isinstance(result, (PaperDay, PaperSubmission)) and result.status == "paused"
         ):
             parser.exit(2)
     except (ValueError, KeyError, OSError, sqlite3.DatabaseError) as error:

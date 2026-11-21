@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
-from sequoia_x.planning.approval import ApprovedStrategy, resolve_strategy
+from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_strategy
 from sequoia_x.planning.daily import MARKET_ZONE, OPENING_AUCTION_START, generate_plan
 from sequoia_x.planning.models import DailyPlan, MarketSnapshot, PlanRequest
 from sequoia_x.planning.store import PlanStore
@@ -22,6 +22,8 @@ from .models import (
     PaperAlert,
     PaperBaseline,
     PaperCancellation,
+    PaperCancellationDraft,
+    PaperCloseDraft,
     PaperConfig,
     PaperDay,
     PaperEvent,
@@ -32,6 +34,7 @@ from .models import (
     PaperReview,
     PaperStarted,
     PaperSubmission,
+    PaperSubmissionDraft,
 )
 from .reporting import summarize
 from .settlement import (
@@ -42,6 +45,8 @@ from .settlement import (
     adjust_lots,
     outstanding,
     settle,
+    submission_gaps,
+    uncovered_reason,
 )
 
 CLOSE = time(15)
@@ -69,6 +74,19 @@ def _submission(events: tuple[PaperEvent, ...], session: date) -> PaperSubmissio
             if isinstance(event, PaperSubmission) and event.session == session
         ),
         None,
+    )
+
+
+def _submission_input_matches(
+    submission: PaperSubmission,
+    input_id: str | None,
+    report_sha: str | None,
+    report_file_sha256: str | None,
+) -> bool:
+    return (
+        submission.input_id == input_id
+        and submission.plan_report_sha256 == report_sha
+        and submission.plan_report_file_sha256 == report_file_sha256
     )
 
 
@@ -164,6 +182,39 @@ def _baseline(approved: ApprovedStrategy, report_file_sha256: str | None) -> Pap
     )
 
 
+def _can_exit_original(
+    registry: ResearchRegistry,
+    request: PlanRequest,
+    baseline: PaperBaseline,
+    approved: ApprovedStrategy,
+    lots: tuple[PaperLot, ...],
+) -> bool:
+    latest = approved.frozen.protocol
+    if (
+        latest.strategy_version == baseline.strategy_version
+        or latest.universe != baseline.universe_id
+        or not any(lot.quantity for lot in lots)
+    ):
+        return False
+    original, _ = resolve_exit(registry, request, baseline.strategy_version)
+    return bool(
+        original
+        and original.frozen.protocol_id == baseline.protocol_id
+        and original.experiment_id == baseline.experiment_id
+        and original.report_id == baseline.report_id
+        and original.execution == baseline.execution
+    )
+
+
+def _usable_plan(plan: DailyPlan, exit_only: bool) -> bool:
+    if exit_only:
+        # The existing planner bars mixed entries and verifies the old position exits.
+        return plan.status == "data_unavailable" and plan.reasons == (
+            "账户含其他策略版本的持仓/挂单，未独立验证共享资金联合策略",
+        )
+    return plan.status in ("ready", "no_candidates")
+
+
 def _candidates(plan: DailyPlan) -> tuple[tuple, ...]:
     """申报只允许补齐预知规则及分配，不回填信号或盘前改变请求。"""
     return tuple(
@@ -191,7 +242,13 @@ def _candidates(plan: DailyPlan) -> tuple[tuple, ...]:
     )
 
 
-def _order_batch(plan: DailyPlan, on: date) -> tuple[PaperOrder, ...]:
+def _order_batch(
+    plan: DailyPlan,
+    on: date,
+    baseline: PaperBaseline,
+    *,
+    exit_only: bool,
+) -> tuple[PaperOrder, ...]:
     result = []
     for item in plan.items:
         terms = item.order
@@ -204,6 +261,15 @@ def _order_batch(plan: DailyPlan, on: date) -> tuple[PaperOrder, ...]:
             or terms.valid_until != on
         ):
             raise ReconciliationError("订单缺少信号、策略或该 DAY 批次的有效期")
+        if (
+            item.strategy_version != baseline.strategy_version
+            or item.protocol_id != baseline.protocol_id
+            or item.experiment_id != baseline.experiment_id
+            or item.report_id != baseline.report_id
+            or item.execution_policy_id != baseline.execution.policy_id
+            or (exit_only and terms.side != "sell")
+        ):
+            raise ReconciliationError("申报批次的订单与纸面账户的原通过契约不一致")
         result.append(
             PaperOrder(
                 order_id=f"{on}:{terms.side}:{item.signal_id}",
@@ -305,6 +371,11 @@ class PaperAccount:
                 if existing.input_id == input_id:
                     return existing
                 return alert("already_reconciled", ("已结算的观察不能替换",))
+            for event in events:
+                if isinstance(event, PaperCloseDraft) and event.day.session == on:
+                    if event.day.input_id != input_id:
+                        return alert("already_staged_close", ("收盘观察已持久登记，不能替换",))
+                    return self._confirm_close(connection, events, config, plans, event)
             last = days[-1] if days else None
             expected = last.next_session if last else config.first_session
             if on != expected:
@@ -334,6 +405,18 @@ class PaperAccount:
             if baseline and market.snapshot.manifest.universe_id != baseline.universe_id:
                 return alert("observed_universe_mismatch", ("收盘行情股票池与冻结对照不一致",))
             prior_lots = outstanding(last.lots) if last else ()
+            acquired = min(
+                (lot.acquired_on for lot in prior_lots if lot.quantity),
+                default=on,
+            )
+            recorded_holding_sessions = tuple(
+                day.session for day in days if day.session >= acquired
+            )
+            observed_holding_sessions = tuple(
+                day for day in market.snapshot.calendar if acquired <= day < on
+            )
+            if recorded_holding_sessions != observed_holding_sessions:
+                return alert("changed_holding_calendar", ("持仓期间已登记的交易日历发生变化",))
             opening_cash = last.cash if last else cash_amount(config.initial_cash)
             submitted = _submission(events, on)
             exclusion = next(
@@ -385,36 +468,60 @@ class PaperAccount:
                 for lot in account.lots
                 if lot.quantity and lot.valuation_status == "unreliable"
             )
+            holding_gaps = tuple(
+                f"{lot.symbol}:holding:{lot.exit_preview_reason}"
+                for lot in account.lots
+                if lot.quantity and uncovered_reason(lot.exit_preview_reason)
+            )
+            fill_gaps = tuple(
+                f"{outcome.order.symbol}:{outcome.order.terms.side}:{outcome.fill.reason}"
+                for outcome in account.orders
+                if outcome.fill and uncovered_reason(outcome.fill.reason)
+            )
+            gaps = tuple(
+                dict.fromkeys(
+                    (*(submitted.execution_gaps if submitted else ()), *holding_gaps, *fill_gaps)
+                )
+            )
+            data_errors.extend(f"持仓执行模型未覆盖：{gap}" for gap in holding_gaps)
+            if holding_gaps or fill_gaps:
+                alert("execution_coverage_gap", tuple(dict.fromkeys((*holding_gaps, *fill_gaps))))
             plan = None
-            day_reasons = []
+            exit_only = False
+            day_reasons = [f"执行覆盖缺口：{gap}" for gap in gaps]
             if now.date() == on:
                 request = PlanRequest(study_id=config.study_id, signal_date=on, data_cutoff=now)
                 approved, _ = resolve_strategy(registry, request, report)
                 reference = None
                 if approved:
                     reference = _baseline(approved, report_file_sha256)
-                    if cash_amount(approved.frozen.protocol.trading.initial_capital) != cash_amount(
-                        config.initial_cash
-                    ):
-                        data_errors.append("纸面起始资金与通过版本不一致")
-                    if config.first_session <= reference.research_data_cutoff:
-                        data_errors.append("纸面观察与历史研究数据窗口重叠")
                     if baseline and reference != baseline:
-                        data_errors.append("通过版本或报告与本账户冻结对照不一致")
-                plan = plans.freeze(
-                    generate_plan(
-                        registry,
-                        request,
-                        market=market,
-                        account=snapshot,
-                        report=report,
-                        report_file_sha256=report_file_sha256,
-                        input_errors=tuple(data_errors),
-                    )
+                        exit_only = _can_exit_original(
+                            registry,
+                            request,
+                            baseline,
+                            approved,
+                            account.lots,
+                        )
+                        if not exit_only:
+                            data_errors.append("通过版本或报告与本账户冻结对照不一致")
+                    if baseline is None:
+                        if reference.initial_capital != cash_amount(config.initial_cash):
+                            data_errors.append("纸面起始资金与通过版本不一致")
+                        if config.first_session <= reference.research_data_cutoff:
+                            data_errors.append("纸面观察与历史研究数据窗口重叠")
+                plan = generate_plan(
+                    registry,
+                    request,
+                    market=market,
+                    account=snapshot,
+                    report=report,
+                    report_file_sha256=report_file_sha256,
+                    input_errors=tuple(data_errors),
                 )
-                if baseline is None and plan.plan.status in ("ready", "no_candidates"):
+                if baseline is None and plan.status in ("ready", "no_candidates"):
                     baseline = reference
-                day_reasons.extend(plan.plan.reasons)
+                day_reasons.extend(plan.reasons)
             else:
                 day_reasons.append("迟到观察；未补发历史计划")
             if last and submitted is None:
@@ -448,12 +555,46 @@ class PaperAccount:
                 plan_id=plan.plan_id if plan else None,
                 submission_plan_id=submitted.plan_id if submitted else None,
                 excluded_submission=exclusion is not None,
+                exit_only=exit_only,
+                execution_gaps=gaps,
                 orders=account.orders,
                 lots=account.lots,
                 actions=account.actions,
             )
-            self._journal.append(connection, result)
-            return result
+            draft = PaperCloseDraft(recorded_at=persisted, day=result, plan=plan)
+            self._journal.append(connection, draft)
+
+        with self._journal.write() as (connection, events):
+            return self._confirm_close(connection, events, config, plans, draft)
+
+    def _confirm_close(
+        self,
+        connection: sqlite3.Connection,
+        events: tuple[PaperEvent, ...],
+        config: PaperConfig,
+        plans: PlanStore,
+        draft: PaperCloseDraft,
+    ) -> PaperDay:
+        for day in _days(events):
+            if day.session == draft.day.session:
+                return day
+        now = self._now(config)
+        day = draft.day.model_copy(update={"recorded_at": now})
+        if draft.plan is not None:
+            if now.date() == day.session:
+                archived = plans.freeze(draft.plan)
+                if archived.plan_id != day.plan_id:
+                    raise ReconciliationError("发布的计划与已持久登记内容不一致")
+            else:
+                day = day.model_copy(
+                    update={
+                        "plan_id": None,
+                        "status": "paused",
+                        "reasons": (*day.reasons, "迟到观察；未补发历史计划"),
+                    }
+                )
+        self._journal.append(connection, day)
+        return day
 
     def submit(
         self,
@@ -472,34 +613,40 @@ class PaperAccount:
             on = now.date()
             input_id = market.snapshot_id if market else None
             alert = self._alerts(connection, events, now, on, "submit", input_id)
+            report_sha = sha256(report.model_dump_json().encode()).hexdigest() if report else None
             existing = _submission(events, on)
             if existing:
-                if (
-                    existing.input_id == input_id
-                    and existing.baseline_report_file_sha256 == report_file_sha256
-                    and report is not None
-                    and existing.baseline_report_sha256
-                    == sha256(report.model_dump_json().encode()).hexdigest()
-                ):
+                if _submission_input_matches(existing, input_id, report_sha, report_file_sha256):
                     return existing
                 return alert("already_submitted", ("该会话的申报已经冻结，不能替换",))
             if now.time() >= OPENING_AUCTION_START:
                 return alert("late_submission", ("已到开盘集合竞价，不能补录事前申报",))
+            for event in events:
+                if isinstance(event, PaperSubmissionDraft) and event.submission.session == on:
+                    draft = event.submission
+                    if not _submission_input_matches(
+                        draft, input_id, report_sha, report_file_sha256
+                    ):
+                        return alert(
+                            "already_staged", ("已经持久保存原申报草案，不能选择其他输入",)
+                        )
+                    return self._confirm_submission(connection, events, config, plans, event)
             days = _days(events)
             last = days[-1] if days else None
             if last is None or last.next_session != on or last.plan_id is None:
                 return alert("missing_close_plan", ("缺少与该会话相连的已登记收盘计划",))
             close_plan = plans.get(last.plan_id)
-            if close_plan.plan.status not in ("ready", "no_candidates") or last.baseline is None:
+            if last.baseline is None or not _usable_plan(close_plan.plan, last.exit_only):
                 return alert("blocked_close_plan", close_plan.plan.reasons or ("没有冻结通过版本",))
             if input_errors:
                 return alert("invalid_submission_input", input_errors)
             if market is None:
                 return alert("missing_submission_input", ("缺少申报前核对输入",))
-            if (
-                market.sync_failures
-                or _signal_input_id(market, last.session, on) != last.signal_input_id
-            ):
+            if market.sync_failures:
+                return alert(
+                    "submission_sync_failed", ("单股同步失败：" + ",".join(market.sync_failures),)
+                )
+            if _signal_input_id(market, last.session, on) != last.signal_input_id:
                 return alert("changed_signal_input", ("申报输入改变了收盘已冻结的信号行情或日历",))
             if close_plan.plan.plan_id != last.plan_id or close_plan.plan.account != last.account:
                 return alert("close_account_mismatch", ("冻结计划未使用该日纸面账户快照",))
@@ -512,9 +659,17 @@ class PaperAccount:
             approved, reasons = resolve_strategy(registry, request, report)
             if approved is None:
                 return alert("approval_unavailable", reasons)
-            if _baseline(approved, report_file_sha256) != last.baseline:
-                return alert("baseline_mismatch", ("申报对照与收盘冻结对照不一致",))
             prior_lots = outstanding(last.lots)
+            if last.exit_only:
+                if not _can_exit_original(registry, request, last.baseline, approved, prior_lots):
+                    return alert("original_exit_unavailable", ("原持仓退出契约无法核对",))
+                if (
+                    report_sha != close_plan.plan.report_sha256
+                    or report_file_sha256 != close_plan.plan.report_file_sha256
+                ):
+                    return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
+            elif _baseline(approved, report_file_sha256) != last.baseline:
+                return alert("baseline_mismatch", ("申报对照与收盘冻结对照不一致",))
             rules_at = (market.rules_as_of or market.as_of).astimezone(MARKET_ZONE)
             held = {lot.symbol for lot in prior_lots if lot.quantity}
             if rules_at > now or any(
@@ -543,14 +698,14 @@ class PaperAccount:
                 report=report,
                 report_file_sha256=report_file_sha256,
             )
-            if plan.status not in ("ready", "no_candidates"):
-                return alert("blocked_submission_plan", plan.reasons)
+            if not _usable_plan(plan, last.exit_only):
+                return alert("blocked_submission_plan", plan.reasons or ("申报计划未就绪",))
             if plan.planner_fingerprint != close_plan.plan.planner_fingerprint:
                 return alert("planner_implementation_changed", ("收盘后计划实现指纹已变化",))
             if _candidates(plan) != _candidates(close_plan.plan):
                 return alert("changed_frozen_candidates", ("盘前修订不能更改收盘候选与入场请求",))
             try:
-                orders = _order_batch(plan, on)
+                orders = _order_batch(plan, on, last.baseline, exit_only=last.exit_only)
             except ReconciliationError as error:
                 return alert("invalid_order_batch", (str(error),))
             if (
@@ -561,7 +716,6 @@ class PaperAccount:
                 > last.cash
             ):
                 return alert("invalid_reserved_cash", ("事前冻结资金超过可用现金",))
-            frozen = plans.freeze(plan)
             persisted = self._now(config)
             if persisted.date() != on or persisted.time() >= OPENING_AUCTION_START:
                 return self._alerts(connection, events, persisted, on, "submit", input_id)(
@@ -570,21 +724,67 @@ class PaperAccount:
                 )
             if input_id is None:
                 raise ReconciliationError("申报缺少输入指纹")
+            gaps = submission_gaps(orders, opening, last.baseline.execution)
             record = PaperSubmission(
+                status="paused" if gaps else "registered",
+                execution_gaps=gaps,
                 recorded_at=persisted,
                 session=on,
                 close_plan_id=last.plan_id,
-                plan_id=frozen.plan_id,
+                plan_id=plan.plan_id,
                 input_id=input_id,
                 baseline_report_id=last.baseline.report_id,
-                baseline_report_sha256=last.baseline.report_sha256,
-                baseline_report_file_sha256=last.baseline.report_file_sha256,
+                plan_report_sha256=sha256(approved.report.model_dump_json().encode()).hexdigest(),
+                plan_report_file_sha256=report_file_sha256,
                 account=opening_account,
                 orders=orders,
                 action_ids=_actions_for(market, on, prior_lots),
             )
-            self._journal.append(connection, record)
-            return record
+            draft = PaperSubmissionDraft(recorded_at=persisted, submission=record, plan=plan)
+            self._journal.append(connection, draft)
+
+        # Only the original, already durable terms can be certified for this auction.
+        with self._journal.write() as (connection, events):
+            return self._confirm_submission(connection, events, config, plans, draft)
+
+    def _confirm_submission(
+        self,
+        connection: sqlite3.Connection,
+        events: tuple[PaperEvent, ...],
+        config: PaperConfig,
+        plans: PlanStore,
+        draft: PaperSubmissionDraft,
+    ) -> PaperSubmission | PaperAlert:
+        submission = draft.submission
+        existing = _submission(events, submission.session)
+        if existing:
+            return existing
+        archived = plans.freeze(draft.plan)
+        if archived.plan_id != submission.plan_id:
+            raise ReconciliationError("发布的申报计划与已持久登记内容不一致")
+        now = self._now(config)
+        if now.date() != submission.session or now.time() >= OPENING_AUCTION_START:
+            return self._alerts(
+                connection,
+                events,
+                now,
+                submission.session,
+                "submit",
+                submission.input_id,
+            )(
+                "late_submission",
+                ("申报草案未能在集合竞价前确认已经持久登记",),
+            )
+        confirmed = submission.model_copy(update={"recorded_at": now})
+        self._journal.append(connection, confirmed)
+        if confirmed.execution_gaps:
+            self._alerts(
+                connection, events, now, submission.session, "submit", submission.input_id
+            )(
+                "incomplete_session_rules",
+                confirmed.execution_gaps,
+            )
+        return confirmed
 
     def cancel(self, order_id: str, *, actor: str, reason: str) -> PaperCancellation | PaperAlert:
         """集合竞价前追加撤单，同批其他订单仍使用已冻结的申报条件。"""
@@ -615,8 +815,42 @@ class PaperAccount:
                     "late_cancellation",
                     ("已超过集合竞价前撤单截止",),
                 )
-            self._journal.append(connection, intent)
-            return intent
+            for event in events:
+                if (
+                    isinstance(event, PaperCancellationDraft)
+                    and event.cancellation.order_id == order_id
+                ):
+                    draft = event.cancellation
+                    if draft.actor != intent.actor or draft.reason != intent.reason:
+                        raise ValueError("已登记撤单草案不能修改")
+                    return self._confirm_cancellation(connection, events, config, draft)
+            self._journal.append(
+                connection,
+                PaperCancellationDraft(recorded_at=now, cancellation=intent),
+            )
+
+        with self._journal.write() as (connection, events):
+            return self._confirm_cancellation(connection, events, config, intent)
+
+    def _confirm_cancellation(
+        self,
+        connection: sqlite3.Connection,
+        events: tuple[PaperEvent, ...],
+        config: PaperConfig,
+        draft: PaperCancellation,
+    ) -> PaperCancellation | PaperAlert:
+        for event in events:
+            if isinstance(event, PaperCancellation) and event.order_id == draft.order_id:
+                return event
+        now = self._now(config)
+        if now.date() != draft.session or now.time() >= OPENING_AUCTION_START:
+            return self._alerts(connection, events, now, draft.session, "cancel", draft.order_id)(
+                "late_cancellation",
+                ("撤单草案未能在集合竞价前确认已经持久登记",),
+            )
+        confirmed = draft.model_copy(update={"recorded_at": now})
+        self._journal.append(connection, confirmed)
+        return confirmed
 
     def exclude_batch(
         self,

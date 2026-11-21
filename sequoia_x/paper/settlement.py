@@ -21,6 +21,24 @@ from .models import PaperAction, PaperConfig, PaperLot, PaperOrder, PaperOrderRe
 PAPER_SOURCE = "sequoia-x-paper"
 ZERO = Decimal("0.00")
 
+# Normal limits in the research model also count as covered observations.
+_COVERED_EXECUTION = {
+    "daily_volume_is_simulation_upper_bound",
+    "not_tradable",
+    "t_plus_one",
+    "insufficient_cash_at_limit_or_lot",
+    "open_at_limit_up",
+    "open_at_limit_down",
+    "slipped_price_outside_observed_range",
+    "slipped_price_outside_price_limits",
+    "insufficient_capacity_or_lot",
+    "insufficient_cash_for_execution_costs",
+}
+
+
+def uncovered_reason(reason: str | None) -> bool:
+    return reason is not None and reason not in _COVERED_EXECUTION
+
 
 class ReconciliationError(ValueError):
     """输入与事前申报或账目不可对账。"""
@@ -67,7 +85,7 @@ def account_snapshot(
         nav=float(nav),
         positions=tuple(
             AccountPosition(
-                position_id=lot.signal_id,
+                position_id=lot.position_id,
                 signal_id=lot.signal_id,
                 symbol=lot.symbol,
                 strategy_version=lot.strategy_version,
@@ -155,6 +173,34 @@ def adjust_lots(
     return tuple(updated), tuple(actions)
 
 
+def submission_gaps(
+    orders: tuple[PaperOrder, ...],
+    lots: tuple[PaperLot, ...],
+    execution: ExecutionPolicy,
+) -> tuple[str, ...]:
+    acquired = {lot.signal_id: lot.acquired_on for lot in lots}
+    gaps = []
+    for order in orders:
+        terms = order.terms
+        if terms.planned_quantity or not terms.requested_quantity:
+            continue
+        if terms.rules is None:
+            gaps.append(f"{order.symbol}:{terms.side}:missing_submission_rules")
+            continue
+        checked = quote_open_fill(
+            None,
+            terms.rules,
+            terms.side,
+            terms.requested_quantity,
+            terms.cash_budget,
+            execution,
+            acquired_on=acquired.get(order.signal_id),
+        )
+        if not checked.submitted_quantity and uncovered_reason(checked.reason):
+            gaps.append(f"{order.symbol}:{terms.side}:{checked.reason}")
+    return tuple(dict.fromkeys(gaps))
+
+
 def _match(
     order: PaperOrder,
     bar: DailyBar | None,
@@ -229,7 +275,7 @@ def _mark(
     used_volume: dict[str, int],
 ) -> tuple[PaperLot, ...]:
     result = []
-    for lot in lots.values():
+    for lot in sorted(lots.values(), key=lambda entry: entry.position_id):
         if not lot.quantity:
             result.append(lot)
             continue
@@ -291,7 +337,7 @@ def settle(
     bars = {bar.symbol: bar for bar in market.bars_as_of(session) if bar.date == session}
     used_volume: dict[str, int] = defaultdict(int)
     results = []
-    for order in orders:
+    for order in sorted(orders, key=lambda entry: entry.terms.side == "buy"):
         assert execution is not None
         symbol, signal_id = order.symbol, order.signal_id
         lot = lots.get(signal_id)

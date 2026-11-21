@@ -561,3 +561,264 @@ def test_preopen_rules_complete_reservations_without_changing_the_close_candidat
     assert [order.signal_id for order in sent.orders] == [item.signal_id for item in candidates]
     assert [order.terms.planned_quantity for order in sent.orders] == [1700, 1700]
     assert plans.get(first.plan_id) == archived
+
+
+def test_submission_cutoff_is_verified_after_the_original_batch_is_persisted(
+    tmp_path,
+    approved_example,
+):
+    from sequoia_x.paper import PaperAccount
+
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    before = datetime.combine(on, time(9, 14), ZONE)
+    cutoff = datetime.combine(on, time(9, 15), ZONE)
+    times = iter((before, before, cutoff))
+    deadline_account = PaperAccount(tmp_path / "paper.sqlite", clock=lambda: next(times))
+    refused = deadline_account.submit(plans, registry, market, report=report)
+    assert refused.kind == "alert" and refused.code == "late_submission"
+    assert any(event.kind == "submission_draft" for event in account.history())
+    assert not any(event.kind == "submission" for event in account.history())
+
+    clock.set(on, 18)
+    altered = market.model_copy(update={"rules_source": "different-after-deadline"})
+    assert account.submit(plans, registry, altered, report=report).code == "late_submission"
+    closing = account.close(plans, registry, following(market), report=report)
+    assert closing.kind == "day" and closing.orders == ()
+    assert closing.cash == Decimal("100000.00")
+
+
+def test_market_calendar_cannot_insert_a_past_holding_session(tmp_path, approved_example):
+    from sequoia_x.research.dataset import DatasetSnapshot
+
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    bought_on = ON + timedelta(days=1)
+    clock.set(bought_on, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    market = following(market, next_gap=3)
+    clock.set(bought_on, 18)
+    assert account.close(plans, registry, market, report=report).kind == "day"
+
+    next_session = bought_on + timedelta(days=3)
+    clock.set(next_session, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    market = following(market)
+    clock.set(next_session, 18)
+    assert account.close(plans, registry, market, report=report).kind == "day"
+
+    on = next_session + timedelta(days=1)
+    clock.set(on, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    observed = following(market)
+    snapshot = observed.snapshot
+    inserted = bought_on + timedelta(days=1)
+    snapshot = DatasetSnapshot(
+        manifest=snapshot.manifest,
+        calendar=(*snapshot.calendar, inserted),
+        bars=(
+            *snapshot.bars,
+            *(
+                bar.model_copy(update={"date": inserted, "available_on": inserted})
+                for bar in snapshot.bars
+                if bar.date == bought_on
+            ),
+        ),
+        states=(
+            *snapshot.states,
+            *(
+                state.model_copy(update={"effective_date": inserted, "available_on": inserted})
+                for state in snapshot.states
+                if state.effective_date == bought_on
+            ),
+        ),
+        actions=snapshot.actions,
+    )
+    clock.set(on, 18)
+    inconsistent = observed.model_copy(update={"snapshot": snapshot})
+    stopped = account.close(plans, registry, inconsistent, report=report)
+    assert stopped.kind == "alert" and stopped.code == "changed_holding_calendar"
+    assert account.close(plans, registry, observed, report=report).kind == "day"
+
+
+def test_close_publication_retry_cannot_choose_alternate_observation(tmp_path, approved_example):
+    import pytest
+
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    class InterruptedPlanStore(PlanStore):
+        def freeze(self, plan):
+            super().freeze(plan)
+            raise OSError("plan publication interrupted")
+
+    clock = Clock()
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+    account.start(
+        PaperConfig(
+            account_id="paper-only",
+            study_id="ma-baseline",
+            first_session=ON,
+            initial_cash=100000,
+            input_kind="synthetic_fixture",
+            review_dates=(ON + timedelta(days=70),),
+        )
+    )
+    registry, report = approved_example
+    market = paper_market()
+    archive = tmp_path / "plans.sqlite"
+    with pytest.raises(OSError, match="interrupted"):
+        account.close(InterruptedPlanStore(archive), registry, market, report=report)
+    plans = PlanStore(archive)
+    (frozen,) = plans.history("ma-baseline", ON)
+    assert frozen.plan.status == "ready"
+    altered = account.close(plans, registry, paper_market(signal=False), report=report)
+    assert altered.kind == "alert" and altered.code == "already_staged_close"
+    recovered = account.close(plans, registry, market, report=report)
+    assert recovered.kind == "day" and recovered.plan_id == frozen.plan_id
+    assert plans.history("ma-baseline", ON) == (frozen,)
+
+
+def test_missing_preopen_rule_pauses_affected_security_and_execution_coverage(
+    tmp_path,
+    approved_example,
+):
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    clock.set(on, 9)
+    market_with_gap = market.model_copy(
+        update={"next_session_rules": market.next_session_rules[:1]}
+    )
+    sent = account.submit(plans, registry, market_with_gap, report=report)
+    assert sent.kind == "submission" and sent.status == "paused"
+    assert [order.terms.planned_quantity for order in sent.orders] == [1700, 0]
+    assert any(
+        event.kind == "alert" and event.code == "incomplete_session_rules"
+        for event in account.history()
+    )
+
+    clock.set(on, 18)
+    closing = account.close(plans, registry, following(market), report=report)
+    assert closing.kind == "day" and closing.status == "paused"
+    assert [result.status for result in closing.orders] == ["filled", "rejected"]
+    report = account.report()
+    assert report.verified_execution_sessions == 0 and on in report.execution_gap_sessions
+
+
+def test_old_position_exits_under_its_own_contract_after_new_approval(
+    tmp_path,
+    approved_example,
+):
+    from tests.test_planning import upgrade_contract
+
+    account, clock, plans, registry, original_report, market = ready_run(
+        tmp_path,
+        approved_example,
+    )
+    for count in range(1, 61):
+        on = ON + timedelta(days=count)
+        clock.set(on, 9)
+        assert account.submit(plans, registry, market, report=original_report).kind == "submission"
+        observed = following(
+            market,
+            {
+                "600001": {"volume": 100},
+                "600002": {"open": 17.6, "high": 17.6},
+            }
+            if count == 1
+            else None,
+        )
+        clock.set(on, 18)
+        if count == 60:
+            upgraded_path = tmp_path / "reviewed-upgrade"
+            upgraded_path.mkdir()
+            registry, next_report = upgrade_contract(upgraded_path, approved_example)
+        else:
+            next_report = original_report
+        closing = account.close(plans, registry, observed, report=next_report)
+        assert closing.kind == "day"
+        market = observed
+
+    assert closing.exit_only
+    assert closing.baseline.report_id == original_report.report_id
+    on = ON + timedelta(days=61)
+    clock.set(on, 9)
+    booked = account.submit(plans, registry, market, report=next_report)
+    assert booked.kind == "submission", booked
+    assert account.submit(plans, registry, market, report=next_report) == booked
+    assert len(booked.orders) == 1
+    order = booked.orders[0]
+    assert order.terms.side == "sell" and order.strategy_version == "ma-v1"
+    actual_plan = plans.get(booked.plan_id).plan
+    assert actual_plan.strategy_version == "ma-v2"
+    item = next(item for item in actual_plan.items if item.item_id == order.item_id)
+    assert item.report_id == original_report.report_id
+
+    clock.set(on, 18)
+    observed = following(market)
+    closed = account.close(plans, registry, observed, report=next_report)
+    assert closed.kind == "day" and not closed.exit_only
+    assert closed.orders[0].fill.quantity == 100
+    assert closed.account.positions == ()
+    assert account.report().historical_reference.report_id == original_report.report_id
+    clock.set(on + timedelta(days=1), 9)
+    assert (
+        account.submit(plans, registry, observed, report=next_report).code == "blocked_close_plan"
+    )
+
+
+def test_interrupted_submission_preserves_the_batch_even_before_cutoff(tmp_path, approved_example):
+    import pytest
+
+    from sequoia_x.paper import PaperAccount
+
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    clock.set(on, 9)
+    calls = 0
+
+    def interrupted_clock():
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            raise OSError("interrupted after draft persisted")
+        return clock.now
+
+    interrupted = PaperAccount(tmp_path / "paper.sqlite", clock=interrupted_clock)
+    with pytest.raises(OSError, match="after draft"):
+        interrupted.submit(plans, registry, market, report=report)
+    (draft,) = [event for event in account.history() if event.kind == "submission_draft"]
+    altered = market.model_copy(update={"rules_source": "replacement-before-auction"})
+    assert account.submit(plans, registry, altered, report=report).code == "already_staged"
+    sent = account.submit(plans, registry, market, report=report)
+    assert sent.kind == "submission" and sent.plan_id == draft.submission.plan_id
+    assert [order.order_id for order in sent.orders] == [
+        order.order_id for order in draft.submission.orders
+    ]
+
+
+def test_recovery_keeps_previous_unsupported_holding_in_execution_report(
+    tmp_path, approved_example
+):
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    first_trade = ON + timedelta(days=1)
+    clock.set(first_trade, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    clock.set(first_trade, 18)
+    market = following(market)
+    assert account.close(plans, registry, market, report=report).kind == "day"
+
+    gap_on = first_trade + timedelta(days=1)
+    clock.set(gap_on, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    market = following(market, state_changes={"600001": {"board": "UNVERIFIED"}})
+    clock.set(gap_on, 18)
+    affected = account.close(plans, registry, market, report=report)
+    assert affected.kind == "day" and affected.status == "paused"
+    assert "600001:holding:unsupported_or_unverified_board" in affected.execution_gaps
+
+    recovered_on = gap_on + timedelta(days=1)
+    clock.set(recovered_on, 18)
+    observed = following(market, state_changes={"600001": {"board": "SSE_MAIN"}})
+    recovered = account.close(plans, registry, observed, report=report)
+    assert recovered.kind == "day" and not recovered.execution_gaps
+    assert account.report().execution_gap_sessions[gap_on] == affected.execution_gaps
+    assert account.report().verified_execution_sessions == 1

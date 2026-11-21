@@ -111,6 +111,7 @@ def summarize(
     paused = tuple(day.session for day in days if day.status == "paused")
     late = tuple(day.session for day in days if day.recorded_at.date() > day.session)
     excluded = tuple(day.session for day in days if day.excluded_submission)
+    execution_gaps = {day.session: day.execution_gaps for day in days if day.execution_gaps}
     missing_submissions = tuple(day.session for day in days[1:] if day.submission_plan_id is None)
     observed = _observed_events(days, len(mature))
     missing_events: tuple[CoverageEvent, ...] = tuple(
@@ -161,13 +162,17 @@ def summarize(
         end=last.session if last else None,
         observed_sessions=len(days),
         verified_execution_sessions=sum(
-            day.submission_plan_id is not None and not day.excluded_submission for day in days
+            day.submission_plan_id is not None
+            and not day.excluded_submission
+            and not day.execution_gaps
+            for day in days
         ),
         unsettled_session=unsettled,
         paused_sessions=paused,
         late_observations=late,
         missing_submissions=missing_submissions,
         excluded_sessions=excluded,
+        execution_gap_sessions=execution_gaps,
         alert_counts=dict(Counter(alert.code for alert in alerts)),
         latest_alert=alerts[-1] if alerts else None,
         market_as_of=last.market_as_of if last else None,

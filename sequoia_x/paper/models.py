@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder
+from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder, DailyPlan
 from sequoia_x.research.dataset import DailyBar, SecurityState
 from sequoia_x.research.protocol import DateWindow, FrozenModel
 from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt
@@ -112,6 +112,11 @@ class PaperLot(FrozenModel):
     exit_preview_reason: str | None = None
 
     @property
+    def position_id(self) -> str:
+        # Historical replay creates lots by signal date, then by symbol.
+        return f"{self.acquired_on}:{self.symbol}:{self.signal_id}"
+
+    @property
     def net_pnl(self) -> Decimal | None:
         if self.closed_on is None:
             return None
@@ -148,17 +153,26 @@ class PaperAlert(FrozenModel):
 
 class PaperSubmission(FrozenModel):
     kind: Literal["submission"] = "submission"
+    status: Literal["registered", "paused"] = "registered"
+    execution_gaps: tuple[str, ...] = ()
     recorded_at: datetime
     session: date
     close_plan_id: str
     plan_id: str
     input_id: str
     baseline_report_id: str
-    baseline_report_sha256: str
-    baseline_report_file_sha256: str | None
+    plan_report_sha256: str
+    plan_report_file_sha256: str | None
     account: AccountSnapshot
     orders: tuple[PaperOrder, ...]
     action_ids: tuple[str, ...]
+
+
+class PaperSubmissionDraft(FrozenModel):
+    kind: Literal["submission_draft"] = "submission_draft"
+    recorded_at: datetime
+    submission: PaperSubmission
+    plan: DailyPlan
 
 
 class PaperCancellation(FrozenModel):
@@ -168,6 +182,12 @@ class PaperCancellation(FrozenModel):
     order_id: str
     actor: str
     reason: str
+
+
+class PaperCancellationDraft(FrozenModel):
+    kind: Literal["cancellation_draft"] = "cancellation_draft"
+    recorded_at: datetime
+    cancellation: PaperCancellation
 
 
 class PaperExclusion(FrozenModel):
@@ -204,9 +224,18 @@ class PaperDay(FrozenModel):
     plan_id: str | None
     submission_plan_id: str | None
     excluded_submission: bool = False
+    exit_only: bool = False
+    execution_gaps: tuple[str, ...] = ()
     orders: tuple[PaperOrderResult, ...]
     lots: tuple[PaperLot, ...]
     actions: tuple[PaperAction, ...]
+
+
+class PaperCloseDraft(FrozenModel):
+    kind: Literal["close_draft"] = "close_draft"
+    recorded_at: datetime
+    day: PaperDay
+    plan: DailyPlan | None
 
 
 class PaperDeviation(FrozenModel):
@@ -234,6 +263,7 @@ class PaperReport(FrozenModel):
     late_observations: tuple[date, ...]
     missing_submissions: tuple[date, ...]
     excluded_sessions: tuple[date, ...]
+    execution_gap_sessions: dict[date, tuple[str, ...]]
     alert_counts: dict[str, int]
     latest_alert: PaperAlert | None
     market_as_of: datetime | None
@@ -263,6 +293,7 @@ class PaperReport(FrozenModel):
     missing_required_events: tuple[CoverageEvent, ...]
     minimum_mature_signal_dates: int | None
     collection_threshold_met: bool
+    effective_sample_status: Literal["not_established"] = "not_established"
     reviewed_dates: tuple[date, ...]
     missed_review_dates: tuple[date, ...]
     next_review_date: date | None
@@ -281,9 +312,12 @@ PaperEvent = Annotated[
     PaperStarted
     | PaperAlert
     | PaperSubmission
+    | PaperSubmissionDraft
     | PaperCancellation
+    | PaperCancellationDraft
     | PaperExclusion
     | PaperDay
+    | PaperCloseDraft
     | PaperReview,
     Field(discriminator="kind"),
 ]
