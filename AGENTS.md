@@ -1,4 +1,3 @@
-把我当作五岁来解释，把防御性的发言放到最后。
 ## Agent skills
 
 ### Issue tracker
