@@ -1,0 +1,289 @@
+"""独立纸面账户、运行结果及有时点的账本记录。"""
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated, Literal
+
+from pydantic import Field, model_validator
+
+from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder
+from sequoia_x.research.dataset import DailyBar, SecurityState
+from sequoia_x.research.protocol import DateWindow, FrozenModel
+from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt
+from sequoia_x.research.statistics import AccountStatistics
+
+Money = Annotated[Decimal, Field(decimal_places=2)]
+CoverageEvent = Literal[
+    "mature_trade",
+    "partial_fill",
+    "unfilled_order",
+    "blocked_exit",
+    "manual_cancellation",
+    "corporate_action",
+]
+
+
+class PaperConfig(FrozenModel):
+    account_id: str
+    study_id: str
+    first_session: date
+    initial_cash: Money = Field(gt=0)
+    input_kind: Literal["prospective", "synthetic_fixture"] = "prospective"
+    review_dates: tuple[date, ...] = Field(min_length=1)
+    required_events: tuple[CoverageEvent, ...] = Field(
+        default=("mature_trade", "partial_fill", "unfilled_order", "blocked_exit"),
+        min_length=1,
+    )
+    minimum_mature_signal_dates: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def review_calendar(self) -> "PaperConfig":
+        if (
+            tuple(sorted(set(self.review_dates))) != self.review_dates
+            or self.review_dates[0] <= self.first_session
+        ):
+            raise ValueError("复核日期须晚于首日、唯一且递增")
+        if len(set(self.required_events)) != len(self.required_events):
+            raise ValueError("所需事件覆盖不能重复")
+        return self
+
+
+class PaperBaseline(FrozenModel):
+    evidence_kind: Literal["historical_simulation"] = "historical_simulation"
+    strategy_version: str
+    protocol_id: str
+    experiment_id: str
+    report_id: str
+    report_sha256: str
+    report_file_sha256: str | None
+    research_fingerprint: str
+    historical_snapshot_id: str
+    universe_id: str
+    historical_window: DateWindow
+    research_data_cutoff: date
+    adopted_at: datetime
+    selection_policy_id: str
+    execution: ExecutionPolicy
+    holding_sessions: Literal[60]
+    initial_capital: Money
+    research_review_schedule: str
+    historical_metrics: AccountStatistics
+
+
+class PaperOrder(FrozenModel):
+    order_id: str
+    item_id: str
+    symbol: str
+    signal_id: str
+    signal_date: date
+    strategy_version: str
+    terms: ConditionalOrder
+    reasons: tuple[str, ...]
+
+
+class PaperOrderResult(FrozenModel):
+    order: PaperOrder
+    status: Literal["rejected", "unfilled", "partial", "filled", "cancelled", "excluded"]
+    reasons: tuple[str, ...]
+    market_bar: DailyBar | None
+    market_state: SecurityState | None
+    fill: FillAttempt | None = None
+    released_cash: Money = Decimal(0)
+
+
+class PaperLot(FrozenModel):
+    signal_id: str
+    symbol: str
+    strategy_version: str
+    signal_date: date
+    acquired_on: date
+    quantity: int = Field(ge=0)
+    entry_cash: Money
+    exit_cash: Money = Decimal(0)
+    distributions: Money = Decimal(0)
+    costs: Money = Decimal(0)
+    market_value: Money = Decimal(0)
+    price: float | None = None
+    price_as_of: date | None = None
+    valuation_status: Literal["current", "stale", "unreliable"] = "unreliable"
+    receivables: tuple[DividendReceivable, ...] = ()
+    closed_on: date | None = None
+    unavailable_to_exit: int = 0
+    exit_preview_reason: str | None = None
+
+    @property
+    def net_pnl(self) -> Decimal | None:
+        if self.closed_on is None:
+            return None
+        return self.exit_cash + self.distributions - self.entry_cash
+
+
+class PaperAction(FrozenModel):
+    signal_id: str
+    symbol: str
+    quantity_before: int
+    quantity_after: int
+    cash_delta: Money
+    distribution_accrual: Money
+    withholding_tax: Money
+    events: tuple[str, ...]
+
+
+class PaperStarted(FrozenModel):
+    kind: Literal["started"] = "started"
+    recorded_at: datetime
+    config: PaperConfig
+
+
+class PaperAlert(FrozenModel):
+    kind: Literal["alert"] = "alert"
+    status: Literal["paused"] = "paused"
+    recorded_at: datetime
+    session: date
+    stage: Literal["close", "submit", "cancel"]
+    code: str
+    reasons: tuple[str, ...] = Field(min_length=1)
+    input_id: str | None = None
+
+
+class PaperSubmission(FrozenModel):
+    kind: Literal["submission"] = "submission"
+    recorded_at: datetime
+    session: date
+    close_plan_id: str
+    plan_id: str
+    input_id: str
+    baseline_report_id: str
+    baseline_report_sha256: str
+    baseline_report_file_sha256: str | None
+    account: AccountSnapshot
+    orders: tuple[PaperOrder, ...]
+    action_ids: tuple[str, ...]
+
+
+class PaperCancellation(FrozenModel):
+    kind: Literal["cancellation"] = "cancellation"
+    recorded_at: datetime
+    session: date
+    order_id: str
+    actor: str
+    reason: str
+
+
+class PaperExclusion(FrozenModel):
+    kind: Literal["exclusion"] = "exclusion"
+    recorded_at: datetime
+    session: date
+    input_id: str
+    submission_plan_id: str
+    actor: str
+    reason: str
+
+
+class PaperDay(FrozenModel):
+    kind: Literal["day"] = "day"
+    evidence_kind: Literal["paper_trading"] = "paper_trading"
+    input_kind: Literal["prospective", "synthetic_fixture"]
+    recorded_at: datetime
+    session: date
+    next_session: date
+    status: Literal["reconciled", "paused"]
+    reasons: tuple[str, ...]
+    input_id: str
+    signal_input_id: str
+    session_data_id: str
+    market_snapshot_id: str
+    market_as_of: datetime
+    cash: Money
+    nav: Money
+    costs: Money
+    market_value: Money
+    receivables_value: Money
+    account: AccountSnapshot
+    baseline: PaperBaseline | None
+    plan_id: str | None
+    submission_plan_id: str | None
+    excluded_submission: bool = False
+    orders: tuple[PaperOrderResult, ...]
+    lots: tuple[PaperLot, ...]
+    actions: tuple[PaperAction, ...]
+
+
+class PaperDeviation(FrozenModel):
+    comparison_kind: Literal["unpaired_descriptive"] = "unpaired_descriptive"
+    equal_elapsed_calendar_days: bool
+    net_win_rate: float | None
+    net_expectancy: float | None
+    portfolio_net_return: float | None
+    limitation: str = "两个窗口的描述性差值，市场阶段、观察时长与样本构成须另核对。"
+
+
+class PaperReport(FrozenModel):
+    evidence_kind: Literal["paper_trading"] = "paper_trading"
+    evidence_status: Literal["insufficient_evidence"] = "insufficient_evidence"
+    input_kind: Literal["prospective", "synthetic_fixture"]
+    account_id: str
+    recorded_at: datetime
+    initial_cash: Money
+    start: date
+    end: date | None
+    observed_sessions: int
+    verified_execution_sessions: int
+    unsettled_session: date | None
+    paused_sessions: tuple[date, ...]
+    late_observations: tuple[date, ...]
+    missing_submissions: tuple[date, ...]
+    excluded_sessions: tuple[date, ...]
+    alert_counts: dict[str, int]
+    latest_alert: PaperAlert | None
+    market_as_of: datetime | None
+    sessions_since_first_entry: int
+    holding_sessions_required: Literal[60] = 60
+    mature_trades: int
+    mature_signal_dates: tuple[date, ...]
+    early_closures: int
+    winning_trades: int
+    losing_trades: int
+    breakeven_trades: int
+    net_win_rate: float | None
+    net_expectancy: float | None
+    portfolio_net_return: float | None
+    cash: Money
+    nav: Money
+    total_costs: Money
+    open_positions: int
+    open_market_value: Money
+    unsettled_receivables: Money
+    open_exposure: float | None
+    unexitable_exposure: float | None
+    open_lots: tuple[PaperLot, ...]
+    historical_reference: PaperBaseline | None
+    deviation: PaperDeviation | None
+    observed_events: dict[CoverageEvent, int]
+    missing_required_events: tuple[CoverageEvent, ...]
+    minimum_mature_signal_dates: int | None
+    collection_threshold_met: bool
+    reviewed_dates: tuple[date, ...]
+    missed_review_dates: tuple[date, ...]
+    next_review_date: date | None
+    evidence_gaps: tuple[str, ...]
+    assumption: str = "按已冻结限价、费用、滑点及日成交量上界模拟开盘；无法验证实盘排队和撮合。"
+
+
+class PaperReview(FrozenModel):
+    kind: Literal["review"] = "review"
+    recorded_at: datetime
+    session: date
+    report: PaperReport
+
+
+PaperEvent = Annotated[
+    PaperStarted
+    | PaperAlert
+    | PaperSubmission
+    | PaperCancellation
+    | PaperExclusion
+    | PaperDay
+    | PaperReview,
+    Field(discriminator="kind"),
+]

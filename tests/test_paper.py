@@ -1,0 +1,563 @@
+"""从公开计划入口到独立纸面账本；所有行情及正向批准仅为功能样例。"""
+
+from datetime import datetime, time, timedelta
+from decimal import Decimal
+
+from sequoia_x.planning.store import PlanStore
+from sequoia_x.research.registry import ResearchRegistry
+from tests.test_planning import ON, ZONE, market_for
+from tests.test_planning import approved_example as approved_example
+
+
+class Clock:
+    def __init__(self, on=ON, hour=18):
+        self.set(on, hour)
+
+    def set(self, on, hour, minute=0):
+        self.now = datetime.combine(on, time(hour, minute), ZONE)
+
+    def __call__(self):
+        return self.now
+
+
+def paper_market(**kwargs):
+    # Existing planner gate is exercised with a controlled observed-branch input.
+    # The account labels every result synthetic_fixture.
+    return market_for(**kwargs)
+
+
+def test_unapproved_close_freezes_plan_and_pauses_paper_submission(tmp_path):
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    clock = Clock()
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+    config = PaperConfig(
+        account_id="paper-only",
+        study_id="ma-baseline",
+        first_session=ON,
+        initial_cash=100000,
+        input_kind="synthetic_fixture",
+        review_dates=(ON + timedelta(days=70),),
+    )
+    account.start(config)
+    plans = PlanStore(tmp_path / "plans.sqlite")
+    registry = ResearchRegistry(tmp_path / "registry.sqlite")
+
+    closing = account.close(plans, registry, paper_market())
+    frozen = plans.get(closing.plan_id)
+    assert closing.status == "paused"
+    assert closing.cash == Decimal("100000.00")
+    assert closing.orders == ()
+    assert frozen.plan.status == "no_approved_strategy"
+    assert frozen.plan.account.evidence_kind == "paper_trading"
+    assert frozen.plan.account.account_id == "paper-only"
+
+    clock.set(ON + timedelta(days=1), 9)
+    stopped = account.submit(plans, registry, paper_market())
+    assert stopped.kind == "alert"
+    assert stopped.code == "blocked_close_plan"
+    assert not any(item.kind == "submission" for item in account.history())
+    assert account.close(plans, registry, paper_market(), session=ON) == closing
+
+
+def following(market, changes=None, *, state_changes=None, next_gap=1):
+    """逐日加入新行情，前一轮输入保持不变。"""
+    from sequoia_x.planning.models import MarketSnapshot
+    from sequoia_x.research.dataset import DailyBar, DatasetSnapshot
+
+    old = market.snapshot
+    on = next(day for day in old.calendar if day > old.manifest.end)
+    next_session = on + timedelta(days=next_gap)
+    states, bars, rules = [], [], []
+    for symbol in old.manifest.symbols:
+        previous = next(rule for rule in market.next_session_rules if rule.symbol == symbol)
+        state = previous.model_copy(
+            update={"available_on": on, **(state_changes or {}).get(symbol, {})}
+        )
+        states.append(state)
+        changes_for_symbol = (changes or {}).get(symbol, {})
+        if state.suspended:
+            bars.append(DailyBar(symbol=symbol, date=on, available_on=on, status="suspended"))
+        else:
+            values = {
+                "open": 15,
+                "low": 14.9,
+                "high": 15.3,
+                "close": 15.2,
+                "volume": 4000,
+                **changes_for_symbol,
+            }
+            bars.append(DailyBar(symbol=symbol, date=on, available_on=on, **values))
+        rules.append(state.model_copy(update={"effective_date": next_session, "suspended": False}))
+    snapshot = DatasetSnapshot(
+        manifest=old.manifest.model_copy(update={"end": on, "as_of": on}),
+        calendar=(*old.calendar, next_session),
+        bars=(*old.bars, *bars),
+        states=(*old.states, *states),
+        actions=old.actions,
+    )
+    return MarketSnapshot(
+        snapshot=snapshot,
+        as_of=datetime.combine(on, time(18), ZONE),
+        next_session_rules=tuple(rules),
+        rules_source=market.rules_source,
+    )
+
+
+def test_frozen_submission_books_partial_fill_and_preserves_unmatched_order(
+    tmp_path,
+    approved_example,
+):
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    clock = Clock()
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+    account.start(
+        PaperConfig(
+            account_id="paper-only",
+            study_id="ma-baseline",
+            first_session=ON,
+            initial_cash=100000,
+            input_kind="synthetic_fixture",
+            review_dates=(ON + timedelta(days=70),),
+        )
+    )
+    plans = PlanStore(tmp_path / "plans.sqlite")
+    registry, report = approved_example
+    market = paper_market()
+    first = account.close(plans, registry, market, report=report)
+    close_plan = plans.get(first.plan_id)
+
+    clock.set(ON + timedelta(days=1), 9)
+    sent = account.submit(plans, registry, market, report=report)
+    assert sent.kind == "submission", sent
+    assert sent.close_plan_id == close_plan.plan_id
+    assert plans.get(sent.plan_id).parent_id == close_plan.plan_id
+    assert [order.symbol for order in sent.orders] == ["600001", "600002"]
+    assert [order.terms.planned_quantity for order in sent.orders] == [1700, 1700]
+
+    observed = following(
+        market,
+        {
+            "600001": {"volume": 250},
+            "600002": {"open": 17.6, "high": 17.6},
+        },
+    )
+    clock.set(ON + timedelta(days=1), 18)
+    closing = account.close(plans, registry, observed, report=report)
+    assert closing.kind == "day"
+    assert closing.submission_plan_id == sent.plan_id
+    a, b = closing.orders
+    assert a.status == "partial"
+    assert a.fill.quantity == 200
+    assert a.fill.price == 15
+    assert a.fill.commission == 1
+    assert a.fill.cash_delta == -3001
+    assert "entry_remainder_expired" in a.reasons
+    assert b.status == "unfilled" and b.fill.reason == "open_at_limit_up"
+    assert closing.cash == Decimal("96999.00")
+    assert closing.nav == Decimal("100039.00")
+    assert closing.account.positions[0].quantity == 200
+    assert closing.account.positions[0].available_quantity == 0
+    assert closing.lots[0].exit_preview_reason == "t_plus_one"
+    assert plans.get(first.plan_id) == close_plan
+
+
+def ready_run(tmp_path, approved_example, **changes):
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    clock = Clock()
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+    account.start(
+        PaperConfig(
+            **(
+                {
+                    "account_id": "paper-only",
+                    "study_id": "ma-baseline",
+                    "first_session": ON,
+                    "initial_cash": 100000,
+                    "input_kind": "synthetic_fixture",
+                    "review_dates": (ON + timedelta(days=70),),
+                }
+                | changes
+            ),
+        )
+    )
+    plans = PlanStore(tmp_path / "plans.sqlite")
+    registry, report = approved_example
+    market = paper_market()
+    first = account.close(plans, registry, market, report=report)
+    assert first.kind == "day"
+    return account, clock, plans, registry, report, market
+
+
+def test_manual_order_cancellation_is_retained_without_resizing_other_orders(
+    tmp_path,
+    approved_example,
+):
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    clock.set(on, 9)
+    sent = account.submit(plans, registry, market, report=report)
+    assert sent.kind == "submission"
+    first, cancelled = sent.orders
+
+    clock.set(on, 9, 10)
+    intervention = account.cancel(cancelled.order_id, actor="operator-A", reason="人工停止本单")
+    assert intervention.kind == "cancellation"
+    assert (
+        account.cancel(cancelled.order_id, actor="operator-A", reason="人工停止本单")
+        == intervention
+    )
+
+    clock.set(on, 18)
+    observed = following(market)
+    closing = account.close(plans, registry, observed, report=report)
+    assert closing.kind == "day"
+    a, b = closing.orders
+    assert a.order == first and a.fill.quantity == 1700
+    assert b.order == cancelled and b.status == "cancelled" and b.fill is None
+    assert b.released_cash == Decimal("29922.99")
+    assert closing.cash == Decimal("74497.45")
+    assert closing.account.positions[0].quantity == 1700
+    assert [event.kind for event in account.history()].count("cancellation") == 1
+
+
+def test_prospective_account_cannot_be_reopened_with_simulated_time(tmp_path):
+    import pytest
+
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    today = datetime.now(ZONE).date()
+    path = tmp_path / "prospective.sqlite"
+    config = PaperConfig(
+        account_id="prospective",
+        study_id="ma-baseline",
+        first_session=today,
+        initial_cash=100000,
+        review_dates=(today + timedelta(days=75),),
+    )
+    with pytest.raises(ValueError, match="时钟"):
+        PaperAccount(path, clock=Clock(today)).start(config)
+    PaperAccount(path).start(config)
+    reopened = PaperAccount(path, clock=Clock())
+    with pytest.raises(ValueError, match="时钟"):
+        reopened.close(
+            PlanStore(tmp_path / "plans.sqlite"),
+            ResearchRegistry(tmp_path / "registry.sqlite"),
+            None,
+        )
+
+
+def test_verified_rule_deviation_can_exclude_batch_and_preserve_next_day(
+    tmp_path,
+    approved_example,
+):
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    clock.set(on, 9)
+    sent = account.submit(plans, registry, market, report=report)
+    assert sent.kind == "submission"
+    observed = following(market, state_changes={"600002": {"limit_up": 17.7}})
+
+    clock.set(on, 18)
+    fault = account.close(plans, registry, observed, report=report)
+    assert fault.kind == "alert" and fault.code == "reconciliation_failed"
+    assert len([event for event in account.history() if event.kind == "day"]) == 1
+    exclusion = account.exclude_batch(
+        on, input_id=observed.snapshot_id, actor="operator-A", reason="确认该日规则来源不一致"
+    )
+    assert exclusion.kind == "exclusion"
+    assert exclusion.submission_plan_id == sent.plan_id
+    closing = account.close(plans, registry, observed, report=report)
+    assert closing.kind == "day" and closing.excluded_submission and closing.status == "paused"
+    assert [result.status for result in closing.orders] == ["excluded", "excluded"]
+    assert closing.account.positions == () and closing.cash == Decimal("100000")
+    assert account.close(plans, registry, observed, report=report) == closing
+
+    clock.set(on + timedelta(days=1), 9)
+    assert account.submit(plans, registry, observed, report=report).kind == "submission"
+
+
+def test_diagnostics_exclude_immature_lots_and_freeze_scheduled_review(
+    tmp_path,
+    approved_example,
+):
+    import pytest
+
+    review_on = ON + timedelta(days=2)
+    account, clock, plans, registry, report, market = ready_run(
+        tmp_path,
+        approved_example,
+        review_dates=(review_on, review_on + timedelta(days=70)),
+        minimum_mature_signal_dates=2,
+    )
+    trading_on = ON + timedelta(days=1)
+    clock.set(trading_on, 9)
+    assert account.submit(plans, registry, market, report=report).kind == "submission"
+    market = following(
+        market,
+        {
+            "600001": {"volume": 250},
+            "600002": {"open": 17.6, "high": 17.6},
+        },
+    )
+    clock.set(trading_on, 18)
+    closing = account.close(plans, registry, market, report=report)
+    assert closing.kind == "day"
+
+    daily = account.report()
+    assert daily.evidence_status == "insufficient_evidence"
+    assert daily.input_kind == "synthetic_fixture"
+    assert daily.sessions_since_first_entry == 1
+    assert daily.mature_trades == 0
+    assert daily.net_win_rate is None and daily.net_expectancy is None
+    assert daily.open_positions == 1 and daily.open_market_value == Decimal("3040.00")
+    assert daily.historical_reference.report_id == report.report_id
+    assert daily.deviation.comparison_kind == "unpaired_descriptive"
+    assert daily.deviation.net_win_rate is None
+    with pytest.raises(ValueError, match="复核日期"):
+        account.review()
+
+    clock.set(review_on, 18)
+    reviewed = account.review()
+    assert reviewed.kind == "review"
+    assert reviewed.report.unsettled_session == review_on
+    assert reviewed.report.evidence_status == "insufficient_evidence"
+    assert reviewed.report.minimum_mature_signal_dates == 2
+    assert "mature_trade" in reviewed.report.missing_required_events
+    assert account.close(plans, registry, following(market), report=report).kind == "day"
+    assert account.review() == reviewed
+    assert account.report().unsettled_session is None
+
+
+def test_cli_starts_an_isolated_account_and_reports_collection_status(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from sequoia_x.paper import PaperConfig
+
+    today = datetime.now(ZONE).date()
+    config = PaperConfig(
+        account_id="cli-paper",
+        study_id="ma-baseline",
+        first_session=today,
+        initial_cash=100000,
+        review_dates=(today + timedelta(days=90),),
+    )
+    config_path = tmp_path / "account.json"
+    config_path.write_text(config.model_dump_json(), encoding="utf8")
+    command = [
+        sys.executable,
+        "-m",
+        "sequoia_x.paper",
+        "--paper-store",
+        str(tmp_path / "paper.sqlite"),
+    ]
+    started = subprocess.run(
+        [*command, "init", str(config_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(started.stdout)["config"]["account_id"] == "cli-paper"
+    shown = subprocess.run([*command, "report"], check=True, capture_output=True, text=True)
+    report = json.loads(shown.stdout)
+    assert report["observed_sessions"] == 0
+    assert report["evidence_status"] == "insufficient_evidence"
+    assert report["historical_reference"] is None
+    assert {item.name for item in tmp_path.iterdir()} == {"account.json", "paper.sqlite"}
+
+
+def test_valid_market_retry_is_atomic_and_concurrent_runs_reuse_one_close(
+    tmp_path,
+    approved_example,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sequoia_x.paper import PaperAccount
+
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    day = ON + timedelta(days=1)
+    clock.set(day, 9)
+    original = account.submit(plans, registry, market, report=report)
+    assert original.kind == "submission"
+    assert account.submit(plans, registry, market, report=report) == original
+    changed = market.model_copy(update={"rules_source": "changed"})
+    assert account.submit(plans, registry, changed, report=report).code == "already_submitted"
+
+    clock.set(day, 18)
+    bad = following(market, state_changes={"600002": {"limit_up": 17.7}})
+    assert account.close(plans, registry, bad, report=report).code == "reconciliation_failed"
+    valid = following(market, {"600001": {"volume": 250}})
+
+    def reconcile(_):
+        reopened = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+        return reopened.close(plans, registry, valid, report=report)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(reconcile, range(4)))
+    assert all(result == results[0] for result in results)
+    assert results[0].kind == "day"
+    assert len([event for event in account.history() if event.kind == "day"]) == 2
+    assert results[0].cash == Decimal("71496.45")
+    assert sorted(lot.quantity for lot in results[0].lots) == [200, 1700]
+    refused = account.close(plans, registry, bad, report=report)
+    assert refused.code == "already_reconciled"
+
+
+def test_opening_cutoff_prevents_post_observation_submission(tmp_path, approved_example):
+    account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    on = ON + timedelta(days=1)
+    clock.set(on, 9, 15)
+    refused = account.submit(plans, registry, market, report=report)
+    assert refused.kind == "alert" and refused.code == "late_submission"
+    clock.set(on, 18)
+    assert account.submit(plans, registry, market, report=report) == refused
+    after = account.close(plans, registry, following(market), report=report)
+    assert after.kind == "day" and after.status == "paused"
+    assert after.orders == () and after.account.positions == ()
+    assert after.cash == Decimal("100000.00")
+    assert account.report().missing_submissions == (on,)
+
+
+def test_64_session_paper_ledger_agrees_with_frozen_research_mechanics(
+    tmp_path,
+    approved_example,
+):
+    from sequoia_x.planning.approval import resolve_strategy
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.protocol import DateWindow, ResearchProtocol
+    from sequoia_x.research.replay import Signal
+
+    account, clock, plans, registry, report, market = ready_run(
+        tmp_path,
+        approved_example,
+        minimum_mature_signal_dates=2,
+    )
+    first = account.history()[-1]
+    assert first.kind == "day" and first.plan_id
+    frozen_plan = plans.get(first.plan_id)
+    selected = [item for item in frozen_plan.plan.items if item.signal_id]
+    signals = tuple(
+        Signal(symbol=item.symbol, signal_date=item.signal_date, features=dict(item.features))
+        for item in selected
+    )
+    assert [signal.signal_id for signal in signals] == [item.signal_id for item in selected]
+    approved, reasons = resolve_strategy(registry, frozen_plan.plan.request, report)
+    assert approved, reasons
+    daily_nav = [first.nav]
+    for count in range(1, 64):
+        day = next(on for on in market.snapshot.calendar if on > market.snapshot.manifest.end)
+        clock.set(day, 9)
+        sent = account.submit(plans, registry, market, report=report)
+        assert sent.kind == "submission", sent
+        quotes = {}
+        if count == 1:
+            quotes = {
+                "600001": {"open": 16, "close": 16, "high": 16.1, "volume": 250},
+                "600002": {"open": 17.6, "high": 17.6},
+            }
+        elif count == 61:
+            quotes = {"600001": {"open": 14.4, "low": 14.4}}
+        elif count in (62, 63):
+            price = 16.8 if count == 62 else 16.95
+            quotes = {"600001": {"open": price, "close": price, "high": 17.0, "volume": 100}}
+        market = following(market, quotes, next_gap=3 if count == 4 else 1)
+        clock.set(day, 18)
+        closing = account.close(plans, registry, market, report=report)
+        assert closing.kind == "day", closing
+        daily_nav.append(closing.nav)
+        if count == 60:
+            at_maturity_boundary = account.report()
+            assert at_maturity_boundary.sessions_since_first_entry == 60
+            assert (
+                at_maturity_boundary.mature_trades == 0 and at_maturity_boundary.open_positions == 1
+            )
+            assert not any(order.order.terms.side == "sell" for order in closing.orders)
+        elif count == 61:
+            assert closing.orders[0].fill.reason == "open_at_limit_down"
+            assert closing.lots[0].quantity == 200
+        elif count == 62:
+            assert closing.orders[0].fill.quantity == 100
+            assert closing.lots[0].quantity == 100
+    final = account.report()
+    assert final.observed_sessions == 64
+    assert final.verified_execution_sessions == 63
+    assert final.open_positions == 0 and final.mature_trades == 1
+    assert final.nav == Decimal("100172.00") and final.total_costs == Decimal("3.00")
+    assert final.net_win_rate == 1.0 and final.net_expectancy == 172
+    assert (
+        final.portfolio_net_return == 0.00172 and final.evidence_status == "insufficient_evidence"
+    )
+    assert not final.collection_threshold_met and final.mature_signal_dates == (ON,)
+    assert plans.get(first.plan_id) == frozen_plan
+
+    # Controlled replay with the same trading and execution/selection contract on fixture data.
+    snapshot = market.snapshot.model_copy(
+        update={
+            "manifest": market.snapshot.manifest.model_copy(update={"evidence_kind": "synthetic"})
+        }
+    )
+    protocol = ResearchProtocol.model_validate(
+        approved.frozen.protocol.model_dump()
+        | {
+            "study_id": "paper-mechanics",
+            "data_snapshot_id": snapshot.snapshot_id,
+            "data_cutoff": day,
+            "final_test_status": "unknown",
+        }
+    )
+    comparison = ResearchRegistry(tmp_path / "mechanics.sqlite").freeze(protocol)
+    replay = run_portfolio(
+        snapshot,
+        comparison,
+        approved.execution,
+        approved.selection,
+        signals=signals,
+        benchmark={on: 100 for on in snapshot.calendar},
+        window=DateWindow(start=ON, end=day),
+    )
+    assert tuple(float(value) for value in daily_nav) == tuple(
+        item.nav for item in replay.daily_nav
+    )
+    assert final.total_costs == Decimal(str(replay.metrics.total_costs))
+    assert final.net_expectancy == replay.metrics.net_expectancy
+
+
+def test_preopen_rules_complete_reservations_without_changing_the_close_candidate(
+    tmp_path,
+    approved_example,
+):
+    from sequoia_x.paper import PaperAccount, PaperConfig
+
+    clock = Clock()
+    account = PaperAccount(tmp_path / "pending.sqlite", clock=clock)
+    account.start(
+        PaperConfig(
+            account_id="paper-only",
+            study_id="ma-baseline",
+            first_session=ON,
+            initial_cash=100000,
+            input_kind="synthetic_fixture",
+            review_dates=(ON + timedelta(days=70),),
+        )
+    )
+    plans = PlanStore(tmp_path / "plans.sqlite")
+    registry, report = approved_example
+    market = paper_market()
+    close_market = market.model_copy(update={"next_session_rules": (), "rules_source": None})
+    first = account.close(plans, registry, close_market, report=report)
+    assert first.kind == "day"
+    archived = plans.get(first.plan_id)
+    candidates = [item for item in archived.plan.items if item.signal_id]
+    assert [candidate.state for candidate in candidates] == ["candidate", "candidate"]
+    on = ON + timedelta(days=1)
+    clock.set(on, 9)
+    checked = market.model_copy(update={"rules_as_of": clock.now})
+    sent = account.submit(plans, registry, checked, report=report)
+    assert sent.kind == "submission", sent
+    assert [order.signal_id for order in sent.orders] == [item.signal_id for item in candidates]
+    assert [order.terms.planned_quantity for order in sent.orders] == [1700, 1700]
+    assert plans.get(first.plan_id) == archived
