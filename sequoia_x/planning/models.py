@@ -15,6 +15,10 @@ from pydantic import (
 from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.protocol import FrozenModel
 
+SELL_FEE_RULE = (
+    "单笔卖出所得不足以支付费用时，差额由冻结买单后本批共用的现金按撮合顺序支付"
+)
+
 
 class PlanRequest(FrozenModel):
     study_id: str
@@ -33,7 +37,7 @@ class PlanRequest(FrozenModel):
 class MarketSnapshot(FrozenModel):
     snapshot: DatasetSnapshot
     as_of: datetime
-    sync_failures: tuple[str, ...] = ()
+    sync_failures: tuple[str, ...]
     next_session_rules: tuple[SecurityState, ...] = ()
     rules_source: str | None = None
     rules_as_of: datetime | None = None
@@ -242,11 +246,12 @@ class DailyPlan(FrozenModel):
     )
     rules_as_of: datetime | None = None
     submission_account: AccountSnapshot | None = None
+    shared_sell_fee_deficit_cash: float | None = Field(default=None, ge=0)
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
-        for name in ("rules_as_of", "submission_account"):
+        for name in ("rules_as_of", "submission_account", "shared_sell_fee_deficit_cash"):
             if payload.get(name) is None:
                 payload.pop(name, None)
         return payload

@@ -25,6 +25,15 @@ def request_for(on=ON, **changes):
     )
 
 
+def freeze_registry_clock(monkeypatch, finished_at):
+    class ControlledDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return finished_at.astimezone(tz) if tz else finished_at.replace(tzinfo=None)
+
+    monkeypatch.setattr("sequoia_x.research.registry.datetime", ControlledDateTime)
+
+
 def market_for(*, signal=True, sessions=65, symbols=("600001", "600002"), rules=True):
     days = tuple(ON - timedelta(days=sessions - i - 1) for i in range(sessions))
     bars, states, next_rules = [], [], []
@@ -90,6 +99,7 @@ def market_for(*, signal=True, sessions=65, symbols=("600001", "600002"), rules=
     return MarketSnapshot(
         snapshot=snapshot,
         as_of=request_for().data_cutoff,
+        sync_failures=(),
         next_session_rules=tuple(next_rules) if rules else (),
         rules_source="controlled-next-session-rules" if rules else None,
     )
@@ -297,6 +307,89 @@ def test_cli_and_default_daily_entry_freeze_blocked_status_without_notifications
     assert json.loads(loaded.stdout) == first
 
 
+def run_approved_generate(tmp_path, market_path, account_path, registry, report_path):
+    import subprocess
+    import sys
+    from hashlib import sha256
+
+    request = request_for()
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sequoia_x.planning",
+            "generate",
+            "--study-id",
+            request.study_id,
+            "--date",
+            request.signal_date.isoformat(),
+            "--cutoff",
+            request.data_cutoff.isoformat(),
+            "--market",
+            str(market_path),
+            "--account",
+            str(account_path),
+            "--registry",
+            str(registry.path),
+            "--report",
+            str(report_path),
+            "--report-sha256",
+            sha256(report_path.read_bytes()).hexdigest(),
+            "--store",
+            str(tmp_path / "plans.sqlite"),
+            "--json",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_cli_requires_explicit_sync_failures_and_accepts_an_explicit_empty_list(
+    tmp_path, approved_example
+):
+    registry, report = approved_example
+    market_values = market_for().model_dump(mode="json")
+    assert market_values.pop("sync_failures") == []
+    account_path = tmp_path / "account.json"
+    account_path.write_text(account_for().model_dump_json(), encoding="utf8")
+    report_path = tmp_path / "report.json"
+    report_path.write_text(report.model_dump_json(), encoding="utf8")
+
+    explicit_path = tmp_path / "market-explicit-empty.json"
+    explicit_path.write_text(
+        json.dumps({**market_values, "sync_failures": []}),
+        encoding="utf8",
+    )
+    explicit = json.loads(
+        run_approved_generate(
+            tmp_path,
+            explicit_path,
+            account_path,
+            registry,
+            report_path,
+        ).stdout
+    )
+    assert explicit["plan"]["status"] == "ready", explicit["plan"]["reasons"]
+
+    missing_path = tmp_path / "market-missing-sync-failures.json"
+    missing_path.write_text(json.dumps(market_values), encoding="utf8")
+    missing = json.loads(
+        run_approved_generate(
+            tmp_path,
+            missing_path,
+            account_path,
+            registry,
+            report_path,
+        ).stdout
+    )
+    assert missing["plan"]["status"] == "data_unavailable"
+    assert any(
+        "行情输入不可用" in reason and "sync_failures" in reason
+        for reason in missing["plan"]["reasons"]
+    )
+
+
 @pytest.mark.parametrize(
     "case, reason",
     [
@@ -416,7 +509,15 @@ def test_no_candidates_and_suspension_are_distinct_from_data_failure(approved_ex
 
 
 @pytest.mark.parametrize(
-    "change", ["failed", "exploratory", "fingerprint", "other_family", "parameters"]
+    "change",
+    [
+        "failed",
+        "exploratory",
+        "fingerprint",
+        "other_family",
+        "parameters",
+        "b0_version",
+    ],
 )
 def test_unverified_reports_cannot_enable_a_plan(approved_example, change):
     registry, report = approved_example
@@ -427,6 +528,8 @@ def test_unverified_reports_cannot_enable_a_plan(approved_example, change):
         values["implementation_fingerprint"] = "modified-implementation"
     elif change == "other_family":
         values["strategy_family"] = "flag"
+    elif change == "b0_version":
+        values["b0_version"] = "tampered-version"
     else:
         values["frozen_parameters_json"] = "{}"
     plan = generate_plan(
@@ -652,6 +755,120 @@ def test_holding_count_and_existing_positions_do_not_create_duplicate_entries(
         assert held_item.order is None
 
 
+def due_positions(market):
+    return (
+        position_for(market, quantity=100),
+        {
+            **position_for(market, quantity=100),
+            "position_id": "held-2",
+            "signal_id": "held-signal-2",
+            "symbol": "600002",
+        },
+    )
+
+
+def rendered_plan(tmp_path, plan):
+    from sequoia_x.planning.reporting import render_plan
+    from sequoia_x.planning.store import PlanStore
+
+    return render_plan(PlanStore(tmp_path / "plans.sqlite").freeze(plan))
+
+
+def test_shared_sell_fee_deficit_cash_is_measured_after_known_same_batch_buy_freeze(
+    tmp_path, approved_example
+):
+    registry, report = approved_example
+    market = market_for(symbols=("600001", "600002", "600003"))
+    account = account_for(
+        available_cash=60000,
+        nav=100000,
+        positions=due_positions(market),
+    )
+
+    plan = generate_plan(registry, request_for(), market=market, account=account, report=report)
+
+    assert plan.status == "ready", plan.reasons
+    entry = next(
+        item for item in plan.items if item.kind == "candidate" and item.symbol == "600003"
+    )
+    assert entry.state == "pending_entry"
+    assert entry.order is not None
+    reserved = entry.order.submission_reserved_cash
+    assert reserved is not None and reserved > 0
+    assert plan.shared_sell_fee_deficit_cash == pytest.approx(
+        account.available_cash - reserved
+    )
+    for item in plan.items:
+        if item.kind != "position":
+            continue
+        assert item.order is not None
+        assert item.order.side == "sell" and item.order.cash_budget == 0
+
+    text = rendered_plan(tmp_path, plan)
+    assert text.count("本批卖出费用差额共用现金（仅扣已知本批买单）") == 1
+    assert f"{plan.shared_sell_fee_deficit_cash:.2f}" in text
+    assert "资金预算：不适用" not in text
+    assert (
+        "单笔卖出所得不足以支付费用时，差额由冻结买单后本批共用的现金按撮合顺序支付"
+        in text
+    )
+
+
+def test_shared_sell_fee_deficit_cash_is_not_called_final_with_unresolved_buys(
+    tmp_path, approved_example
+):
+    registry, report = approved_example
+    market = market_for(symbols=("600001", "600002", "600003"))
+    market = market.model_copy(update={"next_session_rules": market.next_session_rules[:2]})
+    account = account_for(
+        available_cash=60000,
+        nav=100000,
+        positions=due_positions(market),
+    )
+
+    plan = generate_plan(registry, request_for(), market=market, account=account, report=report)
+
+    assert plan.status == "ready", plan.reasons
+    entry = next(
+        item for item in plan.items if item.kind == "candidate" and item.symbol == "600003"
+    )
+    assert entry.state == "candidate"
+    text = rendered_plan(tmp_path, plan)
+    assert "尚有待核实买单，金额不是最终余额" in text
+
+
+def test_sell_submission_remains_possible_before_auction_fee_and_fill_are_known(
+    approved_example,
+):
+    registry, report = approved_example
+    market = market_for()
+    account = account_for(
+        available_cash=0,
+        nav=3200,
+        positions=due_positions(market),
+    )
+
+    plan = generate_plan(registry, request_for(), market=market, account=account, report=report)
+
+    assert plan.status == "ready", plan.reasons
+    assert plan.shared_sell_fee_deficit_cash == 0
+    sells = []
+    for item in plan.items:
+        if item.kind != "position":
+            continue
+        assert item.order is not None
+        sells.append(item.order)
+    assert [order.planned_quantity for order in sells] == [100, 100]
+    assert all(
+        any(
+            "单笔卖出所得不足以支付费用时，差额由冻结买单后本批共用的现金按撮合顺序支付"
+            in reason
+            for reason in order.invalidation
+        )
+        for order in sells
+    )
+
+
 def test_pending_orders_are_tracked_without_reissuing_and_expired_orders_remain_visible(
     approved_example,
 ):
@@ -738,11 +955,18 @@ def test_archive_reads_a_buy_plan_frozen_before_allocation_fields(tmp_path):
     frozen = store.get(plan_id)
     assert frozen.plan.plan_id == plan_id
     assert frozen.plan.items[0].order.planned_quantity == 900
+    assert frozen.plan.shared_sell_fee_deficit_cash is None
     assert "资金预算：10000.00" in render_plan(frozen)
     assert "收盘预留" not in render_plan(frozen)
 
 
-def upgrade_contract(tmp_path, approved_example, *, independent=False):
+def upgrade_contract(
+    tmp_path,
+    approved_example,
+    *,
+    independent=False,
+    failure_reason=None,
+):
     """手工扩展登记契约只验证版本切换，绝非第二份真实收益确认。"""
     from shutil import copyfile
 
@@ -791,11 +1015,18 @@ def upgrade_contract(tmp_path, approved_example, *, independent=False):
         net_win_rate_delta={"estimate": 0, "lower": 0, "upper": 0},
         report_id="hand-constructed-upgrade-contract-NOT-market-evidence",
     )
-    decision = registry.finish_experiment(
-        run.experiment_id,
-        evidence=EvaluationEvidence.model_validate(evidence),
-    )
-    assert decision.status == "adopted", decision.reasons
+    if failure_reason:
+        decision = registry.finish_experiment(
+            run.experiment_id,
+            failure_reason=failure_reason,
+        )
+    else:
+        decision = registry.finish_experiment(
+            run.experiment_id,
+            evidence=EvaluationEvidence.model_validate(evidence),
+        )
+    expected_status = "insufficient_evidence" if failure_reason else "adopted"
+    assert decision.status == expected_status, decision.reasons
     upgrade = report.model_copy(
         update={
             "decision": decision,
@@ -829,6 +1060,137 @@ def test_version_switch_preserves_original_exit_contract_and_blocks_mixed_entrie
     assert held.report_id == report.report_id and held.order.side == "sell"
     assert held.order.limit_price == 14.4
     assert all(item.order is None for item in plan.items if item.kind == "candidate")
+
+
+def test_historical_plan_is_stable_after_later_adoption_and_switches_after_cutoff(
+    tmp_path,
+    monkeypatch,
+    approved_example,
+):
+    from sequoia_x.planning.store import PlanStore
+
+    original, report = approved_example
+    request = request_for()
+    market = market_for()
+    account = account_for()
+    historical = generate_plan(
+        original,
+        request,
+        market=market,
+        account=account,
+        report=report,
+    )
+    assert historical.status == "ready", historical.reasons
+    assert historical.strategy_version == "ma-v1"
+
+    store = PlanStore(tmp_path / "plans.sqlite")
+    frozen = store.freeze(historical)
+    freeze_registry_clock(
+        monkeypatch,
+        request.data_cutoff.astimezone(ZONE) + timedelta(minutes=30),
+    )
+    registry, upgrade = upgrade_contract(tmp_path, approved_example)
+
+    replay = generate_plan(
+        registry,
+        request,
+        market=market,
+        account=account,
+        report=report,
+    )
+    assert replay.status == "ready", replay.reasons
+    assert replay.plan_id == historical.plan_id
+    assert store.freeze(replay) == frozen
+    assert store.history(request.study_id, ON) == (frozen,)
+
+    future_report_at_historical_cutoff = generate_plan(
+        registry,
+        request,
+        market=market,
+        account=account,
+        report=upgrade,
+    )
+    assert future_report_at_historical_cutoff.status == "no_approved_strategy"
+    assert future_report_at_historical_cutoff.strategy_version is None
+
+    future_request = request.model_copy(
+        update={"data_cutoff": request.data_cutoff.astimezone(ZONE) + timedelta(hours=1)}
+    )
+    switched = generate_plan(
+        registry,
+        future_request,
+        market=market,
+        account=account,
+        report=upgrade,
+    )
+    assert switched.status == "ready", switched.reasons
+    assert switched.strategy_version == "ma-v2"
+    switched_frozen = store.freeze(switched)
+    assert switched_frozen.plan.strategy_version == "ma-v2"
+    assert switched_frozen.revision == 2
+    assert switched_frozen.parent_id == frozen.plan_id
+
+    old_report_after_switch = generate_plan(
+        registry,
+        future_request,
+        market=market,
+        account=account,
+        report=report,
+    )
+    assert old_report_after_switch.status == "no_approved_strategy"
+    assert old_report_after_switch.strategy_version is None
+
+
+def test_missing_report_keeps_historical_unapproved_reason_known_at_cutoff(
+    tmp_path,
+    monkeypatch,
+    approved_example,
+):
+    _, report = approved_example
+    freeze_registry_clock(
+        monkeypatch,
+        datetime(2026, 11, 28, 18, 0, tzinfo=ZONE),
+    )
+    registry, _ = upgrade_contract(
+        tmp_path,
+        approved_example,
+        failure_reason="历史模拟样本不足，不能生成上线计划",
+    )
+    protocol = registry.get_protocol(report.protocol_id)
+
+    def record_exploration(reason, evidence_kind, finished_at):
+        run = registry.start_experiment(
+            protocol.protocol_id,
+            parameters={"controlled_reason": reason},
+            stage="train",
+            purpose="exploration",
+            evidence_kind=evidence_kind,
+        )
+        freeze_registry_clock(monkeypatch, finished_at)
+        decision = registry.finish_experiment(run.experiment_id, failure_reason=reason)
+        assert decision.status == "exploratory"
+
+    record_exploration(
+        "纸面交易结论不得进入历史计划原因",
+        "paper_trading",
+        datetime(2026, 11, 28, 18, 15, tzinfo=ZONE),
+    )
+    record_exploration(
+        "截止之后的历史模拟结论不得进入计划原因",
+        "historical_simulation",
+        datetime(2026, 11, 28, 19, 15, tzinfo=ZONE),
+    )
+    request = request_for().model_copy(
+        update={"data_cutoff": datetime(2026, 11, 28, 19, 0, tzinfo=ZONE)}
+    )
+
+    plan = generate_plan(registry, request, market=None, account=None)
+
+    assert plan.status == "no_approved_strategy"
+    assert any("历史模拟样本不足" in reason for reason in plan.reasons)
+    assert all("未提供已通过版本的完整研究报告" not in reason for reason in plan.reasons)
+    assert all("纸面交易结论" not in reason for reason in plan.reasons)
+    assert all("截止之后的历史模拟结论" not in reason for reason in plan.reasons)
 
 
 @pytest.mark.parametrize("held_quantity, pending_budget", [(1875, 0), (1000, 14000)])

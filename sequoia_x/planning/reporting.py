@@ -1,6 +1,6 @@
 """报告和通知共用冻结内容，不读取机器当前日期或重新计算行情。"""
 
-from .models import FrozenPlan
+from .models import SELL_FEE_RULE, FrozenPlan
 
 STATUS = {
     "ready": "计划已生成",
@@ -52,6 +52,19 @@ def render_plan(frozen: FrozenPlan) -> str:
         lines.append(f"申报规则时点：{plan.rules_as_of.isoformat()}")
     if plan.report_file_sha256:
         lines.append(f"原始研究报告 SHA256：{plan.report_file_sha256}")
+    if any(item.order and item.order.side == "sell" for item in plan.items):
+        shared = (
+            f"{plan.shared_sell_fee_deficit_cash:.2f}"
+            if plan.shared_sell_fee_deficit_cash is not None
+            else "历史档案未单独冻结"
+        )
+        lines.append(f"本批卖出费用差额共用现金（仅扣已知本批买单）：{shared}")
+        lines.append(SELL_FEE_RULE)
+        if any(
+            item.order and item.order.side == "buy" and item.state == "candidate"
+            for item in plan.items
+        ):
+            lines.append("尚有待核实买单，金额不是最终余额")
     lines.extend(f"原因：{reason}" for reason in plan.reasons)
     for item in plan.items:
         lines.extend(
@@ -80,6 +93,11 @@ def render_plan(frozen: FrozenPlan) -> str:
         if item.order:
             order = item.order
             budget_label = "资金预算" if order.close_reserved_cash is None else "资金预算上限"
+            budget_detail = (
+                f" | {budget_label}：{order.cash_budget:.2f}"
+                if order.side == "buy"
+                else ""
+            )
             lines.extend(
                 [
                     f"条件：{order.side} | {order.trigger} | 申报日：{order.session or '待核实'}",
@@ -87,7 +105,7 @@ def render_plan(frozen: FrozenPlan) -> str:
                     f" | 限价：{order.limit_price} | 规则来源：{order.rules_source or '未核实'}",
                     f"请求数量：{order.requested_quantity}"
                     f" | 条件可申报数量：{order.planned_quantity}"
-                    f" | {budget_label}：{order.cash_budget:.2f}",
+                    f"{budget_detail}",
                     f"有效期：{order.valid_until or '待核实'} 当日 | 实际成交价：无（未执行）",
                 ]
             )

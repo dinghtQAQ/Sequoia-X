@@ -1,7 +1,8 @@
-"""Verify that the daily planner's shared allocation reproduces sealed B0 accounts.
+"""Regenerate sealed B0 signals and verify their shared-account replay.
 
-Parity uses the published research entry point with sealed inputs and writes to a
-new directory. The statistics phase can also verify earlier comparison files.
+Parity runs the delivered MA and flag rules against each verified snapshot, then
+uses those generated signals through the published portfolio entry point. Outputs
+go to a new directory. The statistics phase still verifies earlier comparison files.
 """
 
 from __future__ import annotations
@@ -27,13 +28,18 @@ from sequoia_x.research.dataset import (  # noqa: E402
     DatasetSnapshot,
     SecurityState,
 )
+from sequoia_x.research.flag import replay_flag_signals  # noqa: E402
 from sequoia_x.research.portfolio import (  # noqa: E402
     PortfolioPolicy,
     PortfolioResult,
     run_portfolio,
 )
-from sequoia_x.research.protocol import FrozenModel, FrozenProtocol  # noqa: E402
-from sequoia_x.research.replay import ExecutionPolicy  # noqa: E402
+from sequoia_x.research.protocol import DateWindow, FrozenModel, FrozenProtocol  # noqa: E402
+from sequoia_x.research.replay import (  # noqa: E402
+    ExecutionPolicy,
+    Signal,
+    replay_ma_signals,
+)
 from sequoia_x.research.statistics import (  # noqa: E402
     ClosedTrade,
     ResamplingPlan,
@@ -100,6 +106,40 @@ def load_snapshot(path: Path) -> DatasetSnapshot:
     if snapshot.snapshot_id != declared_id:
         raise ValueError("Frozen snapshot content fingerprint does not match")
     return snapshot
+
+
+def generate_signals(
+    snapshot: DatasetSnapshot, strategy: str, window: DateWindow
+) -> tuple[Signal, ...]:
+    """按封存生成命令的同一窗口重新执行交付版本的策略规则。"""
+    if strategy == "ma":
+        generated = replay_ma_signals(snapshot, through=window.end)
+    elif strategy == "flag":
+        generated = replay_flag_signals(snapshot, through=window.end).signals
+    else:
+        raise ValueError(f"Unsupported B0 strategy: {strategy}")
+    return tuple(signal for signal in generated if window.start <= signal.signal_date <= window.end)
+
+
+def signal_diagnostic(baseline: tuple[Signal, ...], generated: tuple[Signal, ...]) -> dict:
+    """保留可复现的信号差异；完整数据仍分别保存在账户和生成信号文件中。"""
+    baseline_ids = {signal.signal_id for signal in baseline}
+    generated_ids = {signal.signal_id for signal in generated}
+    missing = [signal for signal in baseline if signal.signal_id not in generated_ids]
+    extra = [signal for signal in generated if signal.signal_id not in baseline_ids]
+    limit = 20
+    return {
+        "baseline_signal_count": len(baseline),
+        "generated_signal_count": len(generated),
+        "order_matches": baseline == generated,
+        "multiset_matches": sorted(signal.signal_id for signal in baseline)
+        == sorted(signal.signal_id for signal in generated),
+        "missing_from_generated_count": len(missing),
+        "extra_generated_count": len(extra),
+        "missing_from_generated": [signal.model_dump(mode="json") for signal in missing[:limit]],
+        "extra_generated": [signal.model_dump(mode="json") for signal in extra[:limit]],
+        "truncated": len(missing) > limit or len(extra) > limit,
+    }
 
 
 def points(account: PortfolioResult) -> dict:
@@ -247,7 +287,8 @@ def replay(out: Path) -> bool:
     b0_root = ROOT / "data/research-runs/b0-metrics-20261115"
     sealed_root = ROOT / "data/research-runs/b0-live-20261115"
     original = sealed_root / "historical-validation/full1700-v3"
-    if any(out.resolve().is_relative_to(root) for root in (b0_root, sealed_root)):
+    protected_roots = (b0_root.resolve(), sealed_root.resolve())
+    if any(out.resolve().is_relative_to(root) for root in protected_roots):
         raise ValueError("Use a separate output directory; B0 archives are read-only inputs")
     b0_path = b0_root / "B0.json"
     accepted_b0 = json.loads((b0_root / "reviewer/final-acceptance.json").read_text())
@@ -264,10 +305,16 @@ def replay(out: Path) -> bool:
     paths = (
         b0_path,
         Path(__file__),
+        ROOT / "sequoia_x/research/dataset.py",
         ROOT / "sequoia_x/research/entry_allocation.py",
+        ROOT / "sequoia_x/research/flag.py",
         ROOT / "sequoia_x/research/portfolio.py",
+        ROOT / "sequoia_x/research/protocol.py",
         ROOT / "sequoia_x/research/replay.py",
+        ROOT / "sequoia_x/research/statistics.py",
+        ROOT / "sequoia_x/planning/approval.py",
         ROOT / "sequoia_x/planning/daily.py",
+        ROOT / "sequoia_x/planning/models.py",
     )
     write(
         out / "source-binding.json",
@@ -295,34 +342,61 @@ def replay(out: Path) -> bool:
             report = json.loads(Path(report_ref["path"]).read_text())
             protocol_ref = verify_ref(report["frozen_protocol"])
             protocol = FrozenProtocol.model_validate_json(Path(protocol_ref["path"]).read_text())
+            generated_signals = generate_signals(snapshot, strategy, baseline.window)
+            signals_match = baseline.signals == generated_signals
             progress("shared_allocation_replay_started", strategy=strategy, model=model)
             replayed = run_portfolio(
                 snapshot,
                 protocol,
                 ExecutionPolicy.model_validate(report["execution_policy"]),
                 PortfolioPolicy.model_validate(report["selection_policy"]),
-                signals=baseline.signals,
+                signals=generated_signals,
                 benchmark={item.date: item.nav for item in baseline.benchmark},
                 window=baseline.window,
             )
             case = out / model / strategy
             case.mkdir(parents=True)
+            generated_signals_path = case / "generated-signals.json"
+            write(
+                generated_signals_path,
+                [signal.model_dump(mode="json") for signal in generated_signals],
+            )
             account_path = case / "account.json"
             with account_path.open("x", encoding="utf8") as stream:
                 stream.write(replayed.model_dump_json() + "\n")
             witness = flag_witness(replayed) if strategy == "flag" else None
+            full_account_match = baseline == replayed
+            strategy_version_match = baseline.strategy_version == protocol.protocol.strategy_version
             row = {
                 "strategy": strategy,
+                "strategy_version": baseline.strategy_version,
+                "protocol_strategy_version": protocol.protocol.strategy_version,
+                "strategy_version_match": strategy_version_match,
                 "cash_model": model,
                 "symbols": len(snapshot.manifest.symbols),
+                "window": baseline.window.model_dump(mode="json"),
+                "generated_signal_count": len(generated_signals),
+                "baseline_signal_count": len(baseline.signals),
+                "closed_trades": replayed.metrics.closed_trades,
                 "sessions": len(replayed.daily_nav),
+                "portfolio_net_return": replayed.metrics.portfolio_net_return,
+                "baseline_portfolio_net_return": baseline.metrics.portfolio_net_return,
+                "signals_match": signals_match,
+                "evidence_kind": "historical_simulation",
+                "source_evidence_kind": replayed.evidence_kind,
+                "signal_generator": (
+                    "sequoia_x.research.replay.replay_ma_signals"
+                    if strategy == "ma"
+                    else "sequoia_x.research.flag.replay_flag_signals"
+                ),
+                "signal_diagnostic": signal_diagnostic(baseline.signals, generated_signals),
                 "filled_buys": len(buy_fills(replayed)),
                 "buy_fills_match": buy_fills(baseline) == buy_fills(replayed),
                 "daily_cash_nav_match": [
                     (day.date, day.cash, day.nav) for day in baseline.daily_nav
                 ]
                 == [(day.date, day.cash, day.nav) for day in replayed.daily_nav],
-                "full_account_match": baseline == replayed,
+                "full_account_match": full_account_match,
                 "different_account_fields": [
                     field
                     for field in PortfolioResult.model_fields
@@ -331,6 +405,7 @@ def replay(out: Path) -> bool:
                 "first_difference": first_difference(baseline, replayed),
                 "flag_witness": witness,
                 "baseline_account": account_ref,
+                "generated_signals": ref(generated_signals_path),
                 "replayed_account": ref(account_path),
                 "snapshot": snapshot_ref,
             }
@@ -340,6 +415,9 @@ def replay(out: Path) -> bool:
                 "shared_allocation_replay_completed",
                 strategy=strategy,
                 model=model,
+                signals_match=signals_match,
+                generated_signals=len(generated_signals),
+                baseline_signals=len(baseline.signals),
                 matched=row["full_account_match"],
                 first_difference=row["first_difference"],
             )
@@ -347,14 +425,98 @@ def replay(out: Path) -> bool:
         del snapshot
         gc.collect()
     passed = all(
-        row["full_account_match"] and (not row["flag_witness"] or row["flag_witness"]["passes"])
+        row["strategy_version_match"]
+        and row["signals_match"]
+        and row["full_account_match"]
+        and (not row["flag_witness"] or row["flag_witness"]["passes"])
         for row in rows
     )
     write(
         out / "parity-results.json",
-        {"baseline": b0["baseline_id"], "passed": passed, "cases": rows},
+        {
+            "baseline": b0["baseline_id"],
+            "evidence_kind": "historical_simulation",
+            "passed": passed,
+            "cases": rows,
+        },
     )
     return passed
+
+
+def validate_replay_row_set(rows: object, plan: dict) -> None:
+    strategies = plan.get("strategies")
+    cash_models = plan.get("cash_models")
+    if (
+        not isinstance(strategies, list)
+        or not strategies
+        or not all(isinstance(value, str) and value for value in strategies)
+        or not isinstance(cash_models, list)
+        or not cash_models
+        or not all(isinstance(value, str) and value for value in cash_models)
+        or len(set(strategies)) != len(strategies)
+        or len(set(cash_models)) != len(cash_models)
+    ):
+        raise ValueError("Evaluation plan has invalid strategies or cash_models")
+    if not isinstance(rows, list):
+        raise ValueError("Replay result rows must be a JSON array")
+    actual_pairs = []
+    for index, row in enumerate(rows):
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("strategy"), str)
+            or not isinstance(row.get("cash_model"), str)
+        ):
+            raise ValueError(f"Replay result row {index} has no strategy/cash_model pair")
+        actual_pairs.append((row["strategy"], row["cash_model"]))
+    expected_pairs = sorted(
+        (strategy, cash_model) for strategy in strategies for cash_model in cash_models
+    )
+    actual_pairs.sort()
+    if actual_pairs == expected_pairs:
+        return
+    expected_set, actual_set = set(expected_pairs), set(actual_pairs)
+    raise ValueError(
+        "Replay result rows must exactly match evaluation-plan strategies x cash_models; "
+        f"missing={sorted(expected_set - actual_set)}, "
+        f"extra={sorted(actual_set - expected_set)}, "
+        f"duplicates={sorted({pair for pair in actual_pairs if actual_pairs.count(pair) > 1})}"
+    )
+
+
+def verify_frozen_input_fingerprint(out: Path, path: Path, prior_field: str) -> None:
+    manifest_path = out / "SAVE-MANIFEST.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text())
+        verified_path = out / "SAVE-VERIFIED.json"
+        if verified_path.is_file():
+            verified = json.loads(verified_path.read_text())
+            expected_manifest = verified.get("manifest_sha256")
+            if expected_manifest is None and isinstance(verified.get("manifest"), dict):
+                expected_manifest = verified["manifest"].get("sha256")
+            if expected_manifest is None and isinstance(verified.get("verification"), dict):
+                expected_manifest = verified["verification"].get("manifest_sha256")
+            actual_manifest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            if expected_manifest is not None and expected_manifest != actual_manifest:
+                raise ValueError(f"Sealed manifest SHA256 mismatch: {manifest_path}")
+        entries = [
+            item
+            for item in manifest.get("files", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("relative_path"), str)
+            and Path(item["relative_path"]).as_posix() == path.name
+        ]
+        if len(entries) != 1:
+            raise ValueError(f"Sealed manifest must contain one {path.name} entry")
+        verify_ref(entries[0], path)
+
+    prior_path = out / "statistics-input-binding.json"
+    if prior_path.is_file():
+        prior = json.loads(prior_path.read_text())
+        expected = prior.get(prior_field)
+        if expected is not None:
+            if not isinstance(expected, dict):
+                raise ValueError(f"Prior statistics binding has invalid {prior_field}")
+            verify_ref(expected, path)
 
 
 def statistics(out: Path) -> None:
@@ -362,13 +524,18 @@ def statistics(out: Path) -> None:
         raise ValueError(
             "Statistics requires the original frozen evaluation plan and replay results"
         )
-    binding = json.loads((out / "source-binding.json").read_text())
+    source_binding_path = out / "source-binding.json"
+    verify_frozen_input_fingerprint(out, source_binding_path, "replay_source_binding")
+    binding = json.loads(source_binding_path.read_text())
     plan_ref = next(
         item for item in binding["files"] if Path(item["path"]).name == "evaluation-plan.json"
     )
     verified = [verify_ref(plan_ref, out / "evaluation-plan.json")]
     config = json.loads((out / "evaluation-plan.json").read_text())
-    rows = json.loads((out / "replay-results.json").read_text())
+    result_path = out / "replay-results.json"
+    verify_frozen_input_fingerprint(out, result_path, "replay_results")
+    rows = json.loads(result_path.read_text())
+    validate_replay_row_set(rows, config)
     for row in rows:
         verified.extend(
             verify_ref(row[field]) for field in ("candidate_account", "baseline_account")

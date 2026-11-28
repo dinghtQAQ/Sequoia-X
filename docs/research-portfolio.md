@@ -27,11 +27,53 @@ result = run_portfolio(
 
 `max_positions` 约束原有持仓与本批潜在申报的不同证券数，即使其后没有成交也不事后补选。`max_position_fraction` 基于上一次可知 NAV，在拍卖前约束同一证券原有市场总值与新单限价冻结资金的合计分配，不读取本轮实际开盘价格或卖出结果。持仓涨跌可以使后续市值权重越过原始分配比例，重放会如实显示，不凭此添加未经验证的卖出规则。`ignore_while_open` 在有持仓或待入场订单时拒绝同股信号；`independent_signal_lots` 允许独立批次，但仍共享证券仓位与资金限额。每个 signal-lot 的部分买入、部分卖出和公司行动合并成一笔交易，只有股票数量归零后才计入完整交易胜率。
 
-每日计划和组合回放共用收盘预留及申报前核算。`tools/evaluate_issue15.py --phase replay`
-可对照本地封存的 `B0-20261115-v1`，重放 MA、flag 的 min 和 max 四组账户并核对全部
-成交和每日资金记录。指定 `--out` 为全新的目录，使用 `ijson` 流式读取封存输入。
-此前分配规则的统计使用原比较档案中的 `evaluation-plan.json` 和 `replay-results.json`。
-如需重新生成当时的比较输入，使用源码提交 `48af43c` 中的回放命令和原档案说明。
+每日计划和组合回放共用收盘预留及申报前核算。下面的命令会重新执行交付版本的 MA 与
+flag 规则，从 `min`、`max` 两份已核对市场快照分别生成新信号，形成 2 种策略 × 2 种资金
+模型共 4 组账户，再用同一个 `run_portfolio` 账户引擎重放并核对 `B0-20261115-v1`。
+
+回放读取约 920 MB 的冻结快照，使用只在分析命令中临时启用的 `ijson==3.6.0`。项目锁文件
+不包含这个外挂依赖，也不需要修改 `pyproject.toml` 或 `uv.lock`。先检查该版本可导入，再
+执行回放：
+
+```bash
+uv run --frozen --with 'ijson==3.6.0' python -c \
+  'import ijson; print(ijson.__version__)'
+
+uv run --frozen --with 'ijson==3.6.0' \
+  python tools/evaluate_issue15.py \
+  --phase replay \
+  --out /private/tmp/sequoia-issue15-replay
+```
+
+`--out` 必须是不存在的新目录，也不能指向 B0 或封存运行目录。命令先校验 B0、账户、报告、
+协议和快照的 SHA256，再按账户原窗口调用 `replay_ma_signals` 或
+`replay_flag_signals`。生成信号会先过滤到同一窗口，与账户内原信号逐项比较，并作为新账户
+回放的显式输入。账户信号为空时传入空 tuple，不会静默省略参数后切回默认 MA。任何信号或
+账户差异都会让命令以非零状态退出，但已完成的诊断仍会落盘，原规则和封存资料不会修改。
+`source-binding.json` 还记录本次实际读到的 `dataset.py`、`flag.py`、`protocol.py`、
+`replay.py`、`portfolio.py`、`entry_allocation.py`、`statistics.py` 和 `daily.py`
+哈希，也记录 `planning/approval.py` 与 `planning/models.py` 这两个对应另一份 planner
+验收输出的契约文件，便于对照最终提交审核，不靠临时日志推断使用了哪些文件。
+
+输出按 `min|max/ma|flag/` 分目录。`generated-signals.json` 保存本次规则重算的全部信号，
+`account.json` 保存只用这些新信号重放的账户，`comparison.json` 保存账户全量比对、首次差异、
+flag 见证和信号差异。`parity-results.json` 的 `cases` 直接复用这些 `comparison.json`
+字段，包括 `strategy_version`、`protocol_strategy_version`、`strategy_version_match`、
+`window`、`generated_signal_count`、`baseline_signal_count`、`closed_trades`、`sessions`、
+`portfolio_net_return`、`baseline_portfolio_net_return`、`signals_match`、
+`full_account_match`、`evidence_kind: historical_simulation`、`source_evidence_kind` 及
+账本和信号哈希引用。`evidence_kind` 表示历史日线模拟，不是纸面交易或真实成交，也不代表
+策略采用或收益提升。
+
+此前分配规则的统计仍使用原比较档案中的 `evaluation-plan.json` 和 `replay-results.json`；
+`--phase statistics` 的聚合不读取本次生成的 replay 结果。它要求
+`replay-results.json` 的行集合与冻结计划中的 `strategies × cash_models` 精确一致，空数组、
+缺行和重复行都会在校验阶段被拒绝。目录里已有 `SAVE-MANIFEST.json` 或
+`statistics-input-binding.json` 的结果引用时，会分别校验 `source-binding.json` 和
+`replay-results.json` 的字节数与 SHA256；复制老档案后仍从当前目录读取同名文件，
+不依赖旧副本里的绝对路径。原有账户全量
+比对、见证案例、冻结引用校验和 `--phase statistics` 汇总行为保持不变。如需重新生成当时的
+比较输入，使用源码提交 `48af43c` 中的回放命令和原档案说明。
 
 实际首次入场日是第 1 个全市场交易日，停牌照常计时；第 60 个交易日收盘后，在下一全市场交易日开盘尝试卖出。T+1、停牌、跌停及流动性不足不会被期末清仓绕过，未成交退出在后续交易日继续尝试，保留每次原因。日线成交量只是事后模拟上界，不能证明开盘排队或盘中可成交；涨跌停、数量单位和费用规则来自对应历史日的明确状态和政策。
 

@@ -31,6 +31,7 @@ from sequoia_x.research.statistics import BaselineReport
 
 from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_strategy
 from .models import (
+    SELL_FEE_RULE,
     AccountOrder,
     AccountSnapshot,
     ConditionalOrder,
@@ -48,6 +49,9 @@ INVALIDATION = (
     "只在指定交易日开盘申报；买单未成交或部分成交余量当日失效，不自动延期",
     "开盘涨停不假设买入，开盘跌停不假设卖出；停牌、资金或容量不足不虚构成交",
     "持仓或订单快照变化、信号撤销或数据修订时重新冻结计划，不能覆盖历史",
+)
+SELL_FEE_INVALIDATION = (
+    "成交价、费用和成交数量在撮合前未知；" + SELL_FEE_RULE
 )
 ENTRY_REJECTION = {
     "repeat_signal_while_open": "已有持仓，忽略重复信号",
@@ -330,7 +334,7 @@ def _exit_condition(
     symbol: str,
     session: date | None,
     quantity: int,
-    budget: float = 0,
+    fee_cash: float = 0,
     acquired_on: date | None = None,
 ) -> tuple[ConditionalOrder, tuple[str, ...]]:
     state = _next_session_rules(market, session).get(symbol)
@@ -345,7 +349,7 @@ def _exit_condition(
             state,
             "sell",
             quantity,
-            budget,
+            fee_cash,
             execution,
             acquired_on=acquired_on,
         )
@@ -368,8 +372,8 @@ def _exit_condition(
         rules=state,
         requested_quantity=quantity,
         planned_quantity=planned,
-        cash_budget=budget,
-        invalidation=INVALIDATION,
+        cash_budget=0,
+        invalidation=(*INVALIDATION, SELL_FEE_INVALIDATION),
     ), tuple(reasons)
 
 
@@ -582,6 +586,41 @@ def generate_plan(
                 )
     data_reasons = list(dict.fromkeys(data_reasons))
     blocked = bool(data_reasons or capital_reasons) or approved is None
+    signals = [observation.signal for observation in observations.values() if observation.signal]
+    if selection:
+        signals = selection.ordered_signals(signals, on)
+    candidates = [signal.symbol for signal in signals]
+    candidates.extend(
+        sorted(symbol for symbol, observation in observations.items() if not observation.signal)
+    )
+    entry_conditions = (
+        _entry_conditions(
+            signals,
+            market,
+            account,
+            approved,
+            bars,
+            on,
+            next_session,
+            submission_account,
+            position_values,
+        )
+        if not blocked and approved and market and account
+        else {}
+    )
+    same_batch_buy_freeze = sum(
+        (
+            cash_amount(order.submission_reserved_cash)
+            for state, _, order in entry_conditions.values()
+            if state == "pending_entry" and order and order.submission_reserved_cash is not None
+        ),
+        Decimal(0),
+    )
+    sell_fee_deficit_cash = max(
+        Decimal(0),
+        cash_amount(current_account.available_cash if current_account else 0)
+        - same_batch_buy_freeze,
+    )
     items: list[PlanItem] = []
 
     def item(*, symbol: str, signal_date: date = on, **values) -> PlanItem:
@@ -668,7 +707,7 @@ def generate_plan(
                 symbol=position.symbol,
                 session=next_session,
                 quantity=remaining,
-                budget=current_account.available_cash if current_account else 0,
+                fee_cash=float(sell_fee_deficit_cash),
                 acquired_on=position.acquired_on,
             )
         if existing_exit:
@@ -697,28 +736,6 @@ def generate_plan(
                 ),
             )
         )
-    signals = [observation.signal for observation in observations.values() if observation.signal]
-    if selection:
-        signals = selection.ordered_signals(signals, on)
-    candidates = [signal.symbol for signal in signals]
-    candidates.extend(
-        sorted(symbol for symbol, observation in observations.items() if not observation.signal)
-    )
-    entry_conditions = (
-        _entry_conditions(
-            signals,
-            market,
-            account,
-            approved,
-            bars,
-            on,
-            next_session,
-            submission_account,
-            position_values,
-        )
-        if not blocked and approved and market and account
-        else {}
-    )
     signals_found = 0
     for symbol in candidates:
         signal = observations[symbol].signal
@@ -780,4 +797,9 @@ def generate_plan(
         items=tuple(items),
         rules_as_of=market.rules_as_of if market else None,
         submission_account=submission_account,
+        shared_sell_fee_deficit_cash=(
+            float(sell_fee_deficit_cash)
+            if any(item.order and item.order.side == "sell" for item in items)
+            else None
+        ),
     )

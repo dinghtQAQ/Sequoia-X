@@ -101,23 +101,29 @@ def resolve_strategy(
     request: PlanRequest,
     report: BaselineReport | None,
 ) -> tuple[ApprovedStrategy | None, tuple[str, ...]]:
+    cutoff = request.data_cutoff
+    known_historical = [
+        item
+        for item in registry.decisions(request.study_id)
+        if item.evidence_kind == "historical_simulation"
+        and item.finished_at.utcoffset() is not None
+        and item.finished_at.astimezone(cutoff.tzinfo) <= cutoff
+    ]
+    known_historical.sort(key=lambda item: item.finished_at.astimezone(cutoff.tzinfo))
+    adopted = [
+        item
+        for item in known_historical
+        if item.status == "adopted"
+    ]
+    if not adopted:
+        reasons = known_historical[-1].reasons if known_historical else ("研究尚无通过版本",)
+        return None, ("无通过策略", *reasons)
+    decision = adopted[-1]
     if report is None:
         return None, ("未提供已通过版本的完整研究报告；不启用探索策略",)
     report = BaselineReport.model_validate_json(report.model_dump_json())
-    decisions = registry.decisions(request.study_id)
-    adopted = [
-        item
-        for item in decisions
-        if item.status == "adopted" and item.evidence_kind == "historical_simulation"
-    ]
-    if not adopted:
-        reasons = decisions[-1].reasons if decisions else ("研究尚无通过版本",)
-        return None, ("无通过策略", *reasons)
-    decision = adopted[-1]
     if report.decision != decision or report.decision.status != "adopted":
         return None, ("报告不是该研究最近通过的完整版本",)
-    if decision.finished_at.utcoffset() is None or decision.finished_at > request.data_cutoff:
-        return None, ("研究结论在计划截止时尚不可知",)
     if report.evidence_source != "observed" or report.diagnostic_gaps:
         return None, ("研究数据或诊断未通过，不能将合成/探索结果用于计划",)
     if report.implementation_fingerprint != implementation_fingerprint():
@@ -136,6 +142,7 @@ def resolve_strategy(
         or frozen.protocol.strategy_version != decision.active_version
         or frozen.protocol.exploration_reasons()
         or decision.evidence is None
+        or report.b0_version != decision.active_version
         or report.report_id != decision.evidence.report_id
     ):
         return None, ("完整报告、冻结协议和确认性实验登记不一致",)
