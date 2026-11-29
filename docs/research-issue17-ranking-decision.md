@@ -12,13 +12,13 @@
 ## 现有协议入口
 
 - 有 adopted 版本时，入口按冻结协议读取中性 `PortfolioPolicy`，只允许 `symbol_order` 或 `seeded_shuffle`，种子固定，`ranking_score=NA`。[docs/daily-plan.md](daily-plan.md) [docs/research-portfolio.md](research-portfolio.md)
-- 正式准入仍要求最近 adopted 完整报告、确认性最终测试和一致源码指纹。
+- 正式准入仍要求最近已采用的历史模拟版本及其完整报告、确认性最终测试和一致源码指纹。
 
 ## 可复核依据
 
 1. **历史样本**
    旧数据是否用于选型无法确认，这个区间已用于本轮历史诊断（`prior_exposure=unknown`、`current_run_exposure=known_historical_research_use`）。
-   B0 样本窗口为 2025-01-01 至 2026-11-06。`B0-20261115-v1` 是描述性研究参照，不是正式采用。信号到退出跨度达到 63 个交易日，超过冻结的 62 日统计块长。`data/research-runs/b0-metrics-20261115/B0.json` `data/research-runs/b0-live-20261115/historical-validation/phase-v3-sealed-manifest.json` [#14 评论](https://github.com/dinghtQAQ/Sequoia-X/issues/14#issuecomment-6710081331)
+   B0 样本窗口为 2025-01-01 至 2026-11-06。`B0-20261115-v1` 已冻结为描述性研究参照，正式采用状态见下方准入记录。信号到退出跨度达到 63 个交易日，超过冻结的 62 日统计块长。`data/research-runs/b0-metrics-20261115/B0.json` `data/research-runs/b0-live-20261115/historical-validation/phase-v3-sealed-manifest.json` [#14 评论](https://github.com/dinghtQAQ/Sequoia-X/issues/14#issuecomment-6710081331)
 
 2. **计划准入**
    #15 登记簿 12 个事件、0 个 adopted 决定。两份实际计划均为 `no_approved_strategy`、0 个条件订单。
