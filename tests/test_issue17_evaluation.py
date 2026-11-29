@@ -101,6 +101,16 @@ def signal_plan() -> dict:
     }
 
 
+@pytest.fixture
+def flag_shortlist_plan() -> dict:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "research_issue17_flag_shortlist.json"
+    )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_rules_by_strategy_keeps_legacy_rules_and_filters_tagged_rules(
     signal_plan: dict,
 ) -> None:
@@ -177,8 +187,85 @@ def test_comparison_family_combines_prior_and_current_versions(signal_plan: dict
         )
 
 
-def test_study_plan_keeps_legacy_identity_and_registers_signal_study() -> None:
+def test_flag_shortlist_reuses_existing_family_without_new_comparisons(
+    flag_shortlist_plan: dict,
+) -> None:
     from tools.evaluate_issue17 import (
+        _comparison_family,
+        _correction_summary,
+        _rules_by_strategy,
+    )
+
+    versions = {
+        ("min", "flag"): "flag-existing-fixed-rules-v1",
+        ("max", "flag"): "flag-existing-fixed-rules-v1",
+    }
+    current, family = _comparison_family(
+        flag_shortlist_plan,
+        _rules_by_strategy(flag_shortlist_plan),
+        versions,
+    )
+
+    assert current == tuple(
+        f"flag-existing-fixed-rules-v1+issue17-{cash_model}-{rule}"
+        for cash_model in flag_shortlist_plan["cash_models"]
+        for rule in (
+            "intraday_strength_desc",
+            "intraday_range_asc",
+            "flag_consolidation_10d_asc",
+        )
+    )
+    existing = tuple(flag_shortlist_plan["existing_family_members"])
+    assert family == existing
+
+    summary = _correction_summary(flag_shortlist_plan, family, current)
+
+    assert summary["family_id"] == "issue17-signal-ranking-v2"
+    assert summary["family_size"] == 16
+    assert summary["familywise_interval_count"] == 192
+    current_ids = set(current)
+    assert summary["rerun_family_members"] == [
+        member for member in existing if member in current_ids
+    ]
+    assert summary["previous_family_members"] == [
+        member for member in existing if member not in current_ids
+    ]
+    assert set(summary["rerun_family_members"]) == set(current)
+    assert summary["new_family_members"] == []
+    assert summary["new_comparison_count"] == 0
+    assert summary["rerun_comparison_count"] == 6
+    assert len(summary["previous_family_members"]) == 10
+    assert summary["prior_exploratory_summary_sha256s"] == (
+        flag_shortlist_plan["prior_exploratory_summary_sha256s"]
+    )
+
+
+@pytest.mark.parametrize("corruption", ("outside", "duplicate", "size"))
+def test_flag_shortlist_rejects_family_membership_changes(
+    flag_shortlist_plan: dict,
+    corruption: str,
+) -> None:
+    from tools.evaluate_issue17 import _comparison_family, _rules_by_strategy
+
+    plan = json.loads(json.dumps(flag_shortlist_plan))
+    if corruption == "outside":
+        plan["existing_family_members"][-1] = "outside-existing-family"
+    elif corruption == "duplicate":
+        plan["existing_family_members"].append(plan["existing_family_members"][0])
+    else:
+        plan["existing_family_members"].pop()
+    versions = {
+        ("min", "flag"): "flag-existing-fixed-rules-v1",
+        ("max", "flag"): "flag-existing-fixed-rules-v1",
+    }
+
+    with pytest.raises(ValueError, match="Existing|Rerun comparisons"):
+        _comparison_family(plan, _rules_by_strategy(plan), versions)
+
+
+def test_study_plan_keeps_legacy_identity_and_registers_new_studies() -> None:
+    from tools.evaluate_issue17 import (
+        FLAG_SHORTLIST_PLAN_SHA256,
         PLAN_SHA256,
         SIGNAL_PLAN_SHA256,
         _study_plan,
@@ -189,16 +276,65 @@ def test_study_plan_keeps_legacy_identity_and_registers_signal_study() -> None:
         "research_issue17_signal_ranking.json",
         SIGNAL_PLAN_SHA256,
     )
+    assert _study_plan("flag-shortlist") == (
+        "research_issue17_flag_shortlist.json",
+        FLAG_SHORTLIST_PLAN_SHA256,
+    )
     assert SIGNAL_PLAN_SHA256 == (
         "4461b4acf5737612b3b0cca8ee7b6d3d58f117418638b3ee4c91aa928aba3f0e"
     )
-    assert len(PLAN_SHA256) == len(SIGNAL_PLAN_SHA256) == 64
+    assert FLAG_SHORTLIST_PLAN_SHA256 == (
+        "e2000d4bbb3b27664bd241aee34e17a80d33e196904325df3647a70fd1dba3f7"
+    )
+    assert len(PLAN_SHA256) == len(SIGNAL_PLAN_SHA256) == len(
+        FLAG_SHORTLIST_PLAN_SHA256
+    ) == 64
     with pytest.raises(ValueError, match="Unknown study"):
         _study_plan("other")
 
 
-def test_rule_registry_uses_signal_constants_only_for_tagged_plans(
+def test_flag_shortlist_plan_is_hash_locked_and_reuses_only_existing_members(
+    flag_shortlist_plan: dict,
     signal_plan: dict,
+) -> None:
+    from tools.evaluate_issue17 import FLAG_SHORTLIST_PLAN_SHA256
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "research_issue17_flag_shortlist.json"
+    )
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == FLAG_SHORTLIST_PLAN_SHA256
+    assert flag_shortlist_plan["study_id"] == "issue17-flag-shortlist-v1"
+    assert flag_shortlist_plan["family_id"] == "issue17-signal-ranking-v2"
+    assert flag_shortlist_plan["strategies"] == ["flag"]
+    assert flag_shortlist_plan["comparison_count"] == 6
+    assert [rule["id"] for rule in flag_shortlist_plan["rules"]] == [
+        "intraday_strength_desc",
+        "intraday_range_asc",
+        "flag_consolidation_10d_asc",
+    ]
+    assert {rule["strategy"] for rule in flag_shortlist_plan["rules"]} == {"flag"}
+    assert flag_shortlist_plan["adoption_recorded"] is False
+    assert flag_shortlist_plan["prior_exploratory_summary_sha256s"] == [
+        "4fc96fd3e3a8e2756919dcad0649c2b63b8023686dea758fa2816f5f588aa37b",
+        "8d129f8c2b24ffb7434cb212725f6719238a8b58c93a799594becd620e75e6e3",
+    ]
+    existing = flag_shortlist_plan["existing_family_members"]
+    expected_existing = [
+        *signal_plan["previous_family_members"],
+        "ma-existing-fixed-rules-v1+issue17-min-ma_relative_volume_desc",
+        "flag-existing-fixed-rules-v1+issue17-min-flag_consolidation_10d_asc",
+        "ma-existing-fixed-rules-v1+issue17-max-ma_relative_volume_desc",
+        "flag-existing-fixed-rules-v1+issue17-max-flag_consolidation_10d_asc",
+    ]
+    assert existing == expected_existing
+    assert flag_shortlist_plan["family_size"] == len(existing) == 16
+
+
+def test_rule_registry_keeps_strict_registries_except_flag_shortlist(
+    signal_plan: dict,
+    flag_shortlist_plan: dict,
 ) -> None:
     from types import SimpleNamespace
 
@@ -218,11 +354,22 @@ def test_rule_registry_uses_signal_constants_only_for_tagged_plans(
 
     _validate_rule_registry(legacy, engine)
     _validate_rule_registry(signal_plan, engine)
+    _validate_rule_registry(flag_shortlist_plan, engine)
     assert _rules_by_strategy(signal_plan)["ma"] == (signal_rules[0],)
     assert _rules_by_strategy(signal_plan)["flag"] == (signal_rules[1],)
+    assert _rules_by_strategy(flag_shortlist_plan)["flag"] == (
+        "intraday_strength_desc",
+        "intraday_range_asc",
+        "flag_consolidation_10d_asc",
+    )
     with pytest.raises(ValueError, match="differ"):
         _validate_rule_registry(
             {**signal_plan, "rules": list(reversed(signal_plan["rules"]))},
+            engine,
+        )
+    with pytest.raises(ValueError, match="differ"):
+        _validate_rule_registry(
+            {**signal_plan, "rules": signal_plan["rules"][:1]},
             engine,
         )
 
@@ -341,7 +488,11 @@ def test_candidate_protocol_binds_full_control_and_preserves_trading(
 def test_candidate_protocol_binds_the_selected_plan_sha(
     original_protocol: FrozenProtocol, neutral_policy: PortfolioPolicy, plan: dict
 ) -> None:
-    from tools.evaluate_issue17 import PLAN_SHA256, SIGNAL_PLAN_SHA256
+    from tools.evaluate_issue17 import (
+        FLAG_SHORTLIST_PLAN_SHA256,
+        PLAN_SHA256,
+        SIGNAL_PLAN_SHA256,
+    )
 
     family = tuple(
         f"ma-original+issue17-{cash_model}-turnover_desc"
@@ -381,9 +532,68 @@ def test_candidate_protocol_binds_the_selected_plan_sha(
         family,
         plan_sha256=SIGNAL_PLAN_SHA256,
     )
+    shortlist = bind_candidate_protocol(
+        original_protocol,
+        neutral_policy,
+        ranked,
+        ranked.rule,
+        "min",
+        plan,
+        family,
+        plan_sha256=FLAG_SHORTLIST_PLAN_SHA256,
+    )
 
     assert default.protocol_id == legacy.protocol_id
-    assert signal.protocol_id != legacy.protocol_id
+    assert len(
+        {legacy.protocol_id, signal.protocol_id, shortlist.protocol_id}
+    ) == 3
+
+
+def test_flag_shortlist_protocol_binds_existing_correction_family(
+    original_protocol: FrozenProtocol,
+    neutral_policy: PortfolioPolicy,
+    flag_shortlist_plan: dict,
+) -> None:
+    from tools.evaluate_issue17 import (
+        FLAG_SHORTLIST_PLAN_SHA256,
+        _comparison_family,
+        _rules_by_strategy,
+    )
+
+    ranked = FixtureRanking(
+        **neutral_policy.model_dump(),
+        rule="intraday_strength_desc",
+    )
+    _, family = _comparison_family(
+        flag_shortlist_plan,
+        _rules_by_strategy(flag_shortlist_plan),
+        {
+            ("min", "flag"): "flag-existing-fixed-rules-v1",
+            ("max", "flag"): "flag-existing-fixed-rules-v1",
+        },
+    )
+
+    flag_protocol = original_protocol.model_copy(
+        update={
+            "protocol": original_protocol.protocol.model_copy(
+                update={"strategy_version": "flag-existing-fixed-rules-v1"}
+            )
+        }
+    )
+    bound = bind_candidate_protocol(
+        flag_protocol,
+        neutral_policy,
+        ranked,
+        ranked.rule,
+        "min",
+        flag_shortlist_plan,
+        family,
+        plan_sha256=FLAG_SHORTLIST_PLAN_SHA256,
+    )
+
+    assert bound.protocol.statistics.family_id == "issue17-signal-ranking-v2"
+    assert bound.protocol.statistics.family_members == family
+    assert len(family) == 16
 
 
 @pytest.mark.parametrize(
@@ -422,14 +632,15 @@ def test_runtime_input_records_normalized_paths_and_missing_dependency(
     assert runtime["python_version"]
 
 
-def test_runtime_input_records_signal_study(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("study", ("signal-features", "flag-shortlist"))
+def test_runtime_input_records_selected_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, study: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
     runtime = runtime_environment(
         Path("sources"),
         Path("new-output"),
-        study="signal-features",
+        study=study,
     )
 
     assert runtime["normalized_cli"] == [
@@ -441,12 +652,13 @@ def test_runtime_input_records_signal_study(
         "--out",
         str(tmp_path / "new-output"),
         "--study",
-        "signal-features",
+        study,
     ]
 
 
-def test_cli_passes_signal_study_to_evaluator(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("study", ("signal-features", "flag-shortlist"))
+def test_cli_passes_selected_study_to_evaluator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, study: str
 ) -> None:
     import tools.evaluate_issue17 as tool
 
@@ -467,14 +679,14 @@ def test_cli_passes_signal_study_to_evaluator(
             "--out",
             str(tmp_path / "output"),
             "--study",
-            "signal-features",
+            study,
         ],
     )
 
     tool.main()
 
     assert calls == [
-        (tmp_path / "sources", tmp_path / "output", "signal-features")
+        (tmp_path / "sources", tmp_path / "output", study)
     ]
 
 
