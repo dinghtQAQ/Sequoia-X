@@ -10,13 +10,14 @@ from datetime import date
 import pandas as pd
 
 from sequoia_x.research.portfolio import PortfolioPolicy, PortfolioResult, PortfolioTrade
+from sequoia_x.research.ranking import (
+    RANKING_DIRECTIONS,
+    RANKING_RULES,
+    SIGNAL_RANKING_RULES,
+)
 from sequoia_x.research.replay import Signal
 
-_RULES = {
-    "turnover_desc": False,
-    "intraday_strength_desc": False,
-    "intraday_range_asc": True,
-}
+_SUPPORTED_RULES = RANKING_RULES + SIGNAL_RANKING_RULES
 _GROUPS = ("top_k_scored", "remaining_scored", "unscored")
 _SAMPLE = (
     "仅统计真实约束下已模拟成交且已平仓的选择性样本；未平仓、未成交或仅有委托"
@@ -33,7 +34,7 @@ def ranking_diagnostics(
     rule: str,
 ) -> dict:
     """比较同一候选池、同日历、同一 K 的两本账，输出描述性诊断。"""
-    if rule not in _RULES:
+    if rule not in _SUPPORTED_RULES:
         raise ValueError(f"不支持的 rule: {rule!r}")
     k = neutral.daily_entry_slots
     if ranked.daily_entry_slots != k:
@@ -45,14 +46,16 @@ def ranking_diagnostics(
     )
     return {
         "rule": rule,
-        "direction": "ascending" if _RULES[rule] else "descending",
+        "direction": (
+            "ascending" if RANKING_DIRECTIONS[rule] > 0 else "descending"
+        ),
         "k": k,
         "groups": _groups(baseline, candidate, groups, pool_sizes),
         "rank_correlation": _correlation(candidate, by_day, features, rule),
         "top_k": _top_k(
             baseline, candidate, by_day, neutral_heads, ranked_heads, k
         ),
-        "exposure": _exposure(baseline, candidate, features),
+        "exposure": _exposure(baseline, candidate, features, rule),
         "notes": (
             _SAMPLE
             + " 分组取 ranked 实际顺序中的有效评分前 K；Spearman 只覆盖候选账本成熟交易；"
@@ -228,7 +231,10 @@ def _correlation(
         if len(scored) < 2:
             missing["fewer_than_two_scored_closed_trades"] += 1
             continue
-        transformed = [-score if _RULES[rule] else score for _, score in scored]
+        transformed = [
+            -score if RANKING_DIRECTIONS[rule] > 0 else score
+            for _, score in scored
+        ]
         scores = pd.Series(transformed)
         tied += bool(scores.duplicated().any())
         if scores.nunique() < 2:
@@ -442,12 +448,14 @@ def _exposure(
     baseline: PortfolioResult,
     candidate: PortfolioResult,
     features: Mapping[str, Mapping[str, float | None]],
+    rule: str,
 ) -> dict:
     report = {}
-    for rule in _RULES:
-        left = _feature_stats(baseline, rule, features)
-        right = _feature_stats(candidate, rule, features)
-        report[rule] = {
+    rules = RANKING_RULES if rule in RANKING_RULES else (*RANKING_RULES, rule)
+    for feature_rule in rules:
+        left = _feature_stats(baseline, feature_rule, features)
+        right = _feature_stats(candidate, feature_rule, features)
+        report[feature_rule] = {
             "baseline": left,
             "candidate": right,
             "change": (

@@ -29,6 +29,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PLAN_NAME = "research_issue17_ranking.json"
 # Published in the #17 preregistration before ranking outcomes were measured.
 PLAN_SHA256 = "ea30205f87e30414e5ea993a68a851d1997644bcda0fd672efed53b877577f45"
+SIGNAL_PLAN_NAME = "research_issue17_signal_ranking.json"
+SIGNAL_PLAN_SHA256 = (
+    "4461b4acf5737612b3b0cca8ee7b6d3d58f117418638b3ee4c91aa928aba3f0e"
+)
+_FAMILY_METRIC_COUNT = 12
 BASELINE_DIR = Path("b0-metrics-20261115")
 SOURCE_DIR = Path("b0-live-20261115")
 PHASE = SOURCE_DIR / "historical-validation"
@@ -195,6 +200,97 @@ def require_paired_accounts(
     return calendar
 
 
+def _rules_by_strategy(plan: dict) -> dict[str, tuple[str, ...]]:
+    strategies = tuple(plan["strategies"])
+    if not strategies or len(set(strategies)) != len(strategies):
+        raise ValueError("Frozen plan must declare distinct strategies")
+    rows = tuple(plan["rules"])
+    if not rows:
+        raise ValueError("Frozen plan must declare ranking rules")
+    tagged = tuple("strategy" in row for row in rows)
+    if any(tagged) and not all(tagged):
+        raise ValueError("Rule strategy tags must be all present or all absent")
+    rule_ids = tuple(row["id"] for row in rows)
+    if (
+        any(not isinstance(rule_id, str) or not rule_id for rule_id in rule_ids)
+        or len(set(rule_ids)) != len(rule_ids)
+    ):
+        raise ValueError("Frozen ranking rule IDs must be distinct non-empty strings")
+    if not any(tagged):
+        return {strategy: rule_ids for strategy in strategies}
+    if {row["strategy"] for row in rows} != set(strategies):
+        raise ValueError("Rule strategy tags must match the frozen plan strategies")
+    by_strategy = {
+        strategy: tuple(row["id"] for row in rows if row["strategy"] == strategy)
+        for strategy in strategies
+    }
+    if any(not rule_ids for rule_ids in by_strategy.values()):
+        raise ValueError("Every frozen strategy needs at least one ranking rule")
+    return by_strategy
+
+
+def _validate_rule_registry(plan: dict, ranking: object) -> None:
+    declared = tuple(rule["id"] for rule in plan["rules"])
+    tagged = any("strategy" in rule for rule in plan["rules"])
+    expected = (
+        getattr(ranking, "SIGNAL_RANKING_RULES", None)
+        if tagged
+        else getattr(ranking, "RANKING_RULES", None)
+    )
+    if expected is None or declared != expected:
+        raise ValueError("Available ranking rules differ from frozen plan")
+
+
+def _comparison_family(
+    plan: dict,
+    rules_by_strategy: dict[str, tuple[str, ...]],
+    case_versions: dict[tuple[str, str], str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    cash_models = tuple(plan["cash_models"])
+    if not cash_models or len(set(cash_models)) != len(cash_models):
+        raise ValueError("Frozen plan must declare distinct cash models")
+    current = []
+    for cash_model in cash_models:
+        for strategy in plan["strategies"]:
+            version = case_versions.get((cash_model, strategy))
+            if not version:
+                raise ValueError(f"Missing source strategy version for {cash_model}/{strategy}")
+            current.extend(
+                _candidate_version(version, cash_model, rule)
+                for rule in rules_by_strategy[strategy]
+            )
+    current_members = tuple(current)
+    comparison_count = sum(
+        len(rules_by_strategy[strategy]) for strategy in plan["strategies"]
+    ) * len(cash_models)
+    if plan.get("comparison_count", comparison_count) != comparison_count:
+        raise ValueError("Comparison count differs from the frozen rule matrix")
+    previous = tuple(plan.get("previous_family_members", ()))
+    if any(not isinstance(member, str) or not member for member in previous):
+        raise ValueError("Previous family members must be non-empty strings")
+    family_members = previous + current_members
+    if (
+        len(family_members) != plan["family_size"]
+        or len(set(family_members)) != len(family_members)
+    ):
+        raise ValueError("Frozen comparison family is incomplete or contains duplicates")
+    return current_members, family_members
+
+
+def _correction_summary(plan: dict, family_members: tuple[str, ...]) -> dict:
+    previous = tuple(plan.get("previous_family_members", ()))
+    if not previous:
+        return {}
+    prior_summary_sha256 = plan["prior_exploratory_summary_sha256"]
+    return {
+        "family_size": len(family_members),
+        "family_members": list(family_members),
+        "previous_family_members": list(previous),
+        "prior_exploratory_summary_sha256": prior_summary_sha256,
+        "familywise_interval_count": len(family_members) * _FAMILY_METRIC_COUNT,
+    }
+
+
 def bind_candidate_protocol(
     original: FrozenProtocol,
     neutral: PortfolioPolicy,
@@ -203,6 +299,7 @@ def bind_candidate_protocol(
     cash_model: str,
     plan: dict,
     family_members: tuple[str, ...],
+    plan_sha256: str | None = None,
 ) -> FrozenProtocol:
     """Bind a ranked policy to a local, content-addressed exploratory protocol."""
     if any(
@@ -257,7 +354,7 @@ def bind_candidate_protocol(
     protocol = ResearchProtocol.model_validate(payload)
     content = {
         "parent_id": original.protocol_id,
-        "plan_sha256": PLAN_SHA256,
+        "plan_sha256": plan_sha256 or PLAN_SHA256,
         "protocol": protocol.model_dump(mode="json"),
     }
     encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -272,6 +369,14 @@ def bind_candidate_protocol(
 
 def _candidate_version(control_version: str, cash_model: str, rule: str) -> str:
     return f"{control_version}+issue17-{cash_model}-{rule}"
+
+
+def _study_plan(study: str | None) -> tuple[str, str]:
+    if study is None:
+        return PLAN_NAME, PLAN_SHA256
+    if study == "signal-features":
+        return SIGNAL_PLAN_NAME, SIGNAL_PLAN_SHA256
+    raise ValueError(f"Unknown study: {study}")
 
 
 def _replay(
@@ -554,6 +659,7 @@ def _run_case(
     plan: dict,
     rules: tuple[str, ...],
     family_members: tuple[str, ...],
+    plan_sha256: str = PLAN_SHA256,
 ) -> list[dict]:
     from sequoia_x.research.ranking import build_ranking_policy, ranking_features
     from tools.issue17_ranking_diagnostics import ranking_diagnostics
@@ -578,7 +684,14 @@ def _run_case(
         progress("ranking_replay_started", **case_key, rule=rule)
         ranked = build_ranking_policy(source.neutral, baseline.signals, features, rule)
         protocol = bind_candidate_protocol(
-            source.protocol, source.neutral, ranked, rule, cash_model, plan, family_members
+            source.protocol,
+            source.neutral,
+            ranked,
+            rule,
+            cash_model,
+            plan,
+            family_members,
+            plan_sha256=plan_sha256,
         )
         candidate = _replay(snapshot, source, baseline, protocol, ranked)
         calendar = require_paired_accounts(baseline, candidate)
@@ -607,7 +720,9 @@ def _run_case(
     return comparisons
 
 
-def runtime_environment(research_root: Path, out: Path) -> dict:
+def runtime_environment(
+    research_root: Path, out: Path, study: str | None = None
+) -> dict:
     """Record the interpreter, normalized invocation and installed dependency versions."""
     packages = {}
     for name in ("ijson", "pandas", "pydantic"):
@@ -615,18 +730,21 @@ def runtime_environment(research_root: Path, out: Path) -> dict:
             packages[name] = version(name)
         except PackageNotFoundError:
             packages[name] = None
+    normalized_cli = [
+        sys.executable, "-m", "tools.evaluate_issue17",
+        "--research-root", str(research_root.resolve()), "--out", str(out.resolve()),
+    ]
+    if study is not None:
+        normalized_cli.extend(["--study", study])
     return {
-        "normalized_cli": [
-            sys.executable, "-m", "tools.evaluate_issue17",
-            "--research-root", str(research_root.resolve()), "--out", str(out.resolve()),
-        ],
+        "normalized_cli": normalized_cli,
         "cwd": str(Path.cwd()),
         "python_version": platform.python_version(),
         "packages": packages,
     }
 
 
-def evaluate(research_root: Path, out: Path) -> Path:
+def evaluate(research_root: Path, out: Path, study: str | None = None) -> Path:
     """Create one complete #17 evidence directory and return its final summary."""
     root, out = research_root.resolve(), out.resolve()
     if out.exists():
@@ -636,28 +754,29 @@ def evaluate(research_root: Path, out: Path) -> Path:
         for directory in (BASELINE_DIR, SOURCE_DIR)
     ):
         raise ValueError("Output directory must be outside the two read-only source archives")
-    plan_content, plan_ref = verify_plan_input(ROOT / "examples" / PLAN_NAME, PLAN_SHA256)
+    plan_name, plan_sha256 = _study_plan(study)
+    plan_content, plan_ref = verify_plan_input(
+        ROOT / "examples" / plan_name, plan_sha256
+    )
     plan = json.loads(plan_content)
     from sequoia_x.research import ranking
     from tools import issue17_ranking_diagnostics
 
-    rules = tuple(rule["id"] for rule in plan["rules"])
-    if rules != ranking.RANKING_RULES:
-        raise ValueError("Available ranking rules differ from frozen plan")
-    if len(rules) * len(plan["strategies"]) * len(plan["cash_models"]) != plan["family_size"]:
-        raise ValueError("Comparison matrix differs from frozen family size")
+    rules_by_strategy = _rules_by_strategy(plan)
+    _validate_rule_registry(plan, ranking)
     progress("input_verification_started", research_root=str(root))
     archive = read_source_archive(root, plan)
-    family_members = tuple(
-        _candidate_version(
-            archive.cases[model, strategy].protocol.protocol.strategy_version, model, rule
-        )
-        for model in plan["cash_models"]
-        for strategy in plan["strategies"]
-        for rule in rules
+    _, family_members = _comparison_family(
+        plan,
+        rules_by_strategy,
+        {
+            (model, strategy): archive.cases[
+                model, strategy
+            ].protocol.protocol.strategy_version
+            for model in plan["cash_models"]
+            for strategy in plan["strategies"]
+        },
     )
-    if len(set(family_members)) != plan["family_size"]:
-        raise ValueError("Frozen comparison family must contain distinct candidate versions")
     out.mkdir(parents=True, exist_ok=False)
     plan_copy = out / "plan.json"
     with plan_copy.open("xb") as stream:
@@ -681,7 +800,7 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "source_plan": plan_ref,
             "archived_plan": ref(plan_copy),
             "research_root": str(root),
-            "runtime": runtime_environment(root, out),
+            "runtime": runtime_environment(root, out, study),
             "eligibility": EXPLORATORY_ELIGIBILITY,
             "snapshots": archive.snapshots,
             "source_cases": {
@@ -710,7 +829,8 @@ def evaluate(research_root: Path, out: Path) -> Path:
         for strategy in plan["strategies"]:
             rows.extend(_run_case(
                 out, cash_model, strategy, archive.cases[cash_model, strategy],
-                snapshot, snapshot_ref, inputs_ref, plan, rules, family_members,
+                snapshot, snapshot_ref, inputs_ref, plan, rules_by_strategy[strategy],
+                family_members, plan_ref["sha256"],
             ))
         del snapshot
         gc.collect()
@@ -735,6 +855,7 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "input_binding": inputs_ref,
             "comparison_count": len(rows),
             "account_count": len(rows) + len(archive.cases),
+            **_correction_summary(plan, family_members),
             "comparisons": rows,
             "source_limitations": archive.limitations,
             "eligibility": EXPLORATORY_ELIGIBILITY,
@@ -754,8 +875,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--research-root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--study", choices=("signal-features",))
     args = parser.parse_args()
-    evaluate(args.research_root, args.out)
+    evaluate(args.research_root, args.out, study=args.study)
 
 
 if __name__ == "__main__":
