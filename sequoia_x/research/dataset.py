@@ -61,6 +61,29 @@ class SecurityState(FrozenModel):
     limit_down: float | None = Field(default=None, gt=0)
 
 
+def state_limit_problem(state: SecurityState) -> Literal["unknown_rule", "missing_limits"] | None:
+    if state.limit_rule == "unknown":
+        return "unknown_rule"
+    if state.limit_rule == "bounded" and (
+        state.limit_up is None
+        or state.limit_down is None
+        or state.limit_down >= state.limit_up
+    ):
+        return "missing_limits"
+    return None
+
+
+def bar_prices_within_state_limits(bar: DailyBar, state: SecurityState) -> bool:
+    if state.limit_rule != "bounded":
+        return True
+    if state.limit_up is None or state.limit_down is None:
+        return False
+    return all(
+        value is None or state.limit_down <= value <= state.limit_up
+        for value in (bar.open, bar.high, bar.low, bar.close)
+    )
+
+
 class CorporateAction(FrozenModel):
     """公告可知日与除权生效日分离；现金是每原股税后实收，税另列。"""
 

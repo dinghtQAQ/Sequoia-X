@@ -9,7 +9,14 @@ from typing import Literal
 import pandas as pd
 from pydantic import Field, model_validator
 
-from .dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
+from .dataset import (
+    DailyBar,
+    DatasetSnapshot,
+    SecurityState,
+    audit_dataset,
+    bar_prices_within_state_limits,
+    state_limit_problem,
+)
 from .entry_rules import EntryRule
 from .protocol import FrozenModel, FrozenProtocol
 
@@ -145,11 +152,12 @@ def quote_open_fill(
         return reject("unsupported_or_unverified_board")
     if state.lot_size != 100:
         return reject("unsupported_quantity_unit")
-    if state.limit_rule == "unknown":
+    limit_problem = state_limit_problem(state)
+    if limit_problem == "unknown_rule":
         return reject("unknown_price_limit_rule")
     if state.limit_rule != "bounded":
         return reject("unsupported_unbounded_price_limit")
-    if state.limit_up is None or state.limit_down is None or state.limit_down >= state.limit_up:
+    if limit_problem == "missing_limits":
         return reject("missing_price_limits")
     if quantity > min(policy.max_order_quantity, 1_000_000):
         return reject("order_exceeds_verified_quantity_limit")
@@ -159,7 +167,10 @@ def quote_open_fill(
     if not applicable:
         return reject("missing_fee_schedule")
     fee = applicable[-1]
-    limit = _decimal(state.limit_up if side == "buy" else state.limit_down)
+    limit_up = state.limit_up
+    limit_down = state.limit_down
+    assert limit_up is not None and limit_down is not None
+    limit = _decimal(limit_up if side == "buy" else limit_down)
     if _money(limit) != limit:
         return reject("unsupported_limit_price_tick")
 
@@ -214,21 +225,18 @@ def quote_open_fill(
         return reject("missing_execution_data")
     if bar.volume <= 0 or not bar.low <= bar.open <= bar.high:
         return reject("invalid_execution_data")
-    if any(
-        value is not None and not state.limit_down <= value <= state.limit_up
-        for value in (bar.open, bar.high, bar.low, bar.close)
-    ):
+    if not bar_prices_within_state_limits(bar, state):
         return reject("raw_prices_outside_verified_price_limits")
-    if side == "buy" and bar.open >= state.limit_up:
+    if side == "buy" and bar.open >= limit_up:
         return reject("open_at_limit_up")
-    if side == "sell" and bar.open <= state.limit_down:
+    if side == "sell" and bar.open <= limit_down:
         return reject("open_at_limit_down")
     market_price = _decimal(bar.open)
     slip = _decimal(policy.slippage_bps) / 10000
     price = _money(market_price * (1 + slip if side == "buy" else 1 - slip))
     if price <= 0 or price < _decimal(bar.low) or price > _decimal(bar.high):
         return reject("slipped_price_outside_observed_range")
-    if price > _decimal(state.limit_up) or price < _decimal(state.limit_down):
+    if price > _decimal(limit_up) or price < _decimal(limit_down):
         return reject("slipped_price_outside_price_limits")
     capacity = (
         int(
