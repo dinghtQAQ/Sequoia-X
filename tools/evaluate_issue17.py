@@ -33,6 +33,11 @@ SIGNAL_PLAN_NAME = "research_issue17_signal_ranking.json"
 SIGNAL_PLAN_SHA256 = (
     "4461b4acf5737612b3b0cca8ee7b6d3d58f117418638b3ee4c91aa928aba3f0e"
 )
+FLAG_SHORTLIST_PLAN_NAME = "research_issue17_flag_shortlist.json"
+FLAG_SHORTLIST_PLAN_SHA256 = (
+    "e2000d4bbb3b27664bd241aee34e17a80d33e196904325df3647a70fd1dba3f7"
+)
+FLAG_SHORTLIST_STUDY_ID = "issue17-flag-shortlist-v1"
 _FAMILY_METRIC_COUNT = 12
 BASELINE_DIR = Path("b0-metrics-20261115")
 SOURCE_DIR = Path("b0-live-20261115")
@@ -232,12 +237,27 @@ def _rules_by_strategy(plan: dict) -> dict[str, tuple[str, ...]]:
 def _validate_rule_registry(plan: dict, ranking: object) -> None:
     declared = tuple(rule["id"] for rule in plan["rules"])
     tagged = any("strategy" in rule for rule in plan["rules"])
-    expected = (
-        getattr(ranking, "SIGNAL_RANKING_RULES", None)
-        if tagged
-        else getattr(ranking, "RANKING_RULES", None)
-    )
-    if expected is None or declared != expected:
+    legacy = getattr(ranking, "RANKING_RULES", None)
+    signal = getattr(ranking, "SIGNAL_RANKING_RULES", None)
+    if plan.get("study_id") == FLAG_SHORTLIST_STUDY_ID:
+        available = (
+            (*legacy, *signal)
+            if legacy is not None and signal is not None
+            else None
+        )
+        expected = (
+            tuple(rule for rule in available if rule in set(declared))
+            if available is not None
+            else None
+        )
+    else:
+        expected = signal if tagged else legacy
+    if (
+        expected is None
+        or not declared
+        or len(set(declared)) != len(declared)
+        or declared != expected
+    ):
         raise ValueError("Available ranking rules differ from frozen plan")
 
 
@@ -266,9 +286,27 @@ def _comparison_family(
     if plan.get("comparison_count", comparison_count) != comparison_count:
         raise ValueError("Comparison count differs from the frozen rule matrix")
     previous = tuple(plan.get("previous_family_members", ()))
-    if any(not isinstance(member, str) or not member for member in previous):
+    existing = tuple(plan.get("existing_family_members", ()))
+    if any(
+        not isinstance(member, str) or not member
+        for member in (*previous, *existing)
+    ):
         raise ValueError("Previous family members must be non-empty strings")
-    family_members = previous + current_members
+    if existing:
+        if (
+            len(existing) != plan["family_size"]
+            or len(set(existing)) != len(existing)
+        ):
+            raise ValueError("Existing comparison family is incomplete or contains duplicates")
+        if (
+            not set(current_members).issubset(existing)
+            or previous
+            or len(current_members) != comparison_count
+        ):
+            raise ValueError("Rerun comparisons must be a subset of the existing family")
+        family_members = existing
+    else:
+        family_members = previous + current_members
     if (
         len(family_members) != plan["family_size"]
         or len(set(family_members)) != len(family_members)
@@ -277,18 +315,45 @@ def _comparison_family(
     return current_members, family_members
 
 
-def _correction_summary(plan: dict, family_members: tuple[str, ...]) -> dict:
+def _correction_summary(
+    plan: dict,
+    family_members: tuple[str, ...],
+    current_members: tuple[str, ...] = (),
+) -> dict:
     previous = tuple(plan.get("previous_family_members", ()))
-    if not previous:
+    existing = tuple(plan.get("existing_family_members", ()))
+    rerun: tuple[str, ...] = ()
+    if not previous and not existing:
         return {}
+    if existing:
+        if not current_members:
+            raise ValueError("Existing-family reruns need the current comparison members")
+        rerun_ids = set(current_members)
+        previous = tuple(member for member in existing if member not in rerun_ids)
+        rerun = tuple(member for member in existing if member in rerun_ids)
     prior_summary_sha256 = plan["prior_exploratory_summary_sha256"]
-    return {
+    summary = {
         "family_size": len(family_members),
         "family_members": list(family_members),
         "previous_family_members": list(previous),
         "prior_exploratory_summary_sha256": prior_summary_sha256,
         "familywise_interval_count": len(family_members) * _FAMILY_METRIC_COUNT,
     }
+    if existing:
+        summary.update(
+            {
+                "family_id": plan.get("family_id", plan["study_id"]),
+                "existing_family_members": list(existing),
+                "rerun_family_members": list(rerun),
+                "new_family_members": [],
+                "rerun_comparison_count": len(rerun),
+                "new_comparison_count": 0,
+                "prior_exploratory_summary_sha256s": list(
+                    plan["prior_exploratory_summary_sha256s"]
+                ),
+            }
+        )
+    return summary
 
 
 def bind_candidate_protocol(
@@ -335,7 +400,7 @@ def bind_candidate_protocol(
             "power_target": thresholds["minimum_joint_power"],
             "dependence_method": plan["dependence_method"],
             "multiplicity_method": plan["multiplicity_method"],
-            "family_id": plan["study_id"],
+            "family_id": plan.get("family_id", plan["study_id"]),
             "family_members": family_members,
             "review_schedule": "One exploratory report for the frozen comparison matrix.",
             "test_set_rule": "single_final_use",
@@ -376,6 +441,8 @@ def _study_plan(study: str | None) -> tuple[str, str]:
         return PLAN_NAME, PLAN_SHA256
     if study == "signal-features":
         return SIGNAL_PLAN_NAME, SIGNAL_PLAN_SHA256
+    if study == "flag-shortlist":
+        return FLAG_SHORTLIST_PLAN_NAME, FLAG_SHORTLIST_PLAN_SHA256
     raise ValueError(f"Unknown study: {study}")
 
 
@@ -766,7 +833,7 @@ def evaluate(research_root: Path, out: Path, study: str | None = None) -> Path:
     _validate_rule_registry(plan, ranking)
     progress("input_verification_started", research_root=str(root))
     archive = read_source_archive(root, plan)
-    _, family_members = _comparison_family(
+    current_members, family_members = _comparison_family(
         plan,
         rules_by_strategy,
         {
@@ -855,7 +922,7 @@ def evaluate(research_root: Path, out: Path, study: str | None = None) -> Path:
             "input_binding": inputs_ref,
             "comparison_count": len(rows),
             "account_count": len(rows) + len(archive.cases),
-            **_correction_summary(plan, family_members),
+            **_correction_summary(plan, family_members, current_members),
             "comparisons": rows,
             "source_limitations": archive.limitations,
             "eligibility": EXPLORATORY_ELIGIBILITY,
@@ -875,7 +942,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--research-root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--study", choices=("signal-features",))
+    parser.add_argument("--study", choices=("signal-features", "flag-shortlist"))
     args = parser.parse_args()
     evaluate(args.research_root, args.out, study=args.study)
 

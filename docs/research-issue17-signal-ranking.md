@@ -84,3 +84,22 @@ python -m tools.evaluate_issue17 \
   --research-root data/research-runs \
   --out data/research-runs/issue17-signal-ranking-replay
 ```
+
+## 保留的 flag 候选
+
+下面三条 flag 规则从已看过的两轮历史中保留为研究候选，尚未正式采用。
+
+- 信号日收开涨幅降序，公式是收盘价除以开盘价再减一，越高越靠前。
+- 信号日高低振幅升序，公式是最高价除以最低价再减一，越低越靠前。
+- 十日整理宽度升序，沿用原信号近 10 个有效日线的最高价除以最低价，越窄越靠前。
+
+成交额排序和 MA 相对放量排序这次不重跑，原规则、旧计划和旧账本都保留。新入口只跑 flag 的三条规则乘 min/max 两种分红口径，共 6 组比较，加上 2 个无打分对照账本共 8 份账户。
+
+```sh
+python -m tools.evaluate_issue17 \
+  --study flag-shortlist \
+  --research-root data/research-runs \
+  --out data/research-runs/issue17-flag-shortlist-replay
+```
+
+这 6 组仍归入原有 16 组比较做校正。旧历史已经用于选择研究方向，这次重跑不构成独立证据，也不代表正式采用；真实回放结果见后续报告。

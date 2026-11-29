@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "study_id": "issue17-flag-shortlist-v1",
+  "family_id": "issue17-signal-ranking-v2",
+  "evidence_kind": "exploratory_historical_simulation",
+  "baseline_id": "B0-20261115-v1",
+  "baseline_sha256": "fc5820187d313ffeb8b3a8fa0055f90379449a35f90e9e557aac66e7b713ff2a",
+  "source_seal_sha256": "75f23df1b98ae9d969b13fd845b4417980bcc97efc9cad0be79d4b4fddbdba28",
+  "window": {
+    "start": "2025-01-01",
+    "end": "2026-11-06"
+  },
+  "first_period_end": "2025-06-30",
+  "strategies": [
+    "flag"
+  ],
+  "cash_models": [
+    "min",
+    "max"
+  ],
+  "baseline_selection": "symbol_order",
+  "daily_entry_slots": 5,
+  "selection_repeats": 1,
+  "selection_seed": 20261114,
+  "rules": [
+    {
+      "id": "intraday_strength_desc",
+      "strategy": "flag",
+      "formula": "flag signal-day raw close / raw open - 1",
+      "direction": "descending"
+    },
+    {
+      "id": "intraday_range_asc",
+      "strategy": "flag",
+      "formula": "flag signal-day raw high / raw low - 1",
+      "direction": "ascending"
+    },
+    {
+      "id": "flag_consolidation_10d_asc",
+      "strategy": "flag",
+      "formula": "signal.features.consolidation_ratio (maximum high / minimum low across the last 10 valid bars, including the signal day)",
+      "direction": "ascending"
+    }
+  ],
+  "feature_cutoff": "Only the signal-day raw trading bar available by the same calendar session close and immutable signal features are used. Missing or invalid scores go after scored signals. Equal or missing scores retain the control order.",
+  "model_selection": "The three flag rules were selected after observing the first two #17 reports. This study reruns only their six cash-model comparisons; it adds no new comparison and does not reset the existing 16-member correction family. The other ten reported versions are recorded by complement in the result and are not rerun.",
+  "evidence_status": "rerun_subset_of_existing_family",
+  "dependence_method": "moving_block_signal_date_v1",
+  "multiplicity_method": "bonferroni_family_metrics_v1",
+  "resampling": {
+    "block_sessions": 90,
+    "resamples": 20000,
+    "seed": 20261129
+  },
+  "confidence_level": 0.95,
+  "family_size": 16,
+  "thresholds": {
+    "minimum_annualized_net_return_delta_lower": 0.02,
+    "minimum_net_win_rate_lower": 0.5,
+    "minimum_net_win_rate_delta_lower": 0,
+    "maximum_drawdown": 0.2,
+    "maximum_open_exposure": 1,
+    "minimum_joint_power": 0.8
+  },
+  "power_alternatives": {
+    "annualized_return_delta": 0.08,
+    "net_win_rate": 0.6,
+    "net_win_rate_delta": 0.1
+  },
+  "confirmation_status": "Exploratory rerun on the same used history that produced both prior reports. These rules remain research candidates and are not adopted. Independent confirmation still requires an eligible untouched sample, an approved full-account comparator, and eligible data, execution, and inference.",
+  "diagnostics": "Report all six flag account pairs, mature-trade group returns, rank correlation, Top-K and actual filled-signal differences. Report own rule score coverage, turnover, intraday trend and range. Size and industry remain missing without verifiable as-of data.",
+  "adoption_recorded": false,
+  "comparison_count": 6,
+  "existing_family_members": [
+    "ma-existing-fixed-rules-v1+issue17-min-turnover_desc",
+    "ma-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+    "ma-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+    "flag-existing-fixed-rules-v1+issue17-min-turnover_desc",
+    "flag-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+    "flag-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+    "ma-existing-fixed-rules-v1+issue17-max-turnover_desc",
+    "ma-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+    "ma-existing-fixed-rules-v1+issue17-max-intraday_range_asc",
+    "flag-existing-fixed-rules-v1+issue17-max-turnover_desc",
+    "flag-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+    "flag-existing-fixed-rules-v1+issue17-max-intraday_range_asc",
+    "ma-existing-fixed-rules-v1+issue17-min-ma_relative_volume_desc",
+    "flag-existing-fixed-rules-v1+issue17-min-flag_consolidation_10d_asc",
+    "ma-existing-fixed-rules-v1+issue17-max-ma_relative_volume_desc",
+    "flag-existing-fixed-rules-v1+issue17-max-flag_consolidation_10d_asc"
+  ],
+  "prior_exploratory_summary_sha256": "8d129f8c2b24ffb7434cb212725f6719238a8b58c93a799594becd620e75e6e3",
+  "prior_exploratory_summary_sha256s": [
+    "4fc96fd3e3a8e2756919dcad0649c2b63b8023686dea758fa2816f5f588aa37b",
+    "8d129f8c2b24ffb7434cb212725f6719238a8b58c93a799594becd620e75e6e3"
+  ]
+}
