@@ -496,11 +496,11 @@ def _entry_events(account: PortfolioResult) -> dict:
             "A signal resolved without a triggered order; waiting reserves no cash or position."
         ),
         "cutoff_definition": (
-            "A cutoff-unresolved record is not an attempted submission: observation ended before "
-            "a qualifying close or the trigger had no next-session auction inside the replay. A "
-            "pending actual order is an ordinary BUY whose status is pending at cutoff, including "
-            "scheduled_for=None when the last close triggered. Scheduled allocation/max-position "
-            "rejects are not pending requests."
+            "A cutoff-unresolved record is not an attempted submission: the replay ended before "
+            "enough qualifying closes were observed, so the observation is incomplete. A pending "
+            "actual order has a confirmed trigger but no executable next-session opening auction "
+            "before the replay cutoff, including scheduled_for=None when the last close triggered. "
+            "Scheduled allocation/max-position rejects are not pending requests."
         ),
     }
 

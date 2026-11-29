@@ -583,6 +583,10 @@ def test_entry_diagnostics_separates_cutoff_pending_and_attempted_orders() -> No
     assert events["rejected_before_auction_count"] == 1
     assert events["no_order_count"] == 1
     assert events["trigger_latency_counts"] == {"1": 3}
+    definition = events["cutoff_definition"]
+    assert "before enough qualifying closes were observed" in definition
+    assert "confirmed trigger but no executable next-session opening auction" in definition
+    assert "scheduled_for=None when the last close triggered" in definition
     assert diagnostics["fill_rates"]["candidate"]["submitted_buy_orders"] == 1
     assert diagnostics["fill_rates"]["candidate"]["per_submitted_buy_order"] == 0
 
