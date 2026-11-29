@@ -16,9 +16,8 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Any
 
-from sequoia_x.research.entry_rules import EntryRule
-
 from sequoia_x.research.dataset import DatasetSnapshot
+from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.portfolio import (
     PortfolioOrder,
     PortfolioPolicy,

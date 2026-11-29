@@ -6,10 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sequoia_x.research.entry_rules import EntryRule
 
 import tools.evaluate_issue18 as tool
 from sequoia_x.research.dataset import DailyBar, DatasetManifest, DatasetSnapshot
+from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.portfolio import (
     BenchmarkDay,
     DailyAccount,
