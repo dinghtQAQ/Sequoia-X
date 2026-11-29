@@ -182,7 +182,10 @@ def bind_candidate_protocol(
     study_id: str,
 ) -> FrozenProtocol:
     """Bind a ranked policy to a local, content-addressed exploratory protocol."""
-    if any(getattr(neutral, name) != getattr(ranked, name) for name in PortfolioPolicy.model_fields):
+    if any(
+        getattr(neutral, name) != getattr(ranked, name)
+        for name in PortfolioPolicy.model_fields
+    ):
         raise ValueError("Ranking must preserve the control selection settings and daily slots")
     if neutral.policy_id == ranked.policy_id:
         raise ValueError("Ranking needs a distinct selection policy ID")
@@ -209,7 +212,7 @@ def bind_candidate_protocol(
         protocol_id=hashlib.sha256(encoded).hexdigest(),
         parent_id=original.protocol_id,
         revision=original.revision + 1,
-        frozen_at=datetime.now(timezone.utc),
+        frozen_at=datetime.now(timezone.utc),  # noqa: UP017 - Python 3.10
         protocol=protocol,
     )
 
@@ -238,7 +241,9 @@ def require_control_parity(sealed: PortfolioResult, replayed: PortfolioResult) -
             field for field in PortfolioResult.model_fields
             if getattr(sealed, field) != getattr(replayed, field)
         ]
-        raise ValueError(f"Unranked control differs from sealed PortfolioResult: {', '.join(fields)}")
+        raise ValueError(
+            f"Unranked control differs from sealed PortfolioResult: {', '.join(fields)}"
+        )
 
 
 def _write_account(
@@ -267,7 +272,11 @@ def _write_account(
         "evidence_kind": "exploratory_historical_simulation",
     }
     write(binding_path, binding)
-    return {"account": binding["account"], "protocol": binding["protocol"], "binding": ref(binding_path)}
+    return {
+        "account": binding["account"],
+        "protocol": binding["protocol"],
+        "binding": ref(binding_path),
+    }
 
 
 def period_returns(account: PortfolioResult, first_period_end: date) -> dict:
@@ -315,7 +324,9 @@ def _account_summary(account: PortfolioResult, artifacts: dict, first_period_end
             "market_value_yuan": last.market_value,
             "receivables_value_yuan": last.receivables_value,
             "nav_yuan": last.nav,
-            "lots": [trade.model_dump(mode="json") for trade in account.trades if trade.status == "open"],
+            "lots": [
+                trade.model_dump(mode="json") for trade in account.trades if trade.status == "open"
+            ],
         },
         "historical_period_returns": period_returns(account, first_period_end),
         "artifacts": artifacts,
@@ -457,14 +468,20 @@ def _run_case(
         candidate_artifacts = _write_account(
             case_path / rule, candidate, protocol, ranked, source, snapshot_ref, inputs_ref
         )
-        progress("ranking_account_written", **case_key, rule=rule, account=candidate_artifacts["account"])
-        row = _comparison(calendar, baseline, candidate, baseline_artifacts, candidate_artifacts, plan)
+        progress(
+            "ranking_account_written", **case_key, rule=rule, account=candidate_artifacts["account"]
+        )
+        row = _comparison(
+            calendar, baseline, candidate, baseline_artifacts, candidate_artifacts, plan
+        )
         row["baseline"]["b0_member_id"] = source.member_id
         row.update(
             case_key,
             rule=rule,
             control_matches_sealed_ledger=True,
-            diagnostics=ranking_diagnostics(baseline, candidate, source.neutral, ranked, features, rule),
+            diagnostics=ranking_diagnostics(
+                baseline, candidate, source.neutral, ranked, features, rule
+            ),
         )
         comparisons.append(row)
         progress("comparison_completed", **case_key, rule=rule)
@@ -477,7 +494,10 @@ def evaluate(research_root: Path, out: Path) -> Path:
     root, out = research_root.resolve(), out.resolve()
     if out.exists():
         raise FileExistsError(f"Output directory must be new: {out}")
-    if any(out.is_relative_to((root / directory).resolve()) for directory in (BASELINE_DIR, SOURCE_DIR)):
+    if any(
+        out.is_relative_to((root / directory).resolve())
+        for directory in (BASELINE_DIR, SOURCE_DIR)
+    ):
         raise ValueError("Output directory must be outside the two read-only source archives")
     plan_content, plan_ref = verify_plan_input(ROOT / "examples" / PLAN_NAME, PLAN_SHA256)
     plan = json.loads(plan_content)
