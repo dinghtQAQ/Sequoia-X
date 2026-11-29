@@ -71,7 +71,12 @@ def _ranked_policy(
     )
 
 
-def _trade(signal: Signal, status: str, net_return: float | None = None) -> PortfolioTrade:
+def _trade(
+    signal: Signal,
+    status: str,
+    net_return: float | None = None,
+    quantity: int = 100,
+) -> PortfolioTrade:
     index = DAYS.index(signal.signal_date)
     net_pnl = None if net_return is None else net_return * 1_000
     return PortfolioTrade(
@@ -84,10 +89,10 @@ def _trade(signal: Signal, status: str, net_return: float | None = None) -> Port
         entry_date=None if status == "unfilled" else DAYS[index + 1],
         exit_date=DAYS[-1] if status == "closed" else None,
         status=status,
-        entry_quantity=0 if status == "unfilled" else 100,
-        remaining_quantity=100 if status == "open" else 0,
-        entry_cash=0 if status == "unfilled" else 1_000,
-        exit_cash=0 if net_return is None else 1_000 * (1 + net_return),
+        entry_quantity=0 if status == "unfilled" else quantity,
+        remaining_quantity=quantity if status == "open" else 0,
+        entry_cash=0 if status == "unfilled" else quantity * 10,
+        exit_cash=0 if net_return is None else quantity * 10 * (1 + net_return),
         distributions=0,
         total_costs=0,
         net_pnl=net_pnl,
@@ -246,6 +251,19 @@ def test_known_accounts_report_compact_groups_correlation_top_k_and_exposure(tem
     assert top_k["summary"]["competitive_mean_head_overlap_fraction"] == pytest.approx(0.5)
     assert top_k["actual"]["candidate"]["closed_trades_in_neutral_head"] == 6
     assert top_k["actual"]["baseline"]["filled_entries_in_ranked_head"] == 6
+    entries = top_k["entry_comparison"]
+    assert entries["baseline_only"]["count"] == 0
+    assert entries["candidate_only"] == {
+        "count": 1,
+        "entries": [
+            {
+                "signal_id": candidate.signals[3].signal_id,
+                "symbol": "DDD",
+                "signal_date": DAYS[0].isoformat(),
+                "entry_quantity": 100,
+            }
+        ],
+    }
 
     exposure = report["exposure"]["features"]
     assert set(exposure) == {
@@ -268,6 +286,88 @@ def test_known_accounts_report_compact_groups_correlation_top_k_and_exposure(tem
     assert report["exposure"]["unavailable_reasons"]["industry"]
     assert report["exposure"]["unavailable_reasons"]["market_cap"]
     assert "选择性" in report["notes"]
+    json.dumps(report, allow_nan=False)
+
+
+def test_entry_comparison_uses_completed_entries_by_signal(template):
+    _, candidate_base, neutral, ranked, features = _known_case(template)
+    signals = candidate_base.signals
+    a, b, c, d, e, f, g, h = signals
+    baseline = _account(
+        template,
+        neutral,
+        signals,
+        (
+            _trade(a, "closed", 0.1),
+            _trade(b, "closed", 0.1),
+            _trade(c, "closed", 0.1),
+            _trade(d, "closed", 0.1),
+            _trade(e, "open"),
+            _trade(f, "unfilled"),
+            _trade(g, "unfilled"),
+            _trade(h, "unfilled"),
+        ),
+    )
+    candidate = _account(
+        template,
+        ranked,
+        signals,
+        (
+            _trade(a, "closed", 0.1),
+            _trade(b, "closed", 0.1),
+            _trade(c, "closed", 0.1),
+            _trade(d, "unfilled"),
+            _trade(e, "closed", -0.05, quantity=200),
+            _trade(f, "closed", 0.1),
+            _trade(g, "unfilled"),
+            _trade(h, "unfilled"),
+        ),
+    )
+
+    report = TOOL_MODULE.ranking_diagnostics(
+        baseline, candidate, neutral, ranked, features, "turnover_desc"
+    )
+
+    entries = report["top_k"]["entry_comparison"]
+    assert entries["baseline_entry_signal_count"] == 5
+    assert entries["candidate_entry_signal_count"] == 5
+    assert entries["common_entry_signal_count"] == 4
+    assert entries["unchanged_quantity_signal_count"] == 3
+    assert entries["baseline_only"] == {
+        "count": 1,
+        "entries": [
+            {
+                "signal_id": d.signal_id,
+                "symbol": "DDD",
+                "signal_date": DAYS[0].isoformat(),
+                "entry_quantity": 100,
+            }
+        ],
+    }
+    assert entries["candidate_only"] == {
+        "count": 1,
+        "entries": [
+            {
+                "signal_id": f.signal_id,
+                "symbol": "FFF",
+                "signal_date": DAYS[1].isoformat(),
+                "entry_quantity": 100,
+            }
+        ],
+    }
+    assert entries["quantity_changes"] == {
+        "count": 1,
+        "entries": [
+            {
+                "signal_id": e.signal_id,
+                "symbol": "EEE",
+                "signal_date": DAYS[1].isoformat(),
+                "baseline_entry_quantity": 100,
+                "candidate_entry_quantity": 200,
+                "entry_quantity_delta": 100,
+            }
+        ],
+    }
     json.dumps(report, allow_nan=False)
 
 
