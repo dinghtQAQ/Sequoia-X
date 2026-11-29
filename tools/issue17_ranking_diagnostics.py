@@ -330,6 +330,92 @@ def _top_k(
             "competitive_mean_head_overlap_fraction": _mean(competitive_overlaps),
         },
         "actual": actual,
+        "entry_comparison": _entry_comparison(baseline, candidate),
+    }
+
+
+def _entered_by_signal(
+    account: PortfolioResult,
+) -> dict[str, tuple[str, date, int]]:
+    result: dict[str, tuple[str, date, int]] = {}
+    for trade in account.trades:
+        if trade.entry_date is None or trade.entry_quantity <= 0:
+            continue
+        symbol, signal_date, quantity = result.get(
+            trade.signal_id, (trade.symbol, trade.signal_date, 0)
+        )
+        result[trade.signal_id] = symbol, signal_date, quantity + trade.entry_quantity
+    return result
+
+
+def _entry_row(signal_id: str, entry: tuple[str, date, int]) -> dict:
+    symbol, signal_date, quantity = entry
+    return {
+        "signal_id": signal_id,
+        "symbol": symbol,
+        "signal_date": signal_date.isoformat(),
+        "entry_quantity": quantity,
+    }
+
+
+def _entry_comparison(baseline: PortfolioResult, candidate: PortfolioResult) -> dict:
+    left = _entered_by_signal(baseline)
+    right = _entered_by_signal(candidate)
+    common = left.keys() & right.keys()
+    baseline_only = [
+        _entry_row(signal_id, left[signal_id])
+        for signal_id in sorted(
+            left.keys() - right.keys(),
+            key=lambda key: (left[key][1], left[key][0], key),
+        )
+    ]
+    candidate_only = [
+        _entry_row(signal_id, right[signal_id])
+        for signal_id in sorted(
+            right.keys() - left.keys(),
+            key=lambda key: (right[key][1], right[key][0], key),
+        )
+    ]
+    quantity_changes = []
+    unchanged = 0
+    for signal_id in common:
+        baseline_entry = left[signal_id]
+        candidate_entry = right[signal_id]
+        if baseline_entry[2] == candidate_entry[2]:
+            unchanged += 1
+            continue
+        quantity_changes.append(
+            {
+                "signal_id": signal_id,
+                "symbol": baseline_entry[0],
+                "signal_date": baseline_entry[1].isoformat(),
+                "baseline_entry_quantity": baseline_entry[2],
+                "candidate_entry_quantity": candidate_entry[2],
+                "entry_quantity_delta": candidate_entry[2] - baseline_entry[2],
+            }
+        )
+    quantity_changes.sort(
+        key=lambda row: (
+            str(row["signal_date"]),
+            str(row["symbol"]),
+            str(row["signal_id"]),
+        )
+    )
+    return {
+        "scope": (
+            "仅按 entry_date 非空且 entry_quantity > 0 的已实际完成模拟入场汇总；"
+            "不使用政策头部、订单或委托。"
+        ),
+        "baseline_entry_signal_count": len(left),
+        "candidate_entry_signal_count": len(right),
+        "common_entry_signal_count": len(common),
+        "unchanged_quantity_signal_count": unchanged,
+        "baseline_only": {"count": len(baseline_only), "entries": baseline_only},
+        "candidate_only": {"count": len(candidate_only), "entries": candidate_only},
+        "quantity_changes": {
+            "count": len(quantity_changes),
+            "entries": quantity_changes,
+        },
     }
 
 
