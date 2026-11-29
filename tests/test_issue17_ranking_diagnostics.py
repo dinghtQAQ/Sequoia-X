@@ -515,6 +515,74 @@ def test_range_ascending_negates_scores_for_correlation(template):
     assert report["rank_correlation"]["estimate"] == pytest.approx(1.0)
 
 
+def test_signal_features_do_not_change_legacy_exposure_summary(template):
+    from sequoia_x.research.ranking import RANKING_RULES
+
+    baseline, candidate, neutral, ranked, features = _known_case(template)
+    legacy = TOOL_MODULE.ranking_diagnostics(
+        baseline, candidate, neutral, ranked, features, "turnover_desc"
+    )
+    extended = {
+        signal_id: {
+            **values,
+            "ma_relative_volume_desc": float(index + 1),
+            "flag_consolidation_10d_asc": 1 + index / 100,
+        }
+        for index, (signal_id, values) in enumerate(features.items())
+    }
+
+    report = TOOL_MODULE.ranking_diagnostics(
+        baseline, candidate, neutral, ranked, extended, "turnover_desc"
+    )
+
+    assert RANKING_RULES == (
+        "turnover_desc",
+        "intraday_strength_desc",
+        "intraday_range_asc",
+    )
+    assert set(report["exposure"]["features"]) == set(RANKING_RULES)
+    assert report == legacy
+
+
+@pytest.mark.parametrize(
+    ("rule", "ascending", "direction"),
+    (
+        ("ma_relative_volume_desc", False, "descending"),
+        ("flag_consolidation_10d_asc", True, "ascending"),
+    ),
+)
+def test_signal_rule_diagnostics_use_registered_direction(
+    template, rule: str, ascending: bool, direction: str
+):
+    from sequoia_x.research.ranking import RANKING_RULES
+
+    baseline, candidate, neutral, _, features = _known_case(template)
+    extended = {
+        signal_id: {
+            **values,
+            "ma_relative_volume_desc": float(index + 1),
+            "flag_consolidation_10d_asc": 1 + index / 100,
+        }
+        for index, (signal_id, values) in enumerate(features.items())
+    }
+    ranked = _ranked_policy(neutral, rule, ascending, extended)
+    candidate = candidate.model_copy(update={"selection_policy_id": ranked.policy_id})
+
+    report = TOOL_MODULE.ranking_diagnostics(
+        baseline,
+        candidate,
+        neutral,
+        ranked,
+        extended,
+        rule,
+    )
+
+    assert report["rule"] == rule
+    assert report["direction"] == direction
+    assert set(report["exposure"]["features"]) == set(RANKING_RULES + (rule,))
+    assert report["exposure"]["features"][rule]["baseline"]["covered"] == 7
+
+
 def test_rejects_unsupported_rule_and_policy_pool_or_calendar_mismatch(template):
     baseline, candidate, neutral, ranked, features = _known_case(template)
 
