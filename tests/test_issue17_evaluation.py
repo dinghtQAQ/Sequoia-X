@@ -67,6 +67,198 @@ def neutral_policy() -> PortfolioPolicy:
 
 
 @pytest.fixture
+def signal_plan() -> dict:
+    return {
+        "study_id": "issue17-signal-ranking-v2",
+        "evidence_kind": "exploratory_historical_simulation",
+        "baseline_id": "B0-20261115-v1",
+        "window": {"start": "2025-01-01", "end": "2026-11-06"},
+        "first_period_end": "2025-06-30",
+        "strategies": ["ma", "flag"],
+        "cash_models": ["min", "max"],
+        "rules": [
+            {"id": "ma_relative_volume_desc", "strategy": "ma"},
+            {"id": "flag_consolidation_10d_asc", "strategy": "flag"},
+        ],
+        "family_size": 16,
+        "comparison_count": 4,
+        "previous_family_members": [
+            "ma-existing-fixed-rules-v1+issue17-min-turnover_desc",
+            "ma-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+            "ma-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+            "flag-existing-fixed-rules-v1+issue17-min-turnover_desc",
+            "flag-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+            "flag-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+            "ma-existing-fixed-rules-v1+issue17-max-turnover_desc",
+            "ma-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+            "ma-existing-fixed-rules-v1+issue17-max-intraday_range_asc",
+            "flag-existing-fixed-rules-v1+issue17-max-turnover_desc",
+            "flag-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+            "flag-existing-fixed-rules-v1+issue17-max-intraday_range_asc",
+        ],
+        "prior_exploratory_summary_sha256": "a" * 64,
+        "confirmation_status": "Exploratory only; used history.",
+    }
+
+
+def test_rules_by_strategy_keeps_legacy_rules_and_filters_tagged_rules(
+    signal_plan: dict,
+) -> None:
+    from tools.evaluate_issue17 import _rules_by_strategy
+
+    legacy = {
+        "strategies": ["ma", "flag"],
+        "rules": [
+            {"id": "turnover_desc"},
+            {"id": "intraday_strength_desc"},
+            {"id": "intraday_range_asc"},
+        ],
+    }
+    legacy_rules = (
+        "turnover_desc",
+        "intraday_strength_desc",
+        "intraday_range_asc",
+    )
+    assert _rules_by_strategy(legacy) == {"ma": legacy_rules, "flag": legacy_rules}
+    assert _rules_by_strategy(signal_plan) == {
+        "ma": ("ma_relative_volume_desc",),
+        "flag": ("flag_consolidation_10d_asc",),
+    }
+
+
+def test_rules_by_strategy_rejects_mixed_and_orphan_tags(signal_plan: dict) -> None:
+    from tools.evaluate_issue17 import _rules_by_strategy
+
+    mixed = {
+        "strategies": ["ma", "flag"],
+        "rules": [
+            {"id": "turnover_desc"},
+            {"id": "flag_consolidation_10d_asc", "strategy": "flag"},
+        ],
+    }
+    orphan = {
+        **signal_plan,
+        "rules": [*signal_plan["rules"], {"id": "unused", "strategy": "other"}],
+    }
+    for plan in (mixed, orphan):
+        with pytest.raises(ValueError, match="strategy"):
+            _rules_by_strategy(plan)
+
+
+def test_comparison_family_combines_prior_and_current_versions(signal_plan: dict) -> None:
+    from tools.evaluate_issue17 import _comparison_family, _rules_by_strategy
+
+    versions = {
+        ("min", "ma"): "ma-existing-fixed-rules-v1",
+        ("min", "flag"): "flag-existing-fixed-rules-v1",
+        ("max", "ma"): "ma-existing-fixed-rules-v1",
+        ("max", "flag"): "flag-existing-fixed-rules-v1",
+    }
+    current = (
+        "ma-existing-fixed-rules-v1+issue17-min-ma_relative_volume_desc",
+        "flag-existing-fixed-rules-v1+issue17-min-flag_consolidation_10d_asc",
+        "ma-existing-fixed-rules-v1+issue17-max-ma_relative_volume_desc",
+        "flag-existing-fixed-rules-v1+issue17-max-flag_consolidation_10d_asc",
+    )
+
+    current_members, family = _comparison_family(
+        signal_plan, _rules_by_strategy(signal_plan), versions
+    )
+
+    assert current_members == current
+    assert family == (*signal_plan["previous_family_members"], *current)
+    assert len(family) == 16
+    assert len(set(family)) == 16
+    with pytest.raises(ValueError, match="family"):
+        _comparison_family(
+            {**signal_plan, "family_size": 15},
+            _rules_by_strategy(signal_plan),
+            versions,
+        )
+
+
+def test_study_plan_keeps_legacy_identity_and_registers_signal_study() -> None:
+    from tools.evaluate_issue17 import (
+        PLAN_SHA256,
+        SIGNAL_PLAN_SHA256,
+        _study_plan,
+    )
+
+    assert _study_plan(None) == ("research_issue17_ranking.json", PLAN_SHA256)
+    assert _study_plan("signal-features") == (
+        "research_issue17_signal_ranking.json",
+        SIGNAL_PLAN_SHA256,
+    )
+    assert SIGNAL_PLAN_SHA256 == (
+        "4461b4acf5737612b3b0cca8ee7b6d3d58f117418638b3ee4c91aa928aba3f0e"
+    )
+    assert len(PLAN_SHA256) == len(SIGNAL_PLAN_SHA256) == 64
+    with pytest.raises(ValueError, match="Unknown study"):
+        _study_plan("other")
+
+
+def test_rule_registry_uses_signal_constants_only_for_tagged_plans(
+    signal_plan: dict,
+) -> None:
+    from types import SimpleNamespace
+
+    from tools.evaluate_issue17 import _rules_by_strategy, _validate_rule_registry
+
+    legacy = {
+        "strategies": ["ma", "flag"],
+        "rules": [
+            {"id": "turnover_desc"},
+            {"id": "intraday_strength_desc"},
+            {"id": "intraday_range_asc"},
+        ],
+    }
+    legacy_rules = ("turnover_desc", "intraday_strength_desc", "intraday_range_asc")
+    signal_rules = ("ma_relative_volume_desc", "flag_consolidation_10d_asc")
+    engine = SimpleNamespace(RANKING_RULES=legacy_rules, SIGNAL_RANKING_RULES=signal_rules)
+
+    _validate_rule_registry(legacy, engine)
+    _validate_rule_registry(signal_plan, engine)
+    assert _rules_by_strategy(signal_plan)["ma"] == (signal_rules[0],)
+    assert _rules_by_strategy(signal_plan)["flag"] == (signal_rules[1],)
+    with pytest.raises(ValueError, match="differ"):
+        _validate_rule_registry(
+            {**signal_plan, "rules": list(reversed(signal_plan["rules"]))},
+            engine,
+        )
+
+
+def test_correction_summary_records_prior_and_current_family(
+    signal_plan: dict,
+) -> None:
+    from tools.evaluate_issue17 import (
+        _comparison_family,
+        _correction_summary,
+        _rules_by_strategy,
+    )
+
+    versions = {
+        ("min", "ma"): "ma-existing-fixed-rules-v1",
+        ("min", "flag"): "flag-existing-fixed-rules-v1",
+        ("max", "ma"): "ma-existing-fixed-rules-v1",
+        ("max", "flag"): "flag-existing-fixed-rules-v1",
+    }
+    _, family = _comparison_family(
+        signal_plan, _rules_by_strategy(signal_plan), versions
+    )
+
+    summary = _correction_summary(signal_plan, family)
+
+    assert summary == {
+        "family_size": 16,
+        "family_members": list(family),
+        "previous_family_members": signal_plan["previous_family_members"],
+        "prior_exploratory_summary_sha256": signal_plan["prior_exploratory_summary_sha256"],
+        "familywise_interval_count": 192,
+    }
+    assert _correction_summary({}, family) == {}
+
+
+@pytest.fixture
 def original_protocol(neutral_policy: PortfolioPolicy) -> FrozenProtocol:
     return FrozenProtocol.model_validate({
         "protocol_id": "sealed-source",
@@ -146,6 +338,54 @@ def test_candidate_protocol_binds_full_control_and_preserves_trading(
         })
 
 
+def test_candidate_protocol_binds_the_selected_plan_sha(
+    original_protocol: FrozenProtocol, neutral_policy: PortfolioPolicy, plan: dict
+) -> None:
+    from tools.evaluate_issue17 import PLAN_SHA256, SIGNAL_PLAN_SHA256
+
+    family = tuple(
+        f"ma-original+issue17-{cash_model}-turnover_desc"
+        for cash_model in ("min", "max")
+    ) + tuple(
+        f"flag-original+issue17-{cash_model}-turnover_desc"
+        for cash_model in ("min", "max")
+    )
+    family += tuple(
+        f"{strategy}-original+issue17-{cash_model}-{rule}"
+        for cash_model in ("min", "max")
+        for strategy in ("ma", "flag")
+        for rule in ("intraday_strength_desc", "intraday_range_asc")
+    )
+    ranked = FixtureRanking(**neutral_policy.model_dump(), rule="turnover_desc")
+
+    default = bind_candidate_protocol(
+        original_protocol, neutral_policy, ranked, ranked.rule, "min", plan, family
+    )
+    legacy = bind_candidate_protocol(
+        original_protocol,
+        neutral_policy,
+        ranked,
+        ranked.rule,
+        "min",
+        plan,
+        family,
+        plan_sha256=PLAN_SHA256,
+    )
+    signal = bind_candidate_protocol(
+        original_protocol,
+        neutral_policy,
+        ranked,
+        ranked.rule,
+        "min",
+        plan,
+        family,
+        plan_sha256=SIGNAL_PLAN_SHA256,
+    )
+
+    assert default.protocol_id == legacy.protocol_id
+    assert signal.protocol_id != legacy.protocol_id
+
+
 @pytest.mark.parametrize(
     ("content", "recorded_size"), [(b'{"ok":false}', 11), (b'{"ok":true}', 12)]
 )
@@ -180,6 +420,62 @@ def test_runtime_input_records_normalized_paths_and_missing_dependency(
     ]
     assert runtime["packages"] == {"ijson": None, "pandas": "2.0.0", "pydantic": "2.10.0"}
     assert runtime["python_version"]
+
+
+def test_runtime_input_records_signal_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runtime = runtime_environment(
+        Path("sources"),
+        Path("new-output"),
+        study="signal-features",
+    )
+
+    assert runtime["normalized_cli"] == [
+        sys.executable,
+        "-m",
+        "tools.evaluate_issue17",
+        "--research-root",
+        str(tmp_path / "sources"),
+        "--out",
+        str(tmp_path / "new-output"),
+        "--study",
+        "signal-features",
+    ]
+
+
+def test_cli_passes_signal_study_to_evaluator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tools.evaluate_issue17 as tool
+
+    calls = []
+
+    def fake_evaluate(research_root: Path, out: Path, study: str | None = None) -> Path:
+        calls.append((research_root, out, study))
+        return out / "summary.json"
+
+    monkeypatch.setattr(tool, "evaluate", fake_evaluate)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_issue17.py",
+            "--research-root",
+            str(tmp_path / "sources"),
+            "--out",
+            str(tmp_path / "output"),
+            "--study",
+            "signal-features",
+        ],
+    )
+
+    tool.main()
+
+    assert calls == [
+        (tmp_path / "sources", tmp_path / "output", "signal-features")
+    ]
 
 
 @pytest.fixture
@@ -396,6 +692,140 @@ def test_verified_archive_uses_relocated_files_and_rejects_changed_snapshot(tmp_
     snapshot.write_bytes(snapshot.read_bytes().upper())
     with pytest.raises(ValueError, match="SHA256 mismatch"):
         read_source_archive(root, plan)
+
+
+def test_signal_study_runs_four_matched_cases_with_the_full_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signal_plan: dict
+) -> None:
+    from types import SimpleNamespace
+
+    import tools.evaluate_issue17 as tool
+    from sequoia_x.research import ranking
+
+    root = tmp_path / "repo"
+    plan_path = root / "examples" / tool.SIGNAL_PLAN_NAME
+    plan_path.parent.mkdir(parents=True)
+    plan_content = json.dumps(signal_plan, sort_keys=True).encode()
+    plan_path.write_bytes(plan_content)
+    plan_sha256 = hashlib.sha256(plan_content).hexdigest()
+    source_directory = root / "sequoia_x" / "research"
+    source_directory.mkdir(parents=True)
+    for name in (
+        "dataset.py",
+        "entry_allocation.py",
+        "experiments.py",
+        "portfolio.py",
+        "protocol.py",
+        "replay.py",
+        "statistics.py",
+    ):
+        (source_directory / name).write_text("source\n")
+    monkeypatch.setattr(tool, "ROOT", root)
+    monkeypatch.setattr(tool, "SIGNAL_PLAN_SHA256", plan_sha256)
+    monkeypatch.setattr(
+        ranking,
+        "SIGNAL_RANKING_RULES",
+        ("ma_relative_volume_desc", "flag_consolidation_10d_asc"),
+        raising=False,
+    )
+
+    versions = {
+        ("min", "ma"): "ma-existing-fixed-rules-v1",
+        ("min", "flag"): "flag-existing-fixed-rules-v1",
+        ("max", "ma"): "ma-existing-fixed-rules-v1",
+        ("max", "flag"): "flag-existing-fixed-rules-v1",
+    }
+    cases = {
+        (cash_model, strategy): SimpleNamespace(
+            member_id=f"{strategy}-{cash_model}",
+            references={"account": {"path": "account.json"}},
+            protocol=SimpleNamespace(
+                protocol=SimpleNamespace(strategy_version=versions[cash_model, strategy])
+            ),
+        )
+        for cash_model in signal_plan["cash_models"]
+        for strategy in signal_plan["strategies"]
+    }
+    snapshots = {
+        cash_model: {
+            "path": f"/snapshots/{cash_model}.json",
+            "bytes": 10,
+            "sha256": "b" * 64,
+        }
+        for cash_model in signal_plan["cash_models"]
+    }
+    archive = SimpleNamespace(
+        baseline_ref={"path": "/archive/B0.json", "bytes": 10, "sha256": "c" * 64},
+        seal_ref={"path": "/archive/seal.json", "bytes": 10, "sha256": "d" * 64},
+        snapshots=snapshots,
+        cases=cases,
+        limitations=[],
+        prior_exposure="known",
+        current_run_exposure="known_historical_research_use",
+    )
+    calls = []
+
+    def fake_snapshot(path: Path) -> SimpleNamespace:
+        return SimpleNamespace(snapshot_id=f"snapshot:{path.name}")
+
+    def fake_run_case(
+        out: Path,
+        cash_model: str,
+        strategy: str,
+        source: object,
+        snapshot: object,
+        snapshot_ref: dict,
+        inputs_ref: dict,
+        loaded_plan: dict,
+        rules: tuple[str, ...],
+        family_members: tuple[str, ...],
+        selected_plan_sha256: str,
+    ) -> list[dict]:
+        calls.append({
+            "cash_model": cash_model,
+            "strategy": strategy,
+            "rules": rules,
+            "family_members": family_members,
+            "plan_sha256": selected_plan_sha256,
+        })
+        return [{"cash_model": cash_model, "strategy": strategy, "rule": rules[0]}]
+
+    monkeypatch.setattr(tool, "read_source_archive", lambda root, plan: archive)
+    monkeypatch.setattr(tool, "load_snapshot", fake_snapshot)
+    monkeypatch.setattr(tool, "verify_ref", lambda *args: None)
+    monkeypatch.setattr(tool, "_run_case", fake_run_case)
+    monkeypatch.setattr(tool.subprocess, "check_output", lambda *args, **kwargs: "abc123")
+    out = tmp_path / "output"
+
+    summary_path = tool.evaluate(root, out, study="signal-features")
+
+    assert [(call["cash_model"], call["strategy"]) for call in calls] == [
+        ("min", "ma"),
+        ("min", "flag"),
+        ("max", "ma"),
+        ("max", "flag"),
+    ]
+    assert [call["rules"] for call in calls] == [
+        ("ma_relative_volume_desc",),
+        ("flag_consolidation_10d_asc",),
+        ("ma_relative_volume_desc",),
+        ("flag_consolidation_10d_asc",),
+    ]
+    assert all(len(call["family_members"]) == 16 for call in calls)
+    assert all(call["plan_sha256"] == plan_sha256 for call in calls)
+    summary = json.loads(summary_path.read_text())
+    assert summary["comparison_count"] == 4
+    assert summary["account_count"] == 8
+    assert summary["family_size"] == 16
+    assert summary["familywise_interval_count"] == 192
+    assert summary["previous_family_members"] == signal_plan["previous_family_members"]
+    assert (
+        summary["prior_exploratory_summary_sha256"]
+        == signal_plan["prior_exploratory_summary_sha256"]
+    )
+    inputs = json.loads((out / "inputs.json").read_text())
+    assert inputs["archived_plan"]["sha256"] == plan_sha256
+    assert inputs["runtime"]["normalized_cli"][-2:] == ["--study", "signal-features"]
 
 
 def test_output_directory_must_be_new(tmp_path: Path) -> None:
