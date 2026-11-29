@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "study_id": "issue17-candidate-ranking-v1",
+  "evidence_kind": "exploratory_historical_simulation",
+  "baseline_id": "B0-20261115-v1",
+  "baseline_sha256": "fc5820187d313ffeb8b3a8fa0055f90379449a35f90e9e557aac66e7b713ff2a",
+  "source_seal_sha256": "75f23df1b98ae9d969b13fd845b4417980bcc97efc9cad0be79d4b4fddbdba28",
+  "window": {
+    "start": "2025-01-01",
+    "end": "2026-11-06"
+  },
+  "first_period_end": "2025-06-30",
+  "strategies": [
+    "ma",
+    "flag"
+  ],
+  "cash_models": [
+    "min",
+    "max"
+  ],
+  "baseline_selection": "symbol_order",
+  "daily_entry_slots": 5,
+  "selection_repeats": 1,
+  "selection_seed": 20261114,
+  "rules": [
+    {
+      "id": "turnover_desc",
+      "formula": "close * volume",
+      "direction": "descending"
+    },
+    {
+      "id": "intraday_strength_desc",
+      "formula": "close / open - 1",
+      "direction": "descending"
+    },
+    {
+      "id": "intraday_range_asc",
+      "formula": "high / low - 1",
+      "direction": "ascending"
+    }
+  ],
+  "feature_cutoff": "Same-day raw daily bar available by signal-session close. Missing or invalid scores go after scored signals. For equal or missing scores retain the control order.",
+  "model_selection": "None. Compute every rule for both strategies and both fixed cash interpretations. Never choose a rule, direction, K, or date range based on these outcomes.",
+  "dependence_method": "moving_block_signal_date_v1",
+  "multiplicity_method": "bonferroni_family_metrics_v1",
+  "resampling": {
+    "block_sessions": 90,
+    "resamples": 20000,
+    "seed": 20261129
+  },
+  "confidence_level": 0.95,
+  "family_size": 12,
+  "thresholds": {
+    "minimum_annualized_net_return_delta_lower": 0.02,
+    "minimum_net_win_rate_lower": 0.5,
+    "minimum_net_win_rate_delta_lower": 0,
+    "maximum_drawdown": 0.2,
+    "maximum_open_exposure": 1,
+    "minimum_joint_power": 0.8
+  },
+  "power_alternatives": {
+    "annualized_return_delta": 0.08,
+    "net_win_rate": 0.6,
+    "net_win_rate_delta": 0.1
+  },
+  "confirmation_status": "Requires a known untouched sample, an approved full-account comparator and eligible data, execution, and inference. The historical data in this plan was used before and does not qualify.",
+  "diagnostics": "Outcome groups and rank correlation use only mature trades from the simulated accounts, with coverage reported. Report actual Top-K overlap and fills. Size and industry require dated source data."
+}
