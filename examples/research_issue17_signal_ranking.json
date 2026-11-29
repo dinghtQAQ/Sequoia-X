@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "study_id": "issue17-signal-ranking-v2",
+  "evidence_kind": "exploratory_historical_simulation",
+  "baseline_id": "B0-20261115-v1",
+  "baseline_sha256": "fc5820187d313ffeb8b3a8fa0055f90379449a35f90e9e557aac66e7b713ff2a",
+  "source_seal_sha256": "75f23df1b98ae9d969b13fd845b4417980bcc97efc9cad0be79d4b4fddbdba28",
+  "window": {
+    "start": "2025-01-01",
+    "end": "2026-11-06"
+  },
+  "first_period_end": "2025-06-30",
+  "strategies": [
+    "ma",
+    "flag"
+  ],
+  "cash_models": [
+    "min",
+    "max"
+  ],
+  "baseline_selection": "symbol_order",
+  "daily_entry_slots": 5,
+  "selection_repeats": 1,
+  "selection_seed": 20261114,
+  "rules": [
+    {
+      "id": "ma_relative_volume_desc",
+      "strategy": "ma",
+      "formula": "Same-day raw volume / signal.features.vol_ma20 (original 20-valid-bar mean including signal day)",
+      "direction": "descending"
+    },
+    {
+      "id": "flag_consolidation_10d_asc",
+      "strategy": "flag",
+      "formula": "signal.features.consolidation_ratio (maximum high / minimum low across the last 10 valid bars, including the signal day)",
+      "direction": "ascending"
+    }
+  ],
+  "feature_cutoff": "Only immutable signal features and the signal-day raw trading bar available by the same calendar session close are used. Require positive MA volume and mean and a finite flag consolidation ratio at least one. Missing or invalid scores go after scored signals. Equal or missing scores retain the control order.",
+  "model_selection": "Exploratory follow-up chosen after the first #17 results. Compute one frozen rule per matching strategy under both cash interpretations. No choice of direction, feature lookback, K, sample, or cash interpretation after results.",
+  "dependence_method": "moving_block_signal_date_v1",
+  "multiplicity_method": "bonferroni_family_metrics_v1",
+  "resampling": {
+    "block_sessions": 90,
+    "resamples": 20000,
+    "seed": 20261129
+  },
+  "confidence_level": 0.95,
+  "family_size": 16,
+  "thresholds": {
+    "minimum_annualized_net_return_delta_lower": 0.02,
+    "minimum_net_win_rate_lower": 0.5,
+    "minimum_net_win_rate_delta_lower": 0,
+    "maximum_drawdown": 0.2,
+    "maximum_open_exposure": 1,
+    "minimum_joint_power": 0.8
+  },
+  "power_alternatives": {
+    "annualized_return_delta": 0.08,
+    "net_win_rate": 0.6,
+    "net_win_rate_delta": 0.1
+  },
+  "confirmation_status": "Same used history as the first study, including information that informed this follow-up. A broader multiplicity adjustment is exploratory. Independent confirmation also requires a previously approved full-account comparator and eligible data, execution, and inference.",
+  "diagnostics": "Report all four account pairs, mature-trade group returns, rank correlation, Top-K and actual filled-signal differences. Report own rule score coverage, turnover, intraday trend and range. Size and industry remain missing without verifiable as-of data.",
+  "comparison_count": 4,
+  "previous_family_members": [
+    "ma-existing-fixed-rules-v1+issue17-min-turnover_desc",
+    "ma-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+    "ma-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+    "flag-existing-fixed-rules-v1+issue17-min-turnover_desc",
+    "flag-existing-fixed-rules-v1+issue17-min-intraday_strength_desc",
+    "flag-existing-fixed-rules-v1+issue17-min-intraday_range_asc",
+    "ma-existing-fixed-rules-v1+issue17-max-turnover_desc",
+    "ma-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+    "ma-existing-fixed-rules-v1+issue17-max-intraday_range_asc",
+    "flag-existing-fixed-rules-v1+issue17-max-turnover_desc",
+    "flag-existing-fixed-rules-v1+issue17-max-intraday_strength_desc",
+    "flag-existing-fixed-rules-v1+issue17-max-intraday_range_asc"
+  ],
+  "prior_exploratory_summary_sha256": "4fc96fd3e3a8e2756919dcad0649c2b63b8023686dea758fa2816f5f588aa37b"
+}

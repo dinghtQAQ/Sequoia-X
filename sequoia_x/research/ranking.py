@@ -15,6 +15,8 @@ RankingRule = Literal[
     "turnover_desc",
     "intraday_strength_desc",
     "intraday_range_asc",
+    "ma_relative_volume_desc",
+    "flag_consolidation_10d_asc",
 ]
 
 RANKING_RULES: tuple[RankingRule, ...] = (
@@ -23,11 +25,25 @@ RANKING_RULES: tuple[RankingRule, ...] = (
     "intraday_range_asc",
 )
 
-_SORT_DIRECTIONS: dict[RankingRule, int] = {
+SIGNAL_RANKING_RULES: tuple[RankingRule, ...] = (
+    "ma_relative_volume_desc",
+    "flag_consolidation_10d_asc",
+)
+
+SIGNAL_RANKING_STRATEGIES: dict[str, Literal["ma", "flag"]] = {
+    "ma_relative_volume_desc": "ma",
+    "flag_consolidation_10d_asc": "flag",
+}
+
+RANKING_DIRECTIONS: dict[str, int] = {
     "turnover_desc": -1,
     "intraday_strength_desc": -1,
     "intraday_range_asc": 1,
+    "ma_relative_volume_desc": -1,
+    "flag_consolidation_10d_asc": 1,
 }
+
+_ALL_RANKING_RULES = RANKING_RULES + SIGNAL_RANKING_RULES
 
 
 def _known_number(value: float | None, *, positive: bool = False) -> float | None:
@@ -43,7 +59,7 @@ def ranking_features(
     snapshot: DatasetSnapshot,
     signals: tuple[Signal, ...],
 ) -> dict[str, dict[str, float | None]]:
-    """按信号当日可知的原始交易行情计算三条登记规则。"""
+    """按信号当日可知的原始交易行情计算五条登记规则。"""
     cutoff = min(snapshot.manifest.end, snapshot.manifest.as_of)
     wanted = {
         (signal.symbol, signal.signal_date)
@@ -57,7 +73,7 @@ def ranking_features(
             bars[key] = bar
     result: dict[str, dict[str, float | None]] = {}
     for signal in signals:
-        values: dict[str, float | None] = {rule: None for rule in RANKING_RULES}
+        values: dict[str, float | None] = {rule: None for rule in _ALL_RANKING_RULES}
         bar = bars.get((signal.symbol, signal.signal_date))
         if (
             bar is not None
@@ -82,6 +98,20 @@ def ranking_features(
                 intraday_range = high / low - 1
                 if isfinite(intraday_range):
                     values["intraday_range_asc"] = intraday_range
+            if signal.strategy == "ma":
+                mean_volume = _known_number(
+                    signal.features.get("vol_ma20"), positive=True
+                )
+                if mean_volume is not None and volume is not None and volume > 0:
+                    relative_volume = volume / mean_volume
+                    if isfinite(relative_volume):
+                        values["ma_relative_volume_desc"] = relative_volume
+            elif signal.strategy == "flag":
+                consolidation = _known_number(
+                    signal.features.get("consolidation_ratio")
+                )
+                if consolidation is not None and consolidation >= 1:
+                    values["flag_consolidation_10d_asc"] = consolidation
         result[signal.signal_id] = values
     return result
 
@@ -115,6 +145,7 @@ class ResearchRankingPolicy(PortfolioPolicy):
             if signal_id in by_id:
                 raise ValueError(f"{session} 的候选包含重复 signal_id")
             by_id[signal_id] = signal
+        _require_matching_signal_strategy(self.rule, by_id.values())
         ranked = next(
             (signal_ids for day, signal_ids in self.ranked_signal_ids if day == session),
             None,
@@ -143,7 +174,7 @@ def build_ranking_policy(
     rule: str,
 ) -> ResearchRankingPolicy:
     """按中性原池生成选定规则的研究排序；缺数和并列沿用基线顺序。"""
-    if rule not in RANKING_RULES:
+    if rule not in _ALL_RANKING_RULES:
         raise ValueError(f"未知排序规则: {rule}")
     ranking_rule = cast(RankingRule, rule)
     candidate_ids: set[str] = set()
@@ -152,6 +183,7 @@ def build_ranking_policy(
         if signal_id in candidate_ids:
             raise ValueError("候选 signal_id 不可重复")
         candidate_ids.add(signal_id)
+    _require_matching_signal_strategy(ranking_rule, signals)
     extra_features = set(features) - candidate_ids
     if extra_features:
         raise ValueError(f"特征包含额外 signal_id: {sorted(extra_features)}")
@@ -174,7 +206,7 @@ def build_ranking_policy(
             value = _known_number(features.get(signal_id, {}).get(ranking_rule))
             if value is None:
                 return (1, 0.0)
-            return (0, _SORT_DIRECTIONS[ranking_rule] * value)
+            return (0, RANKING_DIRECTIONS[ranking_rule] * value)
 
         ranked_ids = tuple(sorted(pool_by_id, key=sort_key))
         if len(ranked_ids) != len(pool) or set(ranked_ids) != set(pool_by_id):
@@ -188,3 +220,16 @@ def build_ranking_policy(
         rule=ranking_rule,
         ranked_signal_ids=tuple(rankings),
     )
+
+
+def _require_matching_signal_strategy(
+    rule: str, signals: Iterable[Signal]
+) -> None:
+    required = SIGNAL_RANKING_STRATEGIES.get(rule)
+    if required is None:
+        return
+    mismatched = sorted({signal.strategy for signal in signals if signal.strategy != required})
+    if mismatched:
+        raise ValueError(
+            f"{rule} 只适用于 {required} 策略信号，实际包含: {mismatched}"
+        )
