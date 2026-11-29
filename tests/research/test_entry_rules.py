@@ -155,6 +155,34 @@ def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
         EntryRule(kind="pullback_close", pullback_bps=None)
 
 
+def test_implementation_fingerprint_includes_entry_rule_bytes(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    from pathlib import Path
+
+    from sequoia_x.research import statistics
+
+    statistics_file = statistics.__file__
+    assert statistics_file is not None
+    source_root = Path(statistics_file).parent
+    copied_root = tmp_path / "research"
+    shutil.copytree(
+        source_root,
+        copied_root,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    original = statistics.implementation_fingerprint()
+    monkeypatch.setattr(statistics, "__file__", str(copied_root / "statistics.py"))
+    assert statistics.implementation_fingerprint() == original
+
+    entry_rule_file = copied_root / "entry_rules.py"
+    entry_rule_file.write_bytes(entry_rule_file.read_bytes() + b"\n# fingerprint probe\n")
+
+    assert statistics.implementation_fingerprint() != original
+
+
 def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
     protocol_data: dict,
 ) -> None:
@@ -481,6 +509,270 @@ def test_first_missing_late_or_invalid_observation_cancels(
     assert result.daily_nav[0].frozen_cash == result.daily_nav[1].frozen_cash == 0
     assert result.fills == ()
     assert result.trades[0].entry_date is None
+
+
+@pytest.mark.parametrize("field", ["open", "high", "low", "close"])
+def test_observation_bar_outside_known_limits_cancels(
+    protocol_data: dict,
+    field: str,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    bars = {
+        "open": {"open": 11.01, "high": 11.2, "low": 9.5, "close": 10.6},
+        "high": {"open": 10, "high": 11.2, "low": 9.5, "close": 10.6},
+        "low": {"open": 10, "high": 10.8, "low": 8.99, "close": 10.6},
+        "close": {"open": 10, "high": 11.1, "low": 9.5, "close": 11.01},
+    }
+    sample = _sample(
+        sessions=5,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
+            (1, "AAA"): bars[field],
+        },
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.reason == "entry_rule_invalid_bar"
+    assert order.created_on == sample.calendar[1]
+    assert order.scheduled_for is None
+    assert result.fills == ()
+    assert result.trades[0].entry_date is None
+
+
+def test_signal_day_bar_outside_known_limits_cancels_before_wait(
+    protocol_data: dict,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=5,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 11.2, "low": 9.5, "close": 11.01},
+        },
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.reason == "entry_rule_invalid_bar"
+    assert order.created_on == sample.calendar[0]
+    assert order.scheduled_for is None
+    assert result.fills == ()
+
+
+@pytest.mark.parametrize(
+    "state_change",
+    [
+        {"limit_rule": "unknown", "limit_up": None, "limit_down": None},
+        {"limit_up": None},
+        {"limit_down": None},
+        {"limit_up": None, "limit_down": None},
+    ],
+)
+def test_observation_state_without_verified_limits_cancels(
+    protocol_data: dict,
+    state_change: dict,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=5,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
+            (1, "AAA"): {"open": 10.1, "high": 10.8, "low": 10, "close": 10.6},
+        },
+        state_changes={(1, "AAA"): state_change},
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.reason == "entry_rule_invalid_state"
+    assert order.created_on == sample.calendar[1]
+    assert order.scheduled_for is None
+    assert result.fills == ()
+    assert result.trades[0].entry_date is None
+
+
+def test_signal_day_unknown_limit_rule_cancels_before_wait(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=5,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
+        },
+        state_changes={
+            (0, "AAA"): {"limit_rule": "unknown", "limit_up": None, "limit_down": None},
+        },
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.reason == "entry_rule_invalid_state"
+    assert order.created_on == sample.calendar[0]
+    assert order.scheduled_for is None
+    assert result.fills == ()
+
+
+def test_close_at_legal_limit_up_is_valid_observation(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=5,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
+            (1, "AAA"): {"open": 10.8, "high": 11, "low": 10.5, "close": 11},
+        },
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.created_on == sample.calendar[1]
+    assert order.scheduled_for == sample.calendar[2]
+    assert result.trades[0].entry_date == sample.calendar[2]
+    assert not order.reason.startswith("entry_rule_")
+
+
+def test_unbounded_no_limit_state_is_valid_for_observation(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.portfolio import run_portfolio
+    from sequoia_x.research.protocol import DateWindow
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=4,
+        changes={
+            (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
+            (1, "AAA"): {"open": 10.1, "high": 10.8, "low": 10, "close": 10.6},
+        },
+        state_changes={
+            (0, "AAA"): {"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
+            (1, "AAA"): {"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
+        },
+    )
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+
+    result = run_portfolio(
+        sample,
+        _frozen(
+            protocol_data,
+            sample,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+        ),
+        execution,
+        selection,
+        signals=(Signal(symbol="AAA", signal_date=sample.calendar[0]),),
+        entry_rule=rule,
+        window=DateWindow(start=sample.calendar[0], end=sample.calendar[1]),
+    )
+
+    order = next(order for order in result.orders if order.side == "buy")
+    assert order.status == "pending"
+    assert order.created_on == sample.calendar[1]
+    assert order.scheduled_for == sample.calendar[2]
+    assert order.requested_quantity > 0
+    assert result.fills == ()
+    assert not order.reason.startswith("entry_rule_")
 
 
 def test_replay_window_cutoff_is_distinct_from_no_trigger(protocol_data: dict) -> None:

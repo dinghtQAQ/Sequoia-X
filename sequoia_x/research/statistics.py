@@ -327,6 +327,7 @@ def implementation_fingerprint() -> str:
         "replay.py",
         "portfolio.py",
         "entry_allocation.py",
+        "entry_rules.py",
         "flag.py",
         "statistics.py",
         "protocol.py",

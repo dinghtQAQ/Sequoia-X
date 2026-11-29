@@ -10,7 +10,14 @@ from typing import Any, Literal
 
 from pydantic import model_validator
 
-from .dataset import CorporateAction, DailyBar, DatasetSnapshot, SecurityState
+from .dataset import (
+    CorporateAction,
+    DailyBar,
+    DatasetSnapshot,
+    SecurityState,
+    bar_prices_within_state_limits,
+    state_limit_problem,
+)
 from .protocol import FrozenModel
 
 ENTRY_RULE_MISSING_BAR = "entry_rule_missing_bar"
@@ -111,10 +118,10 @@ class EntryRuleObserver:
         if calendar_index is None:
             raise ValueError("信号日不在数据交易日历中")
         anchor_bar = self.bars.get((symbol, signal_date))
-        anchor_reason = self._bar_reason(anchor_bar, signal_date)
+        anchor_state = self.states.get((symbol, signal_date))
+        anchor_reason = self._bar_reason(anchor_bar, signal_date, anchor_state)
         if anchor_reason:
             return EntryRuleObservation("cancelled", anchor_reason, signal_date)
-        anchor_state = self.states.get((symbol, signal_date))
         anchor_state_reason = self._state_reason(anchor_state, signal_date)
         if anchor_state_reason:
             return EntryRuleObservation("cancelled", anchor_state_reason, signal_date)
@@ -128,10 +135,10 @@ class EntryRuleObserver:
             if session > through:
                 return EntryRuleObservation("cutoff", ENTRY_RULE_REPLAY_CUTOFF, last_observed)
             bar = self.bars.get((symbol, session))
-            reason = self._bar_reason(bar, session)
+            state = self.states.get((symbol, session))
+            reason = self._bar_reason(bar, session, state)
             if reason:
                 return EntryRuleObservation("cancelled", reason, session)
-            state = self.states.get((symbol, session))
             reason = self._state_reason(state, session)
             if reason:
                 return EntryRuleObservation("cancelled", reason, session)
@@ -157,7 +164,11 @@ class EntryRuleObserver:
         return EntryRuleObservation("cancelled", ENTRY_RULE_NO_TRIGGER, last_observed)
 
     @staticmethod
-    def _bar_reason(bar: DailyBar | None, session: date) -> str | None:
+    def _bar_reason(
+        bar: DailyBar | None,
+        session: date,
+        state: SecurityState | None,
+    ) -> str | None:
         if bar is None:
             return ENTRY_RULE_MISSING_BAR
         if bar.available_on > session:
@@ -175,6 +186,13 @@ class EntryRuleObserver:
             or not (bar.low <= bar.close <= bar.high)
         ):
             return ENTRY_RULE_INVALID_BAR
+        if (
+            state is not None
+            and state.available_on <= session
+            and state_limit_problem(state) is None
+            and not bar_prices_within_state_limits(bar, state)
+        ):
+            return ENTRY_RULE_INVALID_BAR
         return None
 
     @staticmethod
@@ -183,7 +201,11 @@ class EntryRuleObserver:
             return ENTRY_RULE_MISSING_STATE
         if state.available_on > session:
             return ENTRY_RULE_LATE_STATE
-        if not state.listed or state.suspended:
+        if (
+            not state.listed
+            or state.suspended
+            or state_limit_problem(state) is not None
+        ):
             return ENTRY_RULE_INVALID_STATE
         return None
 
