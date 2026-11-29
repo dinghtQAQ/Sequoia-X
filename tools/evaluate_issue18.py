@@ -16,8 +16,9 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Any
 
-from sequoia_x.research.dataset import DailyBar, DatasetSnapshot
 from sequoia_x.research.entry_rules import EntryRule
+
+from sequoia_x.research.dataset import DatasetSnapshot
 from sequoia_x.research.portfolio import (
     PortfolioOrder,
     PortfolioPolicy,
@@ -25,13 +26,12 @@ from sequoia_x.research.portfolio import (
     run_portfolio,
 )
 from sequoia_x.research.protocol import DateWindow, FrozenProtocol, ResearchProtocol
-from sequoia_x.research.replay import ExecutionPolicy, Signal
+from sequoia_x.research.replay import ExecutionPolicy
 from sequoia_x.research.statistics import ResamplingPlan, summarize_dependence
 from tools.evaluate_issue15 import closed_trades, load_snapshot, progress, ref, verify_ref, write
 from tools.evaluate_issue17 import (
     BASELINE_DIR,
     SOURCE_DIR,
-    SourceArchive,
     SourceCase,
     read_source_archive,
     read_verified_source,
@@ -496,11 +496,12 @@ def _entry_events(account: PortfolioResult) -> dict:
             "A signal resolved without a triggered order; waiting reserves no cash or position."
         ),
         "cutoff_definition": (
-            "A cutoff-unresolved record is not an attempted submission: observation ended before "
-            "a qualifying close or the trigger had no next-session auction inside the replay. A "
-            "pending actual order is an ordinary BUY whose status is pending at cutoff, including "
-            "scheduled_for=None when the last close triggered. Scheduled allocation/max-position "
-            "rejects are not pending requests."
+            "A cutoff-unresolved record is not an attempted submission: the replay ended before "
+            "the observation window elapsed, with no qualifying close observed, so the observation "
+            "is incomplete. A pending "
+            "actual order has a confirmed trigger but no executable next-session opening auction "
+            "before the replay cutoff, including scheduled_for=None when the last close triggered. "
+            "Scheduled allocation/max-position rejects are not pending requests."
         ),
     }
 
