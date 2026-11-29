@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "study_id": "issue18-entry-rules-v1",
+  "evidence_kind": "exploratory_historical_simulation",
+  "baseline_id": "B0-20261115-v1",
+  "baseline_sha256": "fc5820187d313ffeb8b3a8fa0055f90379449a35f90e9e557aac66e7b713ff2a",
+  "source_seal_sha256": "75f23df1b98ae9d969b13fd845b4417980bcc97efc9cad0be79d4b4fddbdba28",
+  "window": {
+    "start": "2025-01-01",
+    "end": "2026-11-06"
+  },
+  "expected_sessions": 446,
+  "first_session": "2025-01-02",
+  "last_session": "2026-11-06",
+  "warmup": "2024-01-02 through 2024-12-31 is used only to warm up the original MA and flag signal rules. The evaluation window has already been observed and is not independent confirmation.",
+  "strategies": [
+    "ma",
+    "flag"
+  ],
+  "cash_models": [
+    "min",
+    "max"
+  ],
+  "baseline_selection": "symbol_order",
+  "daily_entry_slots": 5,
+  "selection_repeats": 1,
+  "selection_seed": 20261114,
+  "account_terms": {
+    "initial_capital_cny": 100000,
+    "daily_new_entry_slots": 5,
+    "maximum_holdings": 5,
+    "maximum_position_fraction": 0.2,
+    "holding_sessions_from_actual_entry": 60,
+    "lot_size_shares": 100,
+    "commission_rate": 0.0003,
+    "minimum_commission_cny": 5,
+    "sell_stamp_tax_rate": 0.0005,
+    "transfer_fee_rate": 0.00001,
+    "slippage_bps": 10,
+    "maximum_volume_participation": 0.01
+  },
+  "baseline_description": "B0-20261115-v1 is a descriptive sealed reference. It is not an approved full-account comparator, and this study cannot establish formal adoption.",
+  "entry_candidates": [
+    {
+      "kind": "breakout_close",
+      "wait_sessions": 3,
+      "pullback_bps": null
+    },
+    {
+      "kind": "pullback_close",
+      "wait_sessions": 3,
+      "pullback_bps": 200
+    }
+  ],
+  "cost_scenarios": [
+    {
+      "id": "original",
+      "commission_rate_multiplier": 1,
+      "min_commission_multiplier": 1,
+      "stamp_tax_rate_multiplier": 1,
+      "transfer_fee_rate_multiplier": 1,
+      "slippage_multiplier": 1,
+      "max_volume_participation_multiplier": 1
+    },
+    {
+      "id": "2x",
+      "commission_rate_multiplier": 2,
+      "min_commission_multiplier": 2,
+      "stamp_tax_rate_multiplier": 2,
+      "transfer_fee_rate_multiplier": 2,
+      "slippage_multiplier": 2,
+      "max_volume_participation_multiplier": 1
+    }
+  ],
+  "version_formula": "<source_strategy_version>+issue18-<cash_model>-<cost_id>-<kind>; the 2x neutral baseline uses <source_strategy_version>+issue18-<cash_model>-2x-neutral; the original neutral baseline keeps the exact sealed source version",
+  "entry_rule_protocol": {
+    "anchor": "D raw signal close",
+    "observation_window": "The first qualifying close among the next 3 full-market sessions; a later non-qualifying close does not extend the window.",
+    "breakout_close": "Strictly above D raw high.",
+    "pullback_close": "At or below 98% of D raw close (200 bps below the anchor close).",
+    "as_of_evidence": "Only raw daily bars and exchange state actually available by each observed close may be used. Future announcements are forbidden.",
+    "order": "Only the next full-market session opening auction, using the same verified exchange, up-limit DAY order, lot, fill, cost and capacity logic. No retry and no intraday order.",
+    "cancel": "Cancel on the first missing, late or invalid bar/state, a known ex-date after the anchor through observation, or no qualifying close after 3 closes. A replay cutoff during observation means the observation is incomplete and the signal is canceled for this run. If an order was already triggered but its next-session auction falls beyond the replay cutoff, it remains unexecuted and pending at the cutoff.",
+    "waiting": "Waiting reserves no cash, position or entry slot and is not an order.",
+    "trigger": "The trigger close uses the same selection policy and allocator as the control. The signal identity and sequence stay unchanged; the existing repeat policy still applies to held and pending orders.",
+    "ledger": "One BUY record per signal. No-order records have zero requested, submitted, filled and attempt counts, scheduled_for null, and entry_rule_ reasons. A normal buy record is created on the trigger close and carries the usual allocation and quote reasons.",
+    "exit": "Exits are unchanged: 60 sessions from the actual entry."
+  },
+  "dependence_method": "moving_block_signal_date_v1",
+  "multiplicity_method": "bonferroni_family_metrics_v1",
+  "resampling": {
+    "block_sessions": 90,
+    "resamples": 20000,
+    "seed": 20261130
+  },
+  "confidence_level": 0.95,
+  "family_size": 16,
+  "comparison_count": 16,
+  "account_count": 24,
+  "thresholds": {
+    "minimum_annualized_net_return_delta_lower": 0.02,
+    "minimum_net_win_rate_lower": 0.5,
+    "minimum_net_win_rate_delta_lower": 0,
+    "maximum_drawdown": 0.2,
+    "maximum_open_exposure": 1,
+    "minimum_joint_power": 0.8
+  },
+  "cost_pressure_requirement": "For every strategy and cash model, candidate net return must exceed its matched neutral baseline under both original and 2x costs.",
+  "joint_power_status": "Not estimable for formal confirmation: B0 is descriptive, the history was already used, and there is no approved full-account comparator. No achieved joint power is manufactured.",
+  "confirmation_status": "Exploratory and impossible to treat as formal confirmation without an independent untouched sample, an approved full-account comparator, and eligible data, execution and inference.",
+  "known_dataset_gaps": [
+    "603826/2026-07-14 has a Baostock stock-plus-cash event that the frozen adapter does not support; affected flag full-window exact economic returns remain unverified.",
+    "The retrospective fixed 1,700-security cached SSE_MAIN universe is not a verified survivorship-free historical full-market universe.",
+    "The 2024 warmup and 2025-01-01 through 2026-11-06 evaluation history have already been observed; no independent final confirmation is asserted.",
+    "Daily bars do not prove intraday queue position or fillability; the 1% volume participation is a conservative simulation upper bound.",
+    "Historical market-cap and industry classifications with reliable as-of dates are missing, so attribution to size or industry is not supported.",
+    "Closed-lot win rate and expectancy omit still-open positions, while portfolio return and NAV include their marked value."
+  ],
+  "diagnostics": "Report both cash models, both original signal families, both cost scenarios and both entry candidates against their matched neutral baselines. Include corrected intervals, win/expectancy/risk/cost/coverage changes, event and cancellation reasons, trigger and fill latency, matched/unmatched/missed fills, fill rates per signal and per submitted buy order, reference-close-relative matched fill price deviation, cash and zero-exposure diagnostics, reservations, complete cash outcomes and all known dataset gaps.",
+  "adoption_recorded": false,
+  "conclusion": "evidence insufficient"
+}
