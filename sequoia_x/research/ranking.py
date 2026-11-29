@@ -31,7 +31,7 @@ _SORT_DIRECTIONS: dict[RankingRule, int] = {
 
 
 def _known_number(value: float | None, *, positive: bool = False) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not isinstance(value, int | float) or isinstance(value, bool):
         return None
     number = float(value)
     if not isfinite(number) or (positive and number <= 0):
@@ -44,7 +44,12 @@ def ranking_features(
     signals: tuple[Signal, ...],
 ) -> dict[str, dict[str, float | None]]:
     """按信号当日可知的原始交易行情计算三条登记规则。"""
-    wanted = {(signal.symbol, signal.signal_date) for signal in signals}
+    cutoff = min(snapshot.manifest.end, snapshot.manifest.as_of)
+    wanted = {
+        (signal.symbol, signal.signal_date)
+        for signal in signals
+        if signal.signal_date <= cutoff
+    }
     bars = {}
     for bar in snapshot.bars:
         key = (bar.symbol, bar.date)
