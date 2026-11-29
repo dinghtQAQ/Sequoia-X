@@ -10,6 +10,7 @@ import pandas as pd
 from pydantic import Field, model_validator
 
 from .dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
+from .entry_rules import EntryRule
 from .protocol import FrozenModel, FrozenProtocol
 
 Side = Literal["buy", "sell"]
@@ -57,12 +58,22 @@ class ExecutionPolicy(FrozenModel):
         return sha256(self.model_dump_json().encode()).hexdigest()
 
 
-def validate_execution_policy(frozen: FrozenProtocol, policy: ExecutionPolicy) -> None:
+def validate_execution_policy(
+    frozen: FrozenProtocol,
+    policy: ExecutionPolicy,
+    *,
+    entry_rule: EntryRule | None = None,
+) -> None:
     """数值模型必须先由协议精确引用；不解释自然语言成本。"""
     if f"execution_policy:{policy.policy_id}" not in frozen.protocol.trading.fees:
         raise ValueError("冻结协议未精确绑定 execution_policy 指纹；请先登记数值执行模型再冻结")
-    if frozen.protocol.trading.entry_order_time != "next_session_open_limit":
-        raise ValueError("冻结协议订单时点必须为 next_session_open_limit；旧市价协议须新建版本")
+    expected = (
+        "next_session_open_limit" if entry_rule is None else entry_rule.entry_order_time
+    )
+    if frozen.protocol.trading.entry_order_time != expected:
+        raise ValueError(
+            "冻结协议订单时点与当前入场规则不符；须新建并冻结精确绑定版本"
+        )
 
 
 class FillAttempt(FrozenModel):

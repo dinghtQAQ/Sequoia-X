@@ -12,9 +12,10 @@ from typing import Literal
 
 from pydantic import Field
 
-from .dataset import DatasetSnapshot, audit_dataset
+from .dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
 from .entry_allocation import EntryRequest, prepare_entry_submissions, reserve_close_entries
 from .entry_allocation import cash_amount as _amount
+from .entry_rules import EntryRule, EntryRuleObservation, EntryRuleObserver
 from .protocol import DateWindow, FrozenModel, FrozenProtocol
 from .replay import (
     DividendReceivable,
@@ -219,10 +220,11 @@ def run_portfolio(
     signals: tuple[Signal, ...] | None = None,
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
+    entry_rule: EntryRule | None = None,
 ) -> PortfolioResult:
     """重放公开信号；默认使用恢复版 MA，所有金额为元、数量为股。"""
     protocol = frozen_protocol.protocol
-    validate_execution_policy(frozen_protocol, execution_policy)
+    validate_execution_policy(frozen_protocol, execution_policy, entry_rule=entry_rule)
     if f"selection_policy:{selection_policy.policy_id}" not in protocol.trading.capacity.split():
         raise ValueError("中性选择政策未通过 selection_policy 标识绑定冻结协议")
     if protocol.data_snapshot_id != snapshot.snapshot_id:
@@ -256,6 +258,7 @@ def run_portfolio(
         calendar,
         signals,
         reference,
+        entry_rule,
     ).run()
 
 
@@ -329,6 +332,7 @@ class _SharedAccount:
         calendar: tuple[date, ...],
         signals: tuple[Signal, ...],
         benchmark: tuple[BenchmarkDay, ...],
+        entry_rule: EntryRule | None,
     ) -> None:
         self.snapshot, self.frozen, self.execution, self.selection = (
             snapshot,
@@ -338,6 +342,30 @@ class _SharedAccount:
         )
         self.window, self.calendar, self.signals = window, calendar, signals
         self.benchmark = benchmark
+        self.entry_rule = entry_rule
+        self.entry_cancellations: dict[date, list[tuple[Signal, str]]] = {}
+        self.entry_triggers: dict[date, list[tuple[Signal, EntryRuleObservation]]] = {}
+        self.bars = {(bar.symbol, bar.date): bar for bar in snapshot.bars}
+        if entry_rule is not None:
+            states = {(state.symbol, state.effective_date): state for state in snapshot.states}
+            observer = EntryRuleObserver(snapshot, bars=self.bars, states=states)
+            for signal in signals:
+                observation = observer.observe(
+                    entry_rule,
+                    symbol=signal.symbol,
+                    signal_date=signal.signal_date,
+                    through=window.end,
+                )
+                if observation.status == "triggered":
+                    assert observation.trigger_date is not None
+                    self.entry_triggers.setdefault(observation.trigger_date, []).append(
+                        (signal, observation)
+                    )
+                else:
+                    assert observation.reason is not None
+                    self.entry_cancellations.setdefault(observation.resolved_on, []).append(
+                        (signal, observation.reason)
+                    )
         self.cash = _amount(frozen.protocol.trading.initial_capital)
         self.lots = {signal.signal_id: _Lot(signal) for signal in signals}
         self.orders: list[PortfolioOrder] = []
@@ -345,7 +373,6 @@ class _SharedAccount:
         self.daily: list[DailyAccount] = []
         self.action_events: list[PortfolioCorporateAction] = []
         self.execution_reasons: list[str] = []
-        self.bars = {(bar.symbol, bar.date): bar for bar in snapshot.bars}
         self.reasons = list(audit_dataset(snapshot).reasons)
         if not benchmark:
             self.reasons.append("缺少同日历协议基准序列；基准收益不可估计")
@@ -677,11 +704,16 @@ class _SharedAccount:
             )
         return tuple(positions), tuple(flags)
 
-    def _issue_orders(self, session: date, nav: Decimal) -> None:
-        candidates = self.selection.ordered_signals(
-            (signal for signal in self.signals if signal.signal_date == session),
-            session,
-        )
+    def _append_entry_orders(
+        self,
+        candidates: Iterable[Signal],
+        session: date,
+        nav: Decimal,
+        *,
+        bars: Mapping[str, DailyBar | None],
+        states: Mapping[str, SecurityState | None],
+    ) -> None:
+        candidates = tuple(candidates)
         if not candidates:
             return
         symbols = {signal.symbol for signal in candidates}
@@ -698,8 +730,8 @@ class _SharedAccount:
                 for order in self.orders
                 if order.side == "buy" and order.status == "pending"
             },
-            bars={symbol: self._bar(symbol, session) for symbol in symbols},
-            states={symbol: self.snapshot.state_at(symbol, session) for symbol in symbols},
+            bars={symbol: bars.get(symbol) for symbol in symbols},
+            states={symbol: states.get(symbol) for symbol in symbols},
         )
         next_session = next((day for day in self.snapshot.calendar if day > session), None)
         for signal in candidates:
@@ -725,6 +757,67 @@ class _SharedAccount:
                     attempt_count=0,
                 )
             )
+
+    def _append_no_entry_order(self, signal: Signal, session: date, reason: str) -> None:
+        lot = self.lots[signal.signal_id]
+        self.orders.append(
+            PortfolioOrder(
+                order_id="buy:" + signal.signal_id,
+                trade_id=lot.trade_id,
+                signal_id=signal.signal_id,
+                episode_id=signal.episode_id,
+                symbol=signal.symbol,
+                side="buy",
+                created_on=session,
+                scheduled_for=None,
+                requested_quantity=0,
+                filled_quantity=0,
+                frozen_cash=0,
+                status="rejected",
+                reason=reason,
+                attempt_count=0,
+            )
+        )
+
+    def _issue_rule_orders(self, session: date, nav: Decimal) -> None:
+        for signal, reason in self.entry_cancellations.get(session, ()):
+            self._append_no_entry_order(signal, session, reason)
+        triggered = self.entry_triggers.get(session)
+        if not triggered:
+            return
+        candidates = [signal for signal, _ in triggered]
+        self._append_entry_orders(
+            self.selection.ordered_signals(candidates, session),
+            session,
+            nav,
+            bars={
+                signal.symbol: observation.trigger_bar
+                for signal, observation in triggered
+            },
+            states={
+                signal.symbol: observation.trigger_state
+                for signal, observation in triggered
+            },
+        )
+
+    def _issue_orders(self, session: date, nav: Decimal) -> None:
+        if self.entry_rule is not None:
+            self._issue_rule_orders(session, nav)
+            return
+        candidates = self.selection.ordered_signals(
+            (signal for signal in self.signals if signal.signal_date == session),
+            session,
+        )
+        if not candidates:
+            return
+        symbols = {signal.symbol for signal in candidates}
+        self._append_entry_orders(
+            candidates,
+            session,
+            nav,
+            bars={symbol: self._bar(symbol, session) for symbol in symbols},
+            states={symbol: self.snapshot.state_at(symbol, session) for symbol in symbols},
+        )
 
     def _unexitable_value(self, session: date, fee_cash: Decimal) -> Decimal:
         """Preview remaining exposure at this session's auction; never place orders."""
