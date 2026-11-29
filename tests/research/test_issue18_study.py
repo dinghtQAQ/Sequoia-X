@@ -6,9 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from sequoia_x.research.dataset import DailyBar, DatasetManifest, DatasetSnapshot
 from sequoia_x.research.entry_rules import EntryRule
+
+import tools.evaluate_issue18 as tool
+from sequoia_x.research.dataset import DailyBar, DatasetManifest, DatasetSnapshot
 from sequoia_x.research.portfolio import (
     BenchmarkDay,
     DailyAccount,
@@ -20,12 +21,9 @@ from sequoia_x.research.portfolio import (
     PortfolioResult,
     PortfolioTrade,
 )
-from sequoia_x.research.protocol import DateWindow, FrozenProtocol, ResearchProtocol
+from sequoia_x.research.protocol import DateWindow, FrozenProtocol
 from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule, Signal
 from tools.evaluate_issue17 import SourceCase
-
-import tools.evaluate_issue18 as tool
-
 
 ROOT = Path(__file__).resolve().parents[2]
 
