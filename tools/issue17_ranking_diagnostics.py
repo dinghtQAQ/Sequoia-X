@@ -159,13 +159,17 @@ def _mean(values: list[float]) -> float | None:
 
 
 def _stats(trades: list[PortfolioTrade]) -> dict:
+    returns = []
+    pnls = []
+    for trade in trades:
+        assert trade.net_return is not None and trade.net_pnl is not None
+        returns.append(float(trade.net_return))
+        pnls.append(float(trade.net_pnl))
     return {
         "closed_trades": len(trades),
         "average_denominator": len(trades),
-        "average_net_return_after_costs": _mean(
-            [float(trade.net_return) for trade in trades]
-        ),
-        "average_net_pnl_after_costs": _mean([float(trade.net_pnl) for trade in trades]),
+        "average_net_return_after_costs": _mean(returns),
+        "average_net_pnl_after_costs": _mean(pnls),
         "example_trade_ids": [trade.trade_id for trade in trades[:2]],
     }
 
@@ -230,9 +234,11 @@ def _correlation(
         if scores.nunique() < 2:
             missing["constant_rank"] += 1
             continue
-        estimate = _spearman(
-            transformed, [float(trade.net_return) for trade, _ in scored]
-        )
+        returns = []
+        for trade, _ in scored:
+            assert trade.net_return is not None
+            returns.append(float(trade.net_return))
+        estimate = _spearman(transformed, returns)
         if estimate is None:
             missing["constant_return"] += 1
             continue
