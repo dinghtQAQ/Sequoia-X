@@ -422,6 +422,58 @@ def test_build_ranking_policy_ranks_each_registered_rule_with_baseline_fallback(
         build_ranking_policy(neutral, signals, features, "unknown")
 
 
+def test_flag_shortlist_rules_rank_by_their_registered_signal_day_scores() -> None:
+    from sequoia_x.research.portfolio import PortfolioPolicy
+    from sequoia_x.research.ranking import build_ranking_policy, ranking_features
+
+    session = date(2024, 1, 2)
+    signals = (
+        Signal(
+            symbol="AAA",
+            signal_date=session,
+            strategy="flag",
+            features={"consolidation_ratio": 1.2},
+        ),
+        Signal(
+            symbol="BBB",
+            signal_date=session,
+            strategy="flag",
+            features={"consolidation_ratio": 1.05},
+        ),
+        Signal(
+            symbol="CCC",
+            signal_date=session,
+            strategy="flag",
+            features={"consolidation_ratio": 1.1},
+        ),
+        Signal(
+            symbol="DDD",
+            signal_date=session,
+            strategy="flag",
+            features={"consolidation_ratio": 1.01},
+        ),
+    )
+    sample = _snapshot(
+        (
+            _bar("AAA", session, open_price=10, high=14, low=9, close=13),
+            _bar("BBB", session, open_price=10, high=12, low=10, close=10),
+            _bar("CCC", session, open_price=10, high=11, low=11, close=12),
+        )
+    )
+    neutral = PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
+    features = ranking_features(sample, signals)
+    expected = {
+        "intraday_strength_desc": ("AAA", "CCC", "BBB", "DDD"),
+        "intraday_range_asc": ("CCC", "BBB", "AAA", "DDD"),
+        "flag_consolidation_10d_asc": ("BBB", "CCC", "AAA", "DDD"),
+    }
+
+    for rule, symbols in expected.items():
+        policy = build_ranking_policy(neutral, signals, features, rule)
+        ordered = policy.ordered_signals(signals, session)
+        assert tuple(signal.symbol for signal in ordered) == symbols
+
+
 def test_ranking_policy_uses_neutral_order_for_ties_and_missing_scores() -> None:
     from sequoia_x.research.portfolio import PortfolioPolicy
     from sequoia_x.research.ranking import RANKING_RULES, build_ranking_policy
