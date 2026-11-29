@@ -95,6 +95,8 @@ python -m tools.evaluate_issue17 \
 
 新入口在两种分红口径下各跑三条 flag 排序，并为每种分红口径跑一个无打分对照。合计 6 组比较、8 份账户。
 
+成交额排序与 MA 相对放量排序的历史结果分别见首轮报告和本文前面的回放记录。 [首轮报告](research-issue17-ranking-decision.md)
+
 ```sh
 python -m tools.evaluate_issue17 \
   --study flag-shortlist \
