@@ -160,6 +160,43 @@ def test_ranking_features_reject_non_finite_values_without_dropping_candidates()
     }
 
 
+def test_ranking_features_exclude_bars_after_snapshot_end_or_as_of() -> None:
+    from sequoia_x.research.ranking import ranking_features
+
+    start = date(2024, 1, 2)
+    end = start
+    as_of = start + timedelta(days=1)
+    after_as_of = as_of + timedelta(days=1)
+    signals = (
+        Signal(symbol="AAA", signal_date=start),
+        Signal(symbol="AAA", signal_date=as_of),
+        Signal(symbol="AAA", signal_date=after_as_of),
+    )
+    sample = _snapshot(
+        (
+            _bar("AAA", start),
+            _bar("AAA", as_of),
+            _bar("AAA", after_as_of),
+        )
+    )
+    sample = sample.model_copy(
+        update={
+            "manifest": sample.manifest.model_copy(
+                update={"start": start, "end": end, "as_of": as_of}
+            )
+        }
+    )
+
+    values = ranking_features(sample, signals)
+
+    assert values[signals[0].signal_id]["turnover_desc"] == 1100
+    assert all(
+        value is None
+        for signal in signals[1:]
+        for value in values[signal.signal_id].values()
+    )
+
+
 def test_build_ranking_policy_ranks_each_registered_rule_with_baseline_fallback() -> None:
     from pydantic import ValidationError
 
