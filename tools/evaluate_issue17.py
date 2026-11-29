@@ -6,13 +6,17 @@ import argparse
 import gc
 import hashlib
 import json
+import platform
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from inspect import getfile
-from math import prod
+from math import isfinite, prod
 from pathlib import Path
+from statistics import NormalDist
 
 from sequoia_x.research.dataset import DatasetSnapshot
 from sequoia_x.research.portfolio import PortfolioPolicy, PortfolioResult, run_portfolio
@@ -30,10 +34,18 @@ SOURCE_DIR = Path("b0-live-20261115")
 PHASE = SOURCE_DIR / "historical-validation"
 HISTORICAL_RUN = PHASE / "full1700-v3"
 DECISION = "evidence insufficient"
+COMPARATOR_REASON = "B0 is a descriptive reference; there is no approved full-account comparator."
 POWER_REASON = (
     "Credible joint power is unavailable because this history was used and "
     "there is no approved full-account comparator."
 )
+EXPLORATORY_ELIGIBILITY = {
+    "independent_confirmation": False,
+    "confirmation_eligible": False,
+    "approved_comparator": False,
+    "reason": COMPARATOR_REASON,
+}
+
 
 @dataclass(frozen=True)
 class SourceCase:
@@ -62,6 +74,15 @@ def verify_plan_input(path: Path, expected_sha256: str) -> tuple[bytes, dict]:
     if sha256 != expected_sha256:
         raise ValueError(f"Frozen input SHA256 mismatch: {path}")
     return content, {"path": str(path.resolve()), "bytes": len(content), "sha256": sha256}
+
+
+def read_verified_source(expected: dict) -> bytes:
+    """Read and check the exact bytes that a report, protocol or account parser will use."""
+    path = Path(expected["path"])
+    content, actual = verify_plan_input(path, expected["sha256"])
+    if actual["bytes"] != expected["bytes"]:
+        raise ValueError(f"Frozen input size mismatch: {path}")
+    return content
 
 
 def _research_path(root: Path, relative: Path) -> Path:
@@ -113,7 +134,7 @@ def read_source_archive(research_root: Path, plan: dict) -> SourceArchive:
             (source,) = [item for item in member["cash_models"] if item["cash_model"] == cash_model]
             case_path = model_path / f"{strategy}-baseline"
             report_ref = _sealed_file(root, seal, case_path / "report.json", source["report"])
-            report = json.loads(Path(report_ref["path"]).read_bytes())
+            report = json.loads(read_verified_source(report_ref))
             if (
                 source["window"] != plan["window"]
                 or report["window"] != plan["window"]
@@ -128,7 +149,7 @@ def read_source_archive(research_root: Path, plan: dict) -> SourceArchive:
             protocol_ref = _sealed_file(
                 root, seal, case_path / "protocol.json", report["frozen_protocol"]
             )
-            protocol = FrozenProtocol.model_validate_json(Path(protocol_ref["path"]).read_bytes())
+            protocol = FrozenProtocol.model_validate_json(read_verified_source(protocol_ref))
             execution = ExecutionPolicy.model_validate(report["execution_policy"])
             neutral = PortfolioPolicy.model_validate(report["selection_policy"])
             if (
@@ -179,7 +200,9 @@ def bind_candidate_protocol(
     neutral: PortfolioPolicy,
     ranked: PortfolioPolicy,
     rule: str,
-    study_id: str,
+    cash_model: str,
+    plan: dict,
+    family_members: tuple[str, ...],
 ) -> FrozenProtocol:
     """Bind a ranked policy to a local, content-addressed exploratory protocol."""
     if any(
@@ -195,11 +218,41 @@ def bind_candidate_protocol(
     if re.findall(token, capacity) != [f"selection_policy:{neutral.policy_id}"]:
         raise ValueError("Source protocol must bind exactly one control selection policy")
     payload["trading"]["capacity"] = re.sub(token, f"selection_policy:{ranked.policy_id}", capacity)
+    strategy_version = _candidate_version(original.protocol.strategy_version, cash_model, rule)
+    if (
+        len(family_members) != plan["family_size"]
+        or len(set(family_members)) != len(family_members)
+        or strategy_version not in family_members
+    ):
+        raise ValueError("Candidate version is not in a complete frozen comparison family")
+    thresholds = plan["thresholds"]
     payload.update(
-        study_id=study_id,
+        study_id=plan["study_id"],
         hypothesis=f"Exploratory candidate ordering by {rule} on previously used history",
-        strategy_version=f"{original.protocol.strategy_version}+issue17-{rule}",
+        strategy_version=strategy_version,
         comparison_version=original.protocol.strategy_version,
+        comparison_role="approved_strategy",
+        final_test_status="unknown",
+        statistics={
+            "confidence_level": plan["confidence_level"],
+            "power_target": thresholds["minimum_joint_power"],
+            "dependence_method": plan["dependence_method"],
+            "multiplicity_method": plan["multiplicity_method"],
+            "family_id": plan["study_id"],
+            "family_members": family_members,
+            "review_schedule": "One exploratory report for the frozen comparison matrix.",
+            "test_set_rule": "single_final_use",
+        },
+        acceptance={
+            "primary_return": "annualized_net_return",
+            "minimum_return_delta": thresholds["minimum_annualized_net_return_delta_lower"],
+            "minimum_win_rate": thresholds["minimum_net_win_rate_lower"],
+            "minimum_win_rate_delta": thresholds["minimum_net_win_rate_delta_lower"],
+            "max_drawdown": thresholds["maximum_drawdown"],
+            "max_open_exposure": thresholds["maximum_open_exposure"],
+            "claim": "return_improvement",
+            "joint_rule": "all_requirements_must_pass",
+        },
     )
     protocol = ResearchProtocol.model_validate(payload)
     content = {
@@ -215,6 +268,10 @@ def bind_candidate_protocol(
         frozen_at=datetime.now(timezone.utc),  # noqa: UP017 - Python 3.10
         protocol=protocol,
     )
+
+
+def _candidate_version(control_version: str, cash_model: str, rule: str) -> str:
+    return f"{control_version}+issue17-{cash_model}-{rule}"
 
 
 def _replay(
@@ -270,6 +327,7 @@ def _write_account(
         "selection_policy": selection.model_dump(mode="json"),
         "execution_policy": source.execution.model_dump(mode="json"),
         "evidence_kind": "exploratory_historical_simulation",
+        "eligibility": EXPLORATORY_ELIGIBILITY,
     }
     write(binding_path, binding)
     return {
@@ -360,12 +418,70 @@ def _threshold_checks(
     return result
 
 
+def estimate_planning_power(
+    dependence: DependenceSummary, protocol: ResearchProtocol, alternatives: dict
+) -> dict:
+    """Apply the research normal approximation to the observed block standard errors."""
+    gate = protocol.acceptance
+    tests = {
+        "annualized_return_delta": (
+            gate.minimum_return_delta, dependence.annualized_delta_standard_error,
+        ),
+        "net_win_rate": (gate.minimum_win_rate, dependence.win_rate_standard_error),
+        "net_win_rate_delta": (gate.minimum_win_rate_delta, dependence.win_delta_standard_error),
+    }
+    confidence = protocol.statistics.confidence_level
+    interval_count = dependence.familywise_interval_count
+    normal = NormalDist()
+    reasons = list(dependence.reasons)
+    critical = None
+    if confidence is None or interval_count < 1:
+        reasons.append("Missing confidence or familywise calibration for the power approximation.")
+    elif not dependence.reasons:
+        critical = normal.inv_cdf(1 - (1 - confidence) / (2 * interval_count))
+    metrics = {}
+    powers = []
+    for name, (threshold, standard_error) in tests.items():
+        alternative = alternatives[name]
+        power = None
+        if standard_error is None or standard_error <= 0 or not isfinite(standard_error):
+            reasons.append(f"{name}: no positive, finite block standard error.")
+        elif threshold is None or alternative <= threshold:
+            reasons.append(f"{name}: the frozen alternative must exceed the threshold.")
+        elif critical is not None:
+            # Same one-sided passing probability as statistics.assess_power.
+            power = 1 - normal.cdf(critical - (alternative - threshold) / standard_error)
+            powers.append(power)
+        metrics[name] = {
+            "alternative": alternative,
+            "threshold": threshold,
+            "standard_error": standard_error,
+            "estimated_power": power,
+        }
+    return {
+        "method": "normal_block_standard_error_v1",
+        "planning_only": True,
+        "familywise_interval_count": interval_count,
+        "minimum_joint_power": protocol.statistics.power_target,
+        "metrics": metrics,
+        "joint_bonferroni_lower": (
+            max(0.0, 1 - sum(1 - power for power in powers)) if len(powers) == len(tests) else None
+        ),
+        "reasons": reasons,
+        "limitation": (
+            "Approximation assumes weak stationarity and approximate block independence. "
+            "Those assumptions are unverified on this used history; the estimate is for planning."
+        ),
+    }
+
+
 def _comparison(
     calendar: tuple[date, ...],
     baseline: PortfolioResult,
     candidate: PortfolioResult,
     baseline_artifacts: dict,
     candidate_artifacts: dict,
+    candidate_protocol: ResearchProtocol,
     plan: dict,
 ) -> dict:
     dependence = summarize_dependence(
@@ -393,7 +509,7 @@ def _comparison(
     checks = _threshold_checks(dependence, candidate, plan["thresholds"])
     reasons = [
         "Historical data was already observed and used for diagnostics.",
-        "B0 is a descriptive reference; there is no approved full-account comparator.",
+        COMPARATOR_REASON,
         POWER_REASON,
         *dependence.reasons,
     ]
@@ -414,12 +530,14 @@ def _comparison(
         "adjusted_intervals": dependence.model_dump(mode="json"),
         "necessary_conditions": checks,
         "eligibility": {
-            "independent_confirmation": False,
-            "approved_comparator": False,
+            **EXPLORATORY_ELIGIBILITY,
             "historical_use": "known_historical_research_use",
         },
         "joint_power": None,
         "joint_power_reason": POWER_REASON,
+        "planning_power": estimate_planning_power(
+            dependence, candidate_protocol, plan["power_alternatives"]
+        ),
         "reasons": reasons,
         "conclusion": DECISION,
     }
@@ -435,15 +553,14 @@ def _run_case(
     inputs_ref: dict,
     plan: dict,
     rules: tuple[str, ...],
+    family_members: tuple[str, ...],
 ) -> list[dict]:
     from sequoia_x.research.ranking import build_ranking_policy, ranking_features
     from tools.issue17_ranking_diagnostics import ranking_diagnostics
 
     case_key = {"cash_model": cash_model, "strategy": strategy}
     case_path = out / cash_model / strategy
-    sealed = PortfolioResult.model_validate_json(
-        Path(source.references["account"]["path"]).read_bytes()
-    )
+    sealed = PortfolioResult.model_validate_json(read_verified_source(source.references["account"]))
     if sealed.window != DateWindow.model_validate(plan["window"]):
         raise ValueError(f"Wrong sealed account window for {case_path}")
     progress("control_replay_started", **case_key, signals=len(sealed.signals))
@@ -461,7 +578,7 @@ def _run_case(
         progress("ranking_replay_started", **case_key, rule=rule)
         ranked = build_ranking_policy(source.neutral, baseline.signals, features, rule)
         protocol = bind_candidate_protocol(
-            source.protocol, source.neutral, ranked, rule, plan["study_id"]
+            source.protocol, source.neutral, ranked, rule, cash_model, plan, family_members
         )
         candidate = _replay(snapshot, source, baseline, protocol, ranked)
         calendar = require_paired_accounts(baseline, candidate)
@@ -472,7 +589,8 @@ def _run_case(
             "ranking_account_written", **case_key, rule=rule, account=candidate_artifacts["account"]
         )
         row = _comparison(
-            calendar, baseline, candidate, baseline_artifacts, candidate_artifacts, plan
+            calendar, baseline, candidate, baseline_artifacts, candidate_artifacts,
+            protocol.protocol, plan,
         )
         row["baseline"]["b0_member_id"] = source.member_id
         row.update(
@@ -487,6 +605,25 @@ def _run_case(
         progress("comparison_completed", **case_key, rule=rule)
         del candidate
     return comparisons
+
+
+def runtime_environment(research_root: Path, out: Path) -> dict:
+    """Record the interpreter, normalized invocation and installed dependency versions."""
+    packages = {}
+    for name in ("ijson", "pandas", "pydantic"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
+    return {
+        "normalized_cli": [
+            sys.executable, "-m", "tools.evaluate_issue17",
+            "--research-root", str(research_root.resolve()), "--out", str(out.resolve()),
+        ],
+        "cwd": str(Path.cwd()),
+        "python_version": platform.python_version(),
+        "packages": packages,
+    }
 
 
 def evaluate(research_root: Path, out: Path) -> Path:
@@ -511,6 +648,16 @@ def evaluate(research_root: Path, out: Path) -> Path:
         raise ValueError("Comparison matrix differs from frozen family size")
     progress("input_verification_started", research_root=str(root))
     archive = read_source_archive(root, plan)
+    family_members = tuple(
+        _candidate_version(
+            archive.cases[model, strategy].protocol.protocol.strategy_version, model, rule
+        )
+        for model in plan["cash_models"]
+        for strategy in plan["strategies"]
+        for rule in rules
+    )
+    if len(set(family_members)) != plan["family_size"]:
+        raise ValueError("Frozen comparison family must contain distinct candidate versions")
     out.mkdir(parents=True, exist_ok=False)
     plan_copy = out / "plan.json"
     with plan_copy.open("xb") as stream:
@@ -534,6 +681,8 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "source_plan": plan_ref,
             "archived_plan": ref(plan_copy),
             "research_root": str(root),
+            "runtime": runtime_environment(root, out),
+            "eligibility": EXPLORATORY_ELIGIBILITY,
             "snapshots": archive.snapshots,
             "source_cases": {
                 model: {
@@ -553,13 +702,15 @@ def evaluate(research_root: Path, out: Path) -> Path:
     rows = []
     for cash_model in plan["cash_models"]:
         snapshot_ref = archive.snapshots[cash_model]
+        snapshot_path = Path(snapshot_ref["path"])
         progress("snapshot_loading", cash_model=cash_model)
-        snapshot = load_snapshot(Path(snapshot_ref["path"]))
+        snapshot = load_snapshot(snapshot_path)
+        verify_ref(snapshot_ref, snapshot_path)
         progress("snapshot_loaded", cash_model=cash_model, snapshot_id=snapshot.snapshot_id)
         for strategy in plan["strategies"]:
             rows.extend(_run_case(
                 out, cash_model, strategy, archive.cases[cash_model, strategy],
-                snapshot, snapshot_ref, inputs_ref, plan, rules,
+                snapshot, snapshot_ref, inputs_ref, plan, rules, family_members,
             ))
         del snapshot
         gc.collect()
@@ -586,6 +737,7 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "account_count": len(rows) + len(archive.cases),
             "comparisons": rows,
             "source_limitations": archive.limitations,
+            "eligibility": EXPLORATORY_ELIGIBILITY,
             "joint_power": None,
             "joint_power_reason": POWER_REASON,
             "confirmation_status": plan["confirmation_status"],
