@@ -155,6 +155,34 @@ def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
         EntryRule(kind="pullback_close", pullback_bps=None)
 
 
+def test_implementation_fingerprint_includes_entry_rule_bytes(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    from pathlib import Path
+
+    from sequoia_x.research import statistics
+
+    statistics_file = statistics.__file__
+    assert statistics_file is not None
+    source_root = Path(statistics_file).parent
+    copied_root = tmp_path / "research"
+    shutil.copytree(
+        source_root,
+        copied_root,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    original = statistics.implementation_fingerprint()
+    monkeypatch.setattr(statistics, "__file__", str(copied_root / "statistics.py"))
+    assert statistics.implementation_fingerprint() == original
+
+    entry_rule_file = copied_root / "entry_rules.py"
+    entry_rule_file.write_bytes(entry_rule_file.read_bytes() + b"\n# fingerprint probe\n")
+
+    assert statistics.implementation_fingerprint() != original
+
+
 def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
     protocol_data: dict,
 ) -> None:
