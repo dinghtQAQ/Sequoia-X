@@ -10,14 +10,7 @@ from typing import Any, Literal
 
 from pydantic import model_validator
 
-from .dataset import (
-    CorporateAction,
-    DailyBar,
-    DatasetSnapshot,
-    SecurityState,
-    bar_prices_within_state_limits,
-    state_limit_problem,
-)
+from .dataset import CorporateAction, DailyBar, DatasetSnapshot, SecurityState
 from .protocol import FrozenModel
 
 ENTRY_RULE_MISSING_BAR = "entry_rule_missing_bar"
@@ -29,6 +22,29 @@ ENTRY_RULE_INVALID_STATE = "entry_rule_invalid_state"
 ENTRY_RULE_EX_DATE = "entry_rule_ex_date"
 ENTRY_RULE_NO_TRIGGER = "entry_rule_no_trigger"
 ENTRY_RULE_REPLAY_CUTOFF = "entry_rule_replay_cutoff"
+
+
+def _state_limit_problem(state: SecurityState) -> Literal["unknown_rule", "missing_limits"] | None:
+    if state.limit_rule == "unknown":
+        return "unknown_rule"
+    if state.limit_rule == "bounded" and (
+        state.limit_up is None
+        or state.limit_down is None
+        or state.limit_down >= state.limit_up
+    ):
+        return "missing_limits"
+    return None
+
+
+def _bar_prices_within_state_limits(bar: DailyBar, state: SecurityState) -> bool:
+    if state.limit_rule != "bounded":
+        return True
+    if state.limit_up is None or state.limit_down is None:
+        return False
+    return all(
+        value is None or state.limit_down <= value <= state.limit_up
+        for value in (bar.open, bar.high, bar.low, bar.close)
+    )
 
 
 class EntryRule(FrozenModel):
@@ -189,8 +205,8 @@ class EntryRuleObserver:
         if (
             state is not None
             and state.available_on <= session
-            and state_limit_problem(state) is None
-            and not bar_prices_within_state_limits(bar, state)
+            and _state_limit_problem(state) is None
+            and not _bar_prices_within_state_limits(bar, state)
         ):
             return ENTRY_RULE_INVALID_BAR
         return None
@@ -201,11 +217,7 @@ class EntryRuleObserver:
             return ENTRY_RULE_MISSING_STATE
         if state.available_on > session:
             return ENTRY_RULE_LATE_STATE
-        if (
-            not state.listed
-            or state.suspended
-            or state_limit_problem(state) is not None
-        ):
+        if not state.listed or state.suspended or _state_limit_problem(state) is not None:
             return ENTRY_RULE_INVALID_STATE
         return None
 
