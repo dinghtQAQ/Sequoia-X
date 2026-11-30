@@ -17,6 +17,7 @@ from statistics import mean, median
 from typing import Any
 
 from sequoia_x.research.dataset import DatasetSnapshot
+from sequoia_x.research.entry_portfolio import run_entry_portfolio
 from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.portfolio import (
     PortfolioOrder,
@@ -933,7 +934,7 @@ def _replay(
     }
     if entry_rule is None:
         return run_portfolio(snapshot, protocol, execution, selection, **arguments)
-    return run_portfolio(
+    return run_entry_portfolio(
         snapshot,
         protocol,
         execution,
@@ -1210,6 +1211,7 @@ def _source_paths() -> list[Path]:
         *(ROOT / "sequoia_x" / "research" / name for name in (
             "dataset.py",
             "entry_allocation.py",
+            "entry_portfolio.py",
             "entry_rules.py",
             "experiments.py",
             "portfolio.py",
