@@ -98,7 +98,15 @@ def _execution():
     )
 
 
-def _frozen(protocol_data: dict, sample, execution, selection, *, entry_order_time: str):
+def _frozen(
+    protocol_data: dict,
+    sample,
+    execution,
+    selection,
+    *,
+    entry_order_time: str,
+    fees: tuple[str, ...] | None = None,
+):
     from sequoia_x.research.protocol import FrozenProtocol, ResearchProtocol
 
     values = {
@@ -112,7 +120,9 @@ def _frozen(protocol_data: dict, sample, execution, selection, *, entry_order_ti
             "max_positions": 2,
             "repeat_signal_policy": "ignore_while_open",
             "entry_order_time": entry_order_time,
-            "fees": [f"execution_policy:{execution.policy_id}"],
+            "fees": fees
+            if fees is not None
+            else (f"execution_policy:{execution.policy_id}",),
             "capacity": f"selection_policy:{selection.policy_id}",
         },
     }
@@ -977,6 +987,54 @@ def test_candidate_and_baseline_protocol_order_times_cannot_be_swapped(
                 selection,
                 entry_order_time="next_session_open_limit entry_rule:not-this-rule",
             ),
+            execution,
+            selection,
+            signals=(signal,),
+            entry_rule=rule,
+        )
+
+
+def test_entry_fee_binding_requires_a_complete_tuple_item(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample()
+    execution = _execution()
+    selection = _policy()
+    rule = EntryRule(kind="breakout_close")
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    exact = _frozen(
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        entry_order_time=rule.entry_order_time,
+        fees=(f"execution_policy:{execution.policy_id}",),
+    )
+    result = run_entry_portfolio(
+        sample,
+        exact,
+        execution,
+        selection,
+        signals=(signal,),
+        entry_rule=rule,
+    )
+    assert result.signals == (signal,)
+
+    embedded = _frozen(
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        entry_order_time=rule.entry_order_time,
+        fees=(f"evidence note execution_policy:{execution.policy_id}",),
+    )
+    with pytest.raises(ValueError, match="execution_policy"):
+        run_entry_portfolio(
+            sample,
+            embedded,
             execution,
             selection,
             signals=(signal,),
