@@ -13,15 +13,35 @@ result = run_portfolio(
 )
 ```
 
-价格为元/股、数量与成交量为股、金额为人民币元，收益和暴露为比例。`PortfolioPolicy` 的 `daily_entry_slots`、`selection`（`symbol_order` 或 `seeded_shuffle`）及 `seed` 必须显式提供。选择政策的 `selection_policy:<policy_id>` 作为独立空白分隔项放入协议 `trading.capacity`，数值执行模型的 `execution_policy:<policy_id>` 作为完整项放入 `trading.fees`，然后再冻结协议。订单时点必须为 `next_session_open_limit`。数值执行模型显式设置 `max_order_quantity`，并把 `limit_at_verified_session_bounds`、卖款拍卖后可用、派息日末可用等语义纳入哈希。修改政策会改变哈希，旧市价协议不能静默复用。应同时保存快照、协议与两项政策的 JSON，单独的哈希不能替代政策原文。
+价格为元/股、数量与成交量为股、金额为人民币元，收益和暴露为比例。`PortfolioPolicy` 的 `daily_entry_slots`、`selection`（`symbol_order` 或 `seeded_shuffle`）及 `seed` 必须显式提供。选择政策的 `selection_policy:<policy_id>` 作为独立空白分隔项放入协议 `trading.capacity`，数值执行模型的 `execution_policy:<policy_id>` 作为完整项放入 `trading.fees`，然后再冻结协议。基础入场的订单时点为 `next_session_open_limit`。数值执行模型显式设置 `max_order_quantity`，并把 `limit_at_verified_session_bounds`、卖款拍卖后可用、派息日末可用等语义纳入哈希。修改政策会改变哈希，旧市价协议不能静默复用。应同时保存快照、协议与两项政策的 JSON，单独的哈希不能替代政策原文。
 
 数据快照与股票池必须匹配冻结协议。窗口不可超出样本或协议截止日。`signals` 使用单笔重放模块的 `Signal`，其 `signal_id`、策略名、形态 `episode_id` 贯穿订单、成交与交易，不按盈利结果筛选信号。flag 可以传入自己的信号而完全复用账户。
 
 对照账户也携带自己的冻结策略版本与协议；例如现金对照要在预先登记的 cash-control 协议中运行 `signals=()`，不能事后把同一个 MA 结果改名为现金版本。
 
+## 延迟买入研究
+
+先创建 `EntryRule(kind="breakout_close")` 或 `EntryRule(kind="pullback_close")`，再将 `trading.entry_order_time` 设为 `rule.entry_order_time` 并冻结协议。历史回放会核对其中的 `entry_rule:<policy_id>`。
+
+```python
+from sequoia_x.research.entry_portfolio import run_entry_portfolio
+from sequoia_x.research.entry_rules import EntryRule
+
+rule = EntryRule(kind="breakout_close")
+result = run_entry_portfolio(
+    snapshot, frozen_protocol, execution_policy, selection_policy,
+    signals=signals,
+    entry_rule=rule,
+    benchmark=levels,
+    window=window,
+)
+```
+
+候选先等收盘确认，再用确认日的收盘价和可用资金套用原预算公式，仅在下一交易日开盘尝试。账本保留触发、取消和成交记录。每日计划和纸面账户用基础入场。 [#18 入场规则与回放](research-issue18-entry.md)
+
 ## 订单、现金与交易单位
 
-信号在 D 日收盘后形成，基于当时原始收盘价确定请求数量和资金预算，最早在下一个全市场交易日开盘模拟执行；次日停牌不会把订单顺延到有利日期。入场是 next-session 限价 DAY 订单：买限价为事前明确的当日上限，卖限价为下限；开盘价只是日线事后撮合价格。新买入仅支持已核对 `SSE_MAIN`、100 股数量单位、明确双限的普通证券，仍拒绝 ST 新买入；已有 `SSE_MAIN` 持仓变为 ST 后，按传入已验证限价和同一执行校验链尝试卖出。未知/其他板块、无界限价及不支持的申报量/价格单位仍保留拒绝原因，不能静默视为可执行。入场请求先按限价及费用缩为有现金支持的实际申报量；未申报部分与交易所部分成交分别记录。已申报但未成交的剩余数量当日过期。所有候选均保留，包含名额不足、资金不足、重复持仓、未知状态、无法成交与期末待执行。
+按基础规则，信号在 D 日收盘后形成，基于当时原始收盘价确定请求数量和资金预算，最早在下一个全市场交易日开盘模拟执行；次日停牌不会把订单顺延到有利日期。入场是 next-session 限价 DAY 订单：买限价为事前明确的当日上限，卖限价为下限；开盘价只是日线事后撮合价格。新买入仅支持已核对 `SSE_MAIN`、100 股数量单位、明确双限的普通证券，仍拒绝 ST 新买入；已有 `SSE_MAIN` 持仓变为 ST 后，按传入已验证限价和同一执行校验链尝试卖出。未知/其他板块、无界限价及不支持的申报量/价格单位仍保留拒绝原因，不能静默视为可执行。入场请求先按限价及费用缩为有现金支持的实际申报量；未申报部分与交易所部分成交分别记录。已申报但未成交的剩余数量当日过期。所有候选均保留，包含名额不足、资金不足、重复持仓、未知状态、无法成交与期末待执行。
 
 多个证券共享一个现金余额。挂起买单只冻结实际存在的现金，未覆盖部分是待检查的请求，不是借款。在本批拍卖的任何成交前，以原有现金、上一次可知 NAV 和持仓市场总值冻结整批申报。计划退出的证券仍占用名额；不能先看卖清结果再申报买入，也不使用本批开盘价重算预算。买限价及费用占用全部申报资金，同批低于限价成交所释放的价差只能在日末用于下一轮计划，不能给后续同批订单补资金。只有未申报的预算可在事前中性顺序中重分配。拍卖卖款及没有盘中到账时刻的当日派息均不能资助本批买单或卖费，日末才可为下一交易日订单使用。随后按固定顺序模拟卖出与买入撮合，全账户同股成交量共用容量；这一步的结果不改变已冻结的申报与名额。
 

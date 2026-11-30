@@ -13,6 +13,8 @@
 
 上述 keyword 参数需按函数签名使用（`quote_open_fill` 的 `acquired_on/used_volume`、重放的 `through/cancel_entry_on` 为 keyword-only）。
 
+单笔重放使用基础入场时点。需要等待收盘确认的研究使用 `run_entry_portfolio` 重放共享账户。 [#18 入场规则](research-issue18-entry.md)
+
 ## 数值执行政策与协议绑定
 
 费率是成交额的小数比例（`0.001` 为千分之一）；佣金、最低佣金、卖出印花税、双边过户费逐项按历史生效日期配置。滑点是每侧基点，数量和成交量是股，价格及现金单位是人民币元。内部用 `Decimal`，成交价和每项现金费用按分 `ROUND_HALF_UP`，不得因浮点误差透支现金。费用表必须严格按生效日递增，没有适用费率不成交。
