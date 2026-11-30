@@ -24,12 +24,7 @@ def _validate_execution_policy(
     policy: ExecutionPolicy,
     entry_rule: EntryRule,
 ) -> None:
-    fee_items = tuple(
-        token
-        for item in frozen.protocol.trading.fees
-        for token in item.split()
-    )
-    if f"execution_policy:{policy.policy_id}" not in fee_items:
+    if f"execution_policy:{policy.policy_id}" not in frozen.protocol.trading.fees:
         raise ValueError("冻结协议未精确绑定 execution_policy 指纹；请先登记数值执行模型再冻结")
     if frozen.protocol.trading.entry_order_time != entry_rule.entry_order_time:
         raise ValueError("冻结协议订单时点与当前入场规则不符；须新建并冻结精确绑定版本")
