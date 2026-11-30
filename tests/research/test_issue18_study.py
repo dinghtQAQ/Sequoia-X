@@ -4,12 +4,13 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
-from sequoia_x.research.entry_rules import EntryRule
 
 import tools.evaluate_issue18 as tool
 from sequoia_x.research.dataset import DailyBar, DatasetManifest, DatasetSnapshot
+from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.portfolio import (
     BenchmarkDay,
     DailyAccount,
@@ -591,6 +592,39 @@ def test_entry_diagnostics_separates_cutoff_pending_and_attempted_orders() -> No
     assert diagnostics["fill_rates"]["candidate"]["per_submitted_buy_order"] == 0
 
 
+def test_replay_routes_only_candidates_through_entry_portfolio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def replay_default(*args, **kwargs):
+        calls.append(("default", args, kwargs))
+        return "default"
+
+    def replay_entry(*args, **kwargs):
+        calls.append(("entry", args, kwargs))
+        return "entry"
+
+    monkeypatch.setattr(tool, "run_portfolio", replay_default)
+    monkeypatch.setattr(tool, "run_entry_portfolio", replay_entry)
+    signal = Signal(symbol="600001", signal_date=date(2025, 1, 2))
+    sealed: Any = SimpleNamespace(
+        signals=(signal,),
+        benchmark=(),
+        window=DateWindow(start=date(2025, 1, 2), end=date(2025, 1, 3)),
+    )
+    rule = EntryRule(kind="breakout_close", wait_sessions=3, pullback_bps=None)
+    arguments: tuple[Any, ...] = (object(), object(), object(), object(), sealed)
+
+    assert tool._replay(*arguments) == "default"
+    assert tool._replay(*arguments, entry_rule=rule) == "entry"
+
+    assert calls[0][0] == "default"
+    assert "entry_rule" not in calls[0][2]
+    assert calls[1][0] == "entry"
+    assert calls[1][2]["entry_rule"] is rule
+
+
 def test_evaluate_writes_24_accounts_and_16_comparisons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -605,6 +639,7 @@ def test_evaluate_writes_24_accounts_and_16_comparisons(
     for name in (
         "dataset.py",
         "entry_allocation.py",
+        "entry_portfolio.py",
         "entry_rules.py",
         "experiments.py",
         "portfolio.py",
@@ -679,6 +714,7 @@ def test_evaluate_writes_24_accounts_and_16_comparisons(
         ("max", "flag"),
     ]
     summary = json.loads(summary_path.read_text())
+    assert "entry_portfolio.py" in {path.name for path in tool._source_paths()}
     assert summary["comparison_count"] == 16
     assert summary["account_count"] == 24
     assert summary["plan"]["sha256"] == plan_hash
