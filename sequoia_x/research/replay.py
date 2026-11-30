@@ -9,15 +9,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import Field, model_validator
 
-from .dataset import (
-    DailyBar,
-    DatasetSnapshot,
-    SecurityState,
-    audit_dataset,
-    bar_prices_within_state_limits,
-    state_limit_problem,
-)
-from .entry_rules import EntryRule
+from .dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
 from .protocol import FrozenModel, FrozenProtocol
 
 Side = Literal["buy", "sell"]
@@ -65,22 +57,12 @@ class ExecutionPolicy(FrozenModel):
         return sha256(self.model_dump_json().encode()).hexdigest()
 
 
-def validate_execution_policy(
-    frozen: FrozenProtocol,
-    policy: ExecutionPolicy,
-    *,
-    entry_rule: EntryRule | None = None,
-) -> None:
+def validate_execution_policy(frozen: FrozenProtocol, policy: ExecutionPolicy) -> None:
     """数值模型必须先由协议精确引用；不解释自然语言成本。"""
     if f"execution_policy:{policy.policy_id}" not in frozen.protocol.trading.fees:
         raise ValueError("冻结协议未精确绑定 execution_policy 指纹；请先登记数值执行模型再冻结")
-    expected = (
-        "next_session_open_limit" if entry_rule is None else entry_rule.entry_order_time
-    )
-    if frozen.protocol.trading.entry_order_time != expected:
-        raise ValueError(
-            "冻结协议订单时点与当前入场规则不符；须新建并冻结精确绑定版本"
-        )
+    if frozen.protocol.trading.entry_order_time != "next_session_open_limit":
+        raise ValueError("冻结协议订单时点必须为 next_session_open_limit；旧市价协议须新建版本")
 
 
 class FillAttempt(FrozenModel):
@@ -152,12 +134,11 @@ def quote_open_fill(
         return reject("unsupported_or_unverified_board")
     if state.lot_size != 100:
         return reject("unsupported_quantity_unit")
-    limit_problem = state_limit_problem(state)
-    if limit_problem == "unknown_rule":
+    if state.limit_rule == "unknown":
         return reject("unknown_price_limit_rule")
     if state.limit_rule != "bounded":
         return reject("unsupported_unbounded_price_limit")
-    if limit_problem == "missing_limits":
+    if state.limit_up is None or state.limit_down is None or state.limit_down >= state.limit_up:
         return reject("missing_price_limits")
     if quantity > min(policy.max_order_quantity, 1_000_000):
         return reject("order_exceeds_verified_quantity_limit")
@@ -167,10 +148,7 @@ def quote_open_fill(
     if not applicable:
         return reject("missing_fee_schedule")
     fee = applicable[-1]
-    limit_up = state.limit_up
-    limit_down = state.limit_down
-    assert limit_up is not None and limit_down is not None
-    limit = _decimal(limit_up if side == "buy" else limit_down)
+    limit = _decimal(state.limit_up if side == "buy" else state.limit_down)
     if _money(limit) != limit:
         return reject("unsupported_limit_price_tick")
 
@@ -225,18 +203,21 @@ def quote_open_fill(
         return reject("missing_execution_data")
     if bar.volume <= 0 or not bar.low <= bar.open <= bar.high:
         return reject("invalid_execution_data")
-    if not bar_prices_within_state_limits(bar, state):
+    if any(
+        value is not None and not state.limit_down <= value <= state.limit_up
+        for value in (bar.open, bar.high, bar.low, bar.close)
+    ):
         return reject("raw_prices_outside_verified_price_limits")
-    if side == "buy" and bar.open >= limit_up:
+    if side == "buy" and bar.open >= state.limit_up:
         return reject("open_at_limit_up")
-    if side == "sell" and bar.open <= limit_down:
+    if side == "sell" and bar.open <= state.limit_down:
         return reject("open_at_limit_down")
     market_price = _decimal(bar.open)
     slip = _decimal(policy.slippage_bps) / 10000
     price = _money(market_price * (1 + slip if side == "buy" else 1 - slip))
     if price <= 0 or price < _decimal(bar.low) or price > _decimal(bar.high):
         return reject("slipped_price_outside_observed_range")
-    if price > _decimal(limit_up) or price < _decimal(limit_down):
+    if price > _decimal(state.limit_up) or price < _decimal(state.limit_down):
         return reject("slipped_price_outside_price_limits")
     capacity = (
         int(

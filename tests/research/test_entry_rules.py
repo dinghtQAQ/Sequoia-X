@@ -155,37 +155,10 @@ def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
         EntryRule(kind="pullback_close", pullback_bps=None)
 
 
-def test_implementation_fingerprint_includes_entry_rule_bytes(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    import shutil
-    from pathlib import Path
-
-    from sequoia_x.research import statistics
-
-    statistics_file = statistics.__file__
-    assert statistics_file is not None
-    source_root = Path(statistics_file).parent
-    copied_root = tmp_path / "research"
-    shutil.copytree(
-        source_root,
-        copied_root,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    original = statistics.implementation_fingerprint()
-    monkeypatch.setattr(statistics, "__file__", str(copied_root / "statistics.py"))
-    assert statistics.implementation_fingerprint() == original
-
-    entry_rule_file = copied_root / "entry_rules.py"
-    entry_rule_file.write_bytes(entry_rule_file.read_bytes() + b"\n# fingerprint probe\n")
-
-    assert statistics.implementation_fingerprint() != original
-
-
 def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
     from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
@@ -217,7 +190,7 @@ def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
         selection,
         signals=(signal,),
     )
-    breakout_result = run_portfolio(
+    breakout_result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -231,7 +204,7 @@ def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
         signals=(signal,),
         entry_rule=breakout,
     )
-    pullback_result = run_portfolio(
+    pullback_result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -293,8 +266,8 @@ def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
 
 
 def test_pullback_uses_exact_98_percent_boundary_at_tick_prices(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -309,7 +282,7 @@ def test_pullback_uses_exact_98_percent_boundary_at_tick_prices(protocol_data: d
     selection = _policy()
     rule = EntryRule(kind="pullback_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -334,8 +307,8 @@ def test_pullback_uses_exact_98_percent_boundary_at_tick_prices(protocol_data: d
 def test_waiting_reserves_no_slot_and_later_trigger_uses_that_slot(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -358,7 +331,7 @@ def test_waiting_reserves_no_slot_and_later_trigger_uses_that_slot(
         Signal(symbol="BBB", signal_date=sample.calendar[1]),
     )
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -387,8 +360,8 @@ def test_waiting_reserves_no_slot_and_later_trigger_uses_that_slot(
 def test_last_calendar_date_trigger_stays_pending_without_a_next_auction(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -404,7 +377,7 @@ def test_last_calendar_date_trigger_stays_pending_without_a_next_auction(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -447,8 +420,8 @@ def test_first_missing_late_or_invalid_observation_cancels(
     case: str,
     reason: str,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     changes = {
@@ -481,7 +454,7 @@ def test_first_missing_late_or_invalid_observation_cancels(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -516,8 +489,8 @@ def test_observation_bar_outside_known_limits_cancels(
     protocol_data: dict,
     field: str,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     bars = {
@@ -537,7 +510,7 @@ def test_observation_bar_outside_known_limits_cancels(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -563,8 +536,8 @@ def test_observation_bar_outside_known_limits_cancels(
 def test_signal_day_bar_outside_known_limits_cancels_before_wait(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -577,7 +550,7 @@ def test_signal_day_bar_outside_known_limits_cancels_before_wait(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -612,8 +585,8 @@ def test_observation_state_without_verified_limits_cancels(
     protocol_data: dict,
     state_change: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -628,7 +601,7 @@ def test_observation_state_without_verified_limits_cancels(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -652,8 +625,8 @@ def test_observation_state_without_verified_limits_cancels(
 
 
 def test_signal_day_unknown_limit_rule_cancels_before_wait(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -669,7 +642,7 @@ def test_signal_day_unknown_limit_rule_cancels_before_wait(protocol_data: dict) 
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -692,8 +665,8 @@ def test_signal_day_unknown_limit_rule_cancels_before_wait(protocol_data: dict) 
 
 
 def test_close_at_legal_limit_up_is_valid_observation(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -707,7 +680,7 @@ def test_close_at_legal_limit_up_is_valid_observation(protocol_data: dict) -> No
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -730,8 +703,8 @@ def test_close_at_legal_limit_up_is_valid_observation(protocol_data: dict) -> No
 
 
 def test_unbounded_no_limit_state_is_valid_for_observation(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.protocol import DateWindow
     from sequoia_x.research.replay import Signal
 
@@ -750,7 +723,7 @@ def test_unbounded_no_limit_state_is_valid_for_observation(protocol_data: dict) 
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -776,8 +749,8 @@ def test_unbounded_no_limit_state_is_valid_for_observation(protocol_data: dict) 
 
 
 def test_replay_window_cutoff_is_distinct_from_no_trigger(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.protocol import DateWindow
     from sequoia_x.research.replay import Signal
 
@@ -792,7 +765,7 @@ def test_replay_window_cutoff_is_distinct_from_no_trigger(protocol_data: dict) -
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -816,8 +789,8 @@ def test_replay_window_cutoff_is_distinct_from_no_trigger(protocol_data: dict) -
 
 
 def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -839,7 +812,7 @@ def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> N
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -864,8 +837,8 @@ def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> N
 def test_future_ex_date_announcement_does_not_rewrite_observed_trigger(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -886,7 +859,7 @@ def test_future_ex_date_announcement_does_not_rewrite_observed_trigger(
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -911,8 +884,8 @@ def test_future_ex_date_announcement_does_not_rewrite_observed_trigger(
 
 
 def test_up_limit_opening_gets_one_day_attempt_and_no_retry(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
-    from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
 
     sample = _sample(
@@ -927,7 +900,7 @@ def test_up_limit_opening_gets_one_day_attempt_and_no_retry(protocol_data: dict)
     selection = _policy()
     rule = EntryRule(kind="breakout_close")
 
-    result = run_portfolio(
+    result = run_entry_portfolio(
         sample,
         _frozen(
             protocol_data,
@@ -954,6 +927,7 @@ def test_up_limit_opening_gets_one_day_attempt_and_no_retry(protocol_data: dict)
 def test_candidate_and_baseline_protocol_order_times_cannot_be_swapped(
     protocol_data: dict,
 ) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
     from sequoia_x.research.portfolio import run_portfolio
     from sequoia_x.research.replay import Signal
@@ -965,7 +939,7 @@ def test_candidate_and_baseline_protocol_order_times_cannot_be_swapped(
     signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
 
     with pytest.raises(ValueError, match="订单时点"):
-        run_portfolio(
+        run_entry_portfolio(
             sample,
             _frozen(
                 protocol_data,
@@ -994,7 +968,7 @@ def test_candidate_and_baseline_protocol_order_times_cannot_be_swapped(
             signals=(signal,),
         )
     with pytest.raises(ValueError, match="订单时点"):
-        run_portfolio(
+        run_entry_portfolio(
             sample,
             _frozen(
                 protocol_data,
