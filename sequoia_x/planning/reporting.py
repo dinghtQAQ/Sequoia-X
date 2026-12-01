@@ -21,6 +21,12 @@ def render_plan(frozen: FrozenPlan) -> str:
     if frozen.plan_id != frozen.plan.plan_id:
         raise ValueError("冻结计划内容指纹不符，不能展示或通知")
     plan = frozen.plan
+    reference = plan.operator_reference
+    provenance = (
+        f"策略来源：用户选用 | 启用日：{reference.effective_from} | 来源：{reference.source_issue}"
+        if reference
+        else f"研究来源：{plan.evidence_kind or '无'} | 报告：{plan.report_id or '无'}"
+    )
     lines = [
         f"Sequoia-X 每日条件计划 | {plan.request.signal_date}",
         f"状态：{STATUS[plan.status]}",
@@ -28,11 +34,13 @@ def render_plan(frozen: FrozenPlan) -> str:
         f"修订依据：{plan.request.revision_reason}",
         f"数据截止：{plan.request.data_cutoff.isoformat()}",
         f"策略：{plan.strategy_version or '无通过版本'} | 单策略：{plan.strategy_family or '无'}",
-        f"研究来源：{plan.evidence_kind or '无'} | 报告：{plan.report_id or '无'}",
+        provenance,
         f"行情：{plan.market_snapshot_id or '缺失'} | 账户：{plan.account_snapshot_id or '缺失'}",
         f"下一市场交易日：{plan.next_session or '未核实'}",
         plan.ordering_basis,
     ]
+    if reference:
+        lines.append(f"选用策略指纹：{reference.strategy_fingerprint}")
     if plan.market_manifest:
         lines.append(
             f"行情来源：{plan.market_manifest.source}"
@@ -80,6 +88,18 @@ def render_plan(frozen: FrozenPlan) -> str:
             ]
         )
         lines.extend(f"依据/拒绝理由：{reason}" for reason in item.reasons)
+        if item.entry_observation:
+            observed = item.entry_observation
+            status = {
+                "waiting": "等待收盘确认",
+                "confirmed": "首次反弹确认",
+                "cancelled": "观察结束",
+            }[observed.status]
+            lines.append(f"反弹观察：{status} | 处理日：{observed.resolved_on}")
+            if observed.buy_limit is not None:
+                lines.append(f"策略买入上限：{observed.buy_limit:.2f} 元")
+                if item.order is None:
+                    lines.append("有效报单价：未确定 | 申报：0 手")
         if item.market_state:
             state = item.market_state
             lines.append(
@@ -113,6 +133,12 @@ def render_plan(frozen: FrozenPlan) -> str:
                 cash = order.submission_reserved_cash
                 reserved = f"{cash:.2f}" if cash is not None else "待核实"
                 lines.append(f"收盘预留：{order.close_reserved_cash:.2f} | 申报需冻结：{reserved}")
+            if item.entry_observation:
+                if order.rules and order.limit_price is not None:
+                    lots = order.planned_quantity // order.rules.lot_size
+                    lines.append(f"有效报单价：{order.limit_price:.2f} 元 | 申报：{lots} 手")
+                else:
+                    lines.append("有效报单价：未确定 | 申报：0 手")
             lines.extend(f"失效/执行限制：{reason}" for reason in order.invalidation)
         if item.holding_sessions is not None:
             lines.append(

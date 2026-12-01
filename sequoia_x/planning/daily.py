@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -29,17 +30,21 @@ from sequoia_x.research.replay import (
 )
 from sequoia_x.research.statistics import BaselineReport
 
-from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_strategy
+from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_plan_strategy
 from .models import (
     SELL_FEE_RULE,
     AccountOrder,
     AccountSnapshot,
     ConditionalOrder,
     DailyPlan,
+    FlagEntryObservation,
     MarketSnapshot,
     PlanItem,
     PlanRequest,
 )
+from .operator_selection import OperatorReference
+from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
+from .revisions import frozen_order_conflicts, signal_input_id
 
 MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
@@ -64,6 +69,8 @@ ENTRY_REJECTION = {
     "max_positions_pre_auction": "达到冻结的同时持仓证券上限；未使用同批卖出的名额",
     "awaiting_session_rules": "待核实申报日原始价格边界与申报规则",
     "awaiting_prior_entry_rules": "前序候选规则待核实，尚不能确定本股可用资金及持仓名额",
+    "entry_session_ex_date": "申报日有已知除权除息，关闭本次买入机会",
+    "buy_limit_below_session_limit_down": "策略上限低于申报日跌停价，本次不申报",
 }
 EntryCondition = tuple[
     Literal["candidate", "pending_entry", "invalidated"], tuple[str, ...], ConditionalOrder | None
@@ -79,8 +86,14 @@ class Observation:
 
 def planner_fingerprint() -> str:
     root = Path(__file__).parent
-    names = ("models.py", "approval.py", "daily.py", "reporting.py", "store.py", "__main__.py")
-    paths = [root / name for name in names] + [root.parent / "research" / "entry_allocation.py"]
+    names = (
+        "models.py", "approval.py", "daily.py", "reporting.py", "store.py", "__main__.py",
+        "operator_selection.py", "rebound.py", "revisions.py",
+    )
+    research = ("entry_allocation.py", "entry_rules.py", "entry_limit_execution.py")
+    paths = [root / name for name in names] + [root.parent / "research" / n for n in research]
+    if (root / "limited_submission.py").exists():
+        paths.append(root / "limited_submission.py")
     return sha256(b"".join(path.read_bytes() for path in paths)).hexdigest()
 
 
@@ -152,7 +165,7 @@ def _market_time_reasons(request: PlanRequest, market: MarketSnapshot | None) ->
 def _market_input_reasons(
     request: PlanRequest,
     market: MarketSnapshot | None,
-    approved: ApprovedStrategy | None,
+    active: ApprovedStrategy | OperatorReference | None,
 ) -> list[str]:
     on = request.signal_date
     reasons = []
@@ -160,8 +173,12 @@ def _market_input_reasons(
         snapshot = market.snapshot
         if market.sync_failures:
             reasons.append("单股同步失败：" + ",".join(sorted(set(market.sync_failures))))
-        if approved and snapshot.manifest.universe_id != approved.frozen.protocol.universe:
-            reasons.append("行情股票池不是通过版本声明的股票池")
+        if active and snapshot.manifest.universe_id != active.universe_id:
+            reasons.append(
+                "行情股票池不是用户选用版本声明的股票池"
+                if isinstance(active, OperatorReference)
+                else "行情股票池不是通过版本声明的股票池"
+            )
         if not any(day > on for day in snapshot.calendar):
             reasons.append("缺少下一市场交易日；不按自然日推算有效期")
         known = set(snapshot.manifest.symbols)
@@ -273,12 +290,12 @@ def _account_input_reasons(
 
 def _capital_reasons(
     account: AccountSnapshot | None,
-    approved: ApprovedStrategy | None,
+    active: ApprovedStrategy | OperatorReference | None,
     on: date,
 ) -> tuple[str, ...]:
-    if account is None or approved is None:
+    if account is None or active is None:
         return ()
-    version = approved.frozen.protocol.strategy_version
+    version = active.strategy_version
     if any(position.strategy_version != version for position in account.positions) or any(
         order.strategy_version != version and order.status == "pending" and order.valid_on > on
         for order in account.orders
@@ -381,20 +398,21 @@ def _entry_conditions(
     signals: list[Signal],
     market: MarketSnapshot,
     account: AccountSnapshot,
-    approved: ApprovedStrategy,
+    active: ApprovedStrategy | OperatorReference,
     bars: dict[str, DailyBar],
     on: date,
     session: date | None,
     submission_account: AccountSnapshot | None,
     position_values: dict[str, Decimal],
+    buy_limits: dict[str, Decimal] | None = None,
 ) -> dict[str, EntryCondition]:
-    trading = approved.frozen.protocol.trading
+    trading = active.trading
     snapshot = market.snapshot
     pending = _pending_buys(account, on)
     close = reserve_close_entries(
         signals,
         trading,
-        approved.selection.daily_entry_slots,
+        active.selection.daily_entry_slots,
         nav=cash_amount(account.nav),
         available_cash=cash_amount(account.available_cash),
         universe=snapshot.manifest.symbols,
@@ -412,6 +430,14 @@ def _entry_conditions(
     free_cash = cash_amount(current.available_cash)
     entries: dict[str, EntryRequest] = {}
     rejected: dict[str, str] = {}
+    ex_date_symbols = set()
+    if buy_limits is not None:
+        rules_date = _rules_date(market)
+        ex_date_symbols = {
+            action.symbol
+            for action in snapshot.actions
+            if action.ex_date == session and action.available_on <= rules_date
+        }
     for key, entry in close.items():
         if isinstance(entry, str):
             continue
@@ -420,6 +446,8 @@ def _entry_conditions(
         free_cash -= reserved
         if key in recorded:
             rejected[key] = "repeat_signal_already_recorded"
+        elif entry.symbol in ex_date_symbols:
+            rejected[key] = "entry_session_ex_date"
         elif trading.repeat_signal_policy == "ignore_while_open":
             if entry.symbol in held:
                 rejected[key] = "repeat_signal_while_open"
@@ -429,10 +457,17 @@ def _entry_conditions(
     for order in active_buys:
         values[order.symbol] += cash_amount(order.cash_budget or 0)
     rules = _next_session_rules(market, session)
-    submissions = prepare_entry_submissions(
+    prepare = prepare_entry_submissions
+    if buy_limits is not None and entries:
+        from .limited_submission import prepare_capped_entry_submissions
+
+        prepare = partial(
+            prepare_capped_entry_submissions, buy_limits={key: buy_limits[key] for key in entries}
+        )
+    submissions = prepare(
         entries,
         trading,
-        approved.execution,
+        active.execution,
         nav=cash_amount(current.nav),
         free_cash=free_cash,
         symbol_values=values,
@@ -467,7 +502,9 @@ def _entry_conditions(
         condition = ConditionalOrder(
             side="buy",
             session=session,
-            trigger="信号后下一市场交易日开盘限价入场",
+            trigger=(
+                REBOUND_TRIGGER if buy_limits is not None else "信号后下一市场交易日开盘限价入场"
+            ),
             valid_until=session,
             minimum_price=rule.limit_down if sent and rule else None,
             maximum_price=rule.limit_up if sent and rule else None,
@@ -483,6 +520,10 @@ def _entry_conditions(
             ),
             invalidation=INVALIDATION,
         )
+        if buy_limits is not None:
+            condition = ConditionalOrder.model_validate(
+                {**condition.model_dump(), "strategy_buy_limit": float(buy_limits[key])}
+            )
         result[key] = (state, reasons, condition)
     return result
 
@@ -502,7 +543,7 @@ def _pending_buys(account: AccountSnapshot, on: date) -> list[AccountOrder]:
 
 
 def generate_plan(
-    registry: ResearchRegistry,
+    registry: ResearchRegistry | None,
     request: PlanRequest,
     *,
     market: MarketSnapshot | None,
@@ -511,6 +552,8 @@ def generate_plan(
     report: BaselineReport | None = None,
     input_errors: tuple[str, ...] = (),
     report_file_sha256: str | None = None,
+    previous_signal_plan: DailyPlan | None = None,
+    closing_plan: DailyPlan | None = None,
 ) -> DailyPlan:
     """一次计算只使用显式输入；同样的输入产生相同内容和 plan_id。"""
     request = PlanRequest.model_validate_json(request.model_dump_json())
@@ -522,18 +565,25 @@ def generate_plan(
         submission_account = AccountSnapshot.model_validate_json(
             submission_account.model_dump_json()
         )
-    approved, approval_reasons = resolve_strategy(registry, request, report)
+    active, approval_reasons = resolve_plan_strategy(registry, request, report)
+    approved = active if isinstance(active, ApprovedStrategy) else None
+    operator = active if isinstance(active, OperatorReference) else None
+    fingerprint = planner_fingerprint()
     on = request.signal_date
     next_session = _next_market_session(market, on)
     clock_reasons = _market_time_reasons(request, market)
+    pre_open = _pre_open_cutoff(request, next_session)
+    closing_input_id = (
+        signal_input_id(market, on, next_session) if operator and market and next_session else None
+    )
     position_values, _ = _position_values(market, account, on)
     data_reasons = [
         *input_errors,
         *clock_reasons,
-        *_market_input_reasons(request, market, approved),
+        *_market_input_reasons(request, market, active),
         *_account_input_reasons(request, market, account, on, position_values),
     ]
-    if next_session and _pre_open_cutoff(request, next_session):
+    if next_session and pre_open:
         position_values, value_reasons = _position_values(
             market, submission_account, on, session=next_session, closing_account=account
         )
@@ -547,14 +597,48 @@ def generate_plan(
             data_reasons.append("收盘账户与申报前账户的账户标识不一致")
     elif submission_account:
         data_reasons.append("申报前账户只用于下一交易日开盘集合竞价前的计划修订")
+    if operator and pre_open and not (
+        closing_plan
+        and closing_plan.operator_reference == operator
+        and closing_plan.planner_fingerprint == fingerprint
+        and closing_plan.request.study_id == request.study_id
+        and closing_plan.request.signal_date == on
+        and closing_plan.request.observation_start == request.observation_start
+        and closing_plan.request.data_cutoff.astimezone(MARKET_ZONE).date() == on
+        and closing_plan.next_session == next_session
+        and closing_plan.signal_input_id == closing_input_id
+        and closing_plan.account == account
+        and closing_plan.status in ("ready", "no_candidates")
+    ):
+        data_reasons.append("盘前须使用收盘冻结的同一信号快照、账户与策略")
+        closing_plan = None
+    previous_plan_id = None
+    prior_by_symbol: dict[str, list[Signal]] = defaultdict(list)
+    if operator and pre_open and closing_plan:
+        previous_plan_id = closing_plan.previous_signal_plan_id
+    elif (
+        operator
+        and previous_signal_plan
+        and previous_signal_plan.operator_reference == operator
+        and previous_signal_plan.next_session == on
+        and previous_signal_plan.status in ("ready", "no_candidates")
+        and previous_signal_plan.account
+        and account
+        and previous_signal_plan.account.account_id == account.account_id
+    ):
+        previous_plan_id = previous_signal_plan.plan_id
+        for prior_item in previous_signal_plan.items:
+            entry = prior_item.entry_observation
+            if entry and entry.status == "waiting":
+                prior_by_symbol[entry.signal.symbol].append(entry.signal)
     current_account = submission_account or account
     capital_reasons = (
-        *_capital_reasons(account, approved, on),
-        *_capital_reasons(submission_account, approved, on),
+        *_capital_reasons(account, active, on),
+        *_capital_reasons(submission_account, active, on),
     )
-    version = approved.frozen.protocol.strategy_version if approved else None
-    trading = approved.frozen.protocol.trading if approved else None
-    selection = approved.selection if approved else None
+    version = active.strategy_version if active else None
+    trading = active.trading if active else None
+    selection = active.selection if active else None
     ordering = (
         f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
         if selection
@@ -563,6 +647,20 @@ def generate_plan(
     parts = _split_snapshot(market.snapshot) if market else {}
     bars: dict[str, DailyBar] = {}
     observations: dict[str, Observation] = {}
+    rebound_observations: dict[str, FlagEntryObservation] = {}
+    frozen_screens: dict[str, tuple[str, ...]] = {}
+    observation_start = (
+        max(operator.effective_from, request.observation_start or operator.effective_from)
+        if operator else None
+    )
+    if observation_start and observation_start > on:
+        data_reasons.append("FLAG 观察开始日晚于计划日期")
+    if operator and pre_open and closing_plan:
+        for close_item in closing_plan.items:
+            if close_item.entry_observation:
+                rebound_observations[close_item.item_id] = close_item.entry_observation
+            elif close_item.kind == "candidate":
+                frozen_screens[close_item.symbol] = close_item.reasons
     for symbol, part in parts.items():
         audit = audit_dataset(part)
         data_reasons.extend(f"{symbol}：{reason}" for reason in audit.reasons)
@@ -572,40 +670,84 @@ def generate_plan(
         )
         if bar and bar.status == "trading":
             bars[symbol] = bar
-        if not approved:
+        if not active:
             observations[symbol] = Observation(None, approval_reasons, False)
         elif clock_reasons or not audit.replay_eligible:
             observations[symbol] = Observation(None, tuple(clock_reasons) + audit.reasons, False)
         elif market and symbol in market.sync_failures:
             observations[symbol] = Observation(None, ("当日同步失败，不生成信号",), False)
-        else:
+        elif operator and pre_open:
+            observations[symbol] = Observation(None, frozen_screens.get(symbol, ()), True)
+        elif operator and observation_start:
+            if observation_start > on:
+                observations[symbol] = Observation(None, (), False)
+                continue
+            entries, reasons, ready = observe_rebounds(
+                part,
+                on,
+                start=observation_start,
+                rule=operator.entry_rule,
+                prior_signals=(
+                    tuple(prior_by_symbol[symbol])
+                    if request.observation_start is not None or previous_signal_plan
+                    else None
+                ),
+            )
+            rebound_observations.update((entry.signal.signal_id, entry) for entry in entries)
+            observations[symbol] = Observation(None, reasons, ready)
+            if not ready:
+                data_reasons.extend(f"{symbol}：{reason}" for reason in reasons)
+        elif approved:
             observations[symbol] = _observe(part, on, approved)
             if not observations[symbol].data_ready:
                 data_reasons.extend(
                     f"{symbol}：{reason}" for reason in observations[symbol].reasons
                 )
     data_reasons = list(dict.fromkeys(data_reasons))
-    blocked = bool(data_reasons or capital_reasons) or approved is None
-    signals = [observation.signal for observation in observations.values() if observation.signal]
+    blocked = bool(data_reasons or capital_reasons) or active is None
+    buy_limits = None
+    if operator:
+        buy_limits = {
+            key: Decimal(str(entry.buy_limit))
+            for key, entry in rebound_observations.items()
+            if entry.status == "confirmed"
+            and entry.resolved_on == on
+            and entry.buy_limit is not None
+        }
+        signals = [rebound_observations[key].signal for key in buy_limits]
+    else:
+        signals = [
+            observation.signal for observation in observations.values() if observation.signal
+        ]
     if selection:
         signals = selection.ordered_signals(signals, on)
-    candidates = [signal.symbol for signal in signals]
+    candidates: list[tuple[str, Signal | None]] = [(signal.symbol, signal) for signal in signals]
     candidates.extend(
-        sorted(symbol for symbol, observation in observations.items() if not observation.signal)
+        (entry.signal.symbol, entry.signal)
+        for entry in sorted(
+            rebound_observations.values(),
+            key=lambda item: (item.signal.symbol, item.signal.signal_date, item.signal.signal_id),
+        )
+        if buy_limits is not None and entry.signal.signal_id not in buy_limits
+    )
+    has_signal = {symbol for symbol, _ in candidates}
+    candidates.extend(
+        (symbol, None) for symbol in sorted(observations.keys() - has_signal)
     )
     entry_conditions = (
         _entry_conditions(
             signals,
             market,
             account,
-            approved,
+            active,
             bars,
             on,
             next_session,
             submission_account,
             position_values,
+            buy_limits,
         )
-        if not blocked and approved and market and account
+        if not blocked and active and market and account
         else {}
     )
     same_batch_buy_freeze = sum(
@@ -632,7 +774,8 @@ def generate_plan(
             values.setdefault("protocol_id", approved.frozen.protocol_id)
             values.setdefault("experiment_id", approved.report.experiment_id)
             values.setdefault("report_id", approved.report.report_id)
-            values.setdefault("execution_policy_id", approved.execution.policy_id)
+        if active and values.get("strategy_version") == version:
+            values.setdefault("execution_policy_id", active.execution.policy_id)
         return PlanItem(
             symbol=symbol,
             signal_date=signal_date,
@@ -642,7 +785,7 @@ def generate_plan(
             raw_close=bar.close if bar else None,
             raw_close_date=bar.date if bar else None,
             market_state=parts[symbol].state_at(symbol, on) if symbol in parts else None,
-            exit_rule=EXIT_RULE if approved else None,
+            exit_rule=EXIT_RULE if active else None,
             **values,
         )
 
@@ -650,7 +793,7 @@ def generate_plan(
     orders = current_account.orders if current_account else ()
     pending = [order for order in orders if order.status == "pending" and order.valid_on > on]
     for order in sorted(orders, key=lambda order: order.order_id):
-        active = order in pending
+        live_order = order in pending
         items.append(
             item(
                 item_id="order:" + order.order_id,
@@ -660,10 +803,10 @@ def generate_plan(
                 signal_id=order.signal_id,
                 strategy_version=order.strategy_version,
                 state=("pending_entry" if order.side == "buy" else "pending_exit")
-                if active
+                if live_order
                 else "invalidated",
                 reasons=("已有账户订单，仅跟踪，不重复提交",)
-                if active
+                if live_order
                 else (f"账户订单已{order.status}或DAY有效期已过",),
             )
         )
@@ -687,6 +830,7 @@ def generate_plan(
         condition = None
         exit_contract = None
         contract_reasons: tuple[str, ...] = ()
+        selected_exit = operator if operator and position.strategy_version == version else None
         if approved and position.strategy_version == version:
             exit_contract = ApprovedExit(
                 approved.frozen,
@@ -694,16 +838,20 @@ def generate_plan(
                 approved.report.experiment_id,
                 approved.report.report_id,
             )
-        elif approved:
+        elif approved and registry is not None:
             exit_contract, contract_reasons = resolve_exit(
                 registry, request, position.strategy_version
             )
+        execution = (
+            exit_contract.execution if exit_contract
+            else selected_exit.execution if selected_exit else None
+        )
         # 混合版本禁止新入场，但有原通过契约的存量持仓仍按原规则退出。
         reasons = (*data_reasons, *approval_reasons, *contract_reasons)
-        if not reasons and exit_contract and market and due and remaining > 0:
+        if not reasons and execution and market and due and remaining > 0:
             condition, reasons = _exit_condition(
                 market,
-                exit_contract.execution,
+                execution,
                 symbol=position.symbol,
                 session=next_session,
                 quantity=remaining,
@@ -728,23 +876,33 @@ def generate_plan(
                 protocol_id=exit_contract.frozen.protocol_id if exit_contract else None,
                 experiment_id=exit_contract.experiment_id if exit_contract else None,
                 report_id=exit_contract.report_id if exit_contract else None,
-                execution_policy_id=exit_contract.execution.policy_id if exit_contract else None,
+                execution_policy_id=execution.policy_id if execution else None,
                 max_position_fraction=(
                     exit_contract.frozen.protocol.trading.max_position_fraction
                     if exit_contract
-                    else None
+                    else selected_exit.trading.max_position_fraction if selected_exit else None
                 ),
             )
         )
     signals_found = 0
-    for symbol in candidates:
-        signal = observations[symbol].signal
+    for symbol, signal in candidates:
         rejected = observations[symbol].reasons
         state: Literal["candidate", "pending_entry", "invalidated"] = "invalidated"
         condition = None
+        observation = None
         if signal:
             signals_found += 1
             rejected = (*data_reasons, *capital_reasons, *approval_reasons) if blocked else ()
+            observation = rebound_observations.get(signal.signal_id)
+            if observation:
+                if observation.status == "waiting":
+                    state = "candidate" if not blocked else "invalidated"
+                    rejected = (*rejected, "等待信号后第1–3个市场交易日收盘反弹确认，尚未预留资金")
+                elif observation.status == "cancelled":
+                    reason = observation.reason or "观察取消"
+                    rejected = (*rejected, OBSERVATION_REASONS.get(reason, reason))
+                elif observation.resolved_on < on:
+                    rejected = (*rejected, "已在较早交易日首次确认，本日不再安排该信号")
             if signal.signal_id in entry_conditions:
                 state, rejected, condition = entry_conditions[signal.signal_id]
         items.append(
@@ -752,28 +910,30 @@ def generate_plan(
                 item_id=signal.signal_id if signal else f"screen:{on}:{symbol}",
                 kind="candidate",
                 symbol=symbol,
+                signal_date=signal.signal_date if signal else on,
                 strategy_version=version,
                 signal_id=signal.signal_id if signal else None,
                 features=tuple(sorted(signal.features.items())) if signal else (),
                 state=state,
                 reasons=rejected,
                 order=condition,
+                entry_observation=observation,
             )
         )
     status: Literal["ready", "no_candidates", "data_unavailable", "no_approved_strategy"]
-    if approved is None:
+    if active is None:
         status = "no_approved_strategy"
     elif data_reasons or capital_reasons:
         status = "data_unavailable"
     else:
         status = "ready" if signals_found or positions or pending else "no_candidates"
-    return DailyPlan(
-        planner_fingerprint=planner_fingerprint(),
+    plan = DailyPlan(
+        planner_fingerprint=fingerprint,
         request=request,
         status=status,
         reasons=tuple(dict.fromkeys((*approval_reasons, *data_reasons, *capital_reasons))),
         strategy_version=version,
-        strategy_family=approved.family if approved else None,
+        strategy_family=active.family if active else None,
         protocol_id=approved.frozen.protocol_id if approved else None,
         experiment_id=approved.report.experiment_id if approved else None,
         report_id=approved.report.report_id if approved else None,
@@ -781,9 +941,11 @@ def generate_plan(
         if approved
         else None,
         report_file_sha256=report_file_sha256 if approved else None,
-        evidence_kind=approved.report.decision.evidence_kind if approved else None,
+        evidence_kind=approved.report.decision.evidence_kind if approved else (
+            operator.evidence_kind if operator else None
+        ),
         research_fingerprint=approved.report.implementation_fingerprint if approved else None,
-        execution_policy_id=approved.execution.policy_id if approved else None,
+        execution_policy_id=active.execution.policy_id if active else None,
         selection_policy_id=selection.policy_id if selection else None,
         market_snapshot_id=market.snapshot.snapshot_id if market else None,
         market_input_id=market.snapshot_id if market else None,
@@ -797,9 +959,35 @@ def generate_plan(
         items=tuple(items),
         rules_as_of=market.rules_as_of if market else None,
         submission_account=submission_account,
+        operator_reference=operator,
+        signal_input_id=closing_input_id,
+        previous_signal_plan_id=previous_plan_id,
         shared_sell_fee_deficit_cash=(
             float(sell_fee_deficit_cash)
             if any(item.order and item.order.side == "sell" for item in items)
             else None
         ),
     )
+    if operator and pre_open and closing_plan and not blocked:
+        conflicts = frozen_order_conflicts(closing_plan, plan)
+        if conflicts:
+            reason = "盘前申报条件与收盘已核实条件冲突：" + "、".join(conflicts)
+            plan = plan.model_copy(
+                update={
+                    "status": "data_unavailable",
+                    "reasons": (*plan.reasons, reason),
+                    "items": tuple(
+                        item.model_copy(
+                            update={
+                                "state": "invalidated" if item.kind == "candidate" else item.state,
+                                "order": None,
+                                "reasons": (*item.reasons, reason),
+                            }
+                        )
+                        if item.order else item
+                        for item in plan.items
+                    ),
+                    "shared_sell_fee_deficit_cash": None,
+                }
+            )
+    return plan

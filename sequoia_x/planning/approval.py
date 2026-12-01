@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from sequoia_x.research.portfolio import IMPLEMENTATION_VERSION, PortfolioPolicy
-from sequoia_x.research.protocol import FrozenProtocol
+from sequoia_x.research.protocol import FrozenProtocol, TradingPolicy
 from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import ExecutionPolicy, validate_execution_policy
 from sequoia_x.research.statistics import (
@@ -15,6 +15,7 @@ from sequoia_x.research.statistics import (
 )
 
 from .models import PlanRequest
+from .operator_selection import FLAG_REBOUND, FLAG_REBOUND_STUDY, OperatorReference
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,18 @@ class ApprovedStrategy:
     execution: ExecutionPolicy
     selection: PortfolioPolicy
     report: BaselineReport
+
+    @property
+    def strategy_version(self) -> str:
+        return self.frozen.protocol.strategy_version
+
+    @property
+    def universe_id(self) -> str:
+        return self.frozen.protocol.universe
+
+    @property
+    def trading(self) -> TradingPolicy:
+        return self.frozen.protocol.trading
 
 
 @dataclass(frozen=True)
@@ -166,3 +179,17 @@ def resolve_strategy(
     ):
         return None, ("单策略版本、实现、执行或中性选择政策的指纹不一致",)
     return ApprovedStrategy(frozen, plan.strategy_family, execution, selection, report), ()
+
+
+def resolve_plan_strategy(
+    registry: ResearchRegistry | None,
+    request: PlanRequest,
+    report: BaselineReport | None,
+) -> tuple[ApprovedStrategy | OperatorReference | None, tuple[str, ...]]:
+    if request.study_id == FLAG_REBOUND_STUDY:
+        if request.signal_date < FLAG_REBOUND.effective_from:
+            return None, (f"FLAG 收盘反弹自 {FLAG_REBOUND.effective_from} 起观察新信号",)
+        return FLAG_REBOUND, ()
+    if registry is None:
+        return None, ("无通过策略", "缺少研究登记簿")
+    return resolve_strategy(registry, request, report)

@@ -45,7 +45,12 @@ def prepare_limited_buy(
         return Decimal(0), quote
     assert state is not None and state.limit_up is not None and state.limit_down is not None
     limit_down = Decimal(str(state.limit_down))
-    if cash_amount(limit_down) != limit_down:
+    if (
+        cash_amount(limit_down) != limit_down
+        or not strategy_limit.is_finite()
+        or strategy_limit <= 0
+        or cash_amount(strategy_limit) != strategy_limit
+    ):
         return Decimal(0), quote.model_copy(update={"reason": "unsupported_limit_price_tick"})
     if strategy_limit < limit_down:
         return Decimal(0), quote.model_copy(update={"reason": BELOW_SESSION_LIMIT_DOWN})

@@ -196,6 +196,26 @@ def ready_run(tmp_path, approved_example, **changes):
     return account, clock, plans, registry, report, market
 
 
+def test_approved_close_from_pre_rebound_planner_can_still_submit(
+    tmp_path, approved_example, monkeypatch
+):
+    from sequoia_x.planning import daily
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(
+            daily,
+            "planner_fingerprint",
+            lambda: "46deca21564a9ce002d03f664a834d1d72f19f030f183ff62e67ad8d6ddb8216",
+        )
+        account, clock, plans, registry, report, market = ready_run(tmp_path, approved_example)
+    clock.set(ON + timedelta(days=1), 9)
+    sent = account.submit(plans, registry, market, report=report)
+    assert sent.kind == "submission"
+    assert len(sent.orders) == 2
+    assert sent.baseline_report_id == report.report_id
+    assert "operator_reference_id" not in sent.model_dump()
+
+
 def test_manual_order_cancellation_is_retained_without_resizing_other_orders(
     tmp_path,
     approved_example,

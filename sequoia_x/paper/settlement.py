@@ -9,6 +9,12 @@ from typing import Literal
 from sequoia_x.planning.models import AccountOrder, AccountPosition, AccountSnapshot
 from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, SecurityState
 from sequoia_x.research.entry_allocation import cash_amount
+from sequoia_x.research.entry_limit_execution import (
+    BELOW_SESSION_LIMIT_DOWN,
+    MODELED_LIMIT_REJECTIONS,
+    match_limited_buy,
+    prepare_limited_buy,
+)
 from sequoia_x.research.replay import (
     ExecutionPolicy,
     apply_corporate_actions,
@@ -33,7 +39,7 @@ _COVERED_EXECUTION = {
     "slipped_price_outside_price_limits",
     "insufficient_capacity_or_lot",
     "insufficient_cash_for_execution_costs",
-}
+} | set(MODELED_LIMIT_REJECTIONS) | {BELOW_SESSION_LIMIT_DOWN}
 
 
 def uncovered_reason(reason: str | None) -> bool:
@@ -187,15 +193,24 @@ def submission_gaps(
         if terms.rules is None:
             gaps.append(f"{order.symbol}:{terms.side}:missing_submission_rules")
             continue
-        checked = quote_open_fill(
-            None,
-            terms.rules,
-            terms.side,
-            terms.requested_quantity,
-            terms.cash_budget,
-            execution,
-            acquired_on=acquired.get(order.signal_id),
-        )
+        if terms.side == "buy" and terms.strategy_buy_limit is not None:
+            _, checked = prepare_limited_buy(
+                terms.rules,
+                terms.requested_quantity,
+                cash_amount(terms.cash_budget),
+                Decimal(str(terms.strategy_buy_limit)),
+                execution,
+            )
+        else:
+            checked = quote_open_fill(
+                None,
+                terms.rules,
+                terms.side,
+                terms.requested_quantity,
+                terms.cash_budget,
+                execution,
+                acquired_on=acquired.get(order.signal_id),
+            )
         if not checked.submitted_quantity and uncovered_reason(checked.reason):
             gaps.append(f"{order.symbol}:{terms.side}:{checked.reason}")
     return tuple(dict.fromkeys(gaps))
@@ -232,16 +247,42 @@ def _match(
     if terms.side == "buy" and lot is not None:
         raise ReconciliationError(f"{order.symbol}: 同一信号不能重复入账")
     budget = cash_amount(terms.submission_reserved_cash or 0) if terms.side == "buy" else fee_cash
-    fill = quote_open_fill(
-        bar,
-        frozen_state,
-        terms.side,
-        terms.requested_quantity,
-        float(budget),
-        execution,
-        acquired_on=lot.acquired_on if lot else None,
-        used_volume=used_volume,
-    )
+    if terms.side == "buy" and terms.strategy_buy_limit is not None:
+        try:
+            matching_cash, submission = prepare_limited_buy(
+                frozen_state,
+                terms.requested_quantity,
+                budget,
+                Decimal(str(terms.strategy_buy_limit)),
+                execution,
+            )
+            if (
+                submission.submitted_quantity != terms.planned_quantity
+                or submission.limit_price != terms.limit_price
+                or cash_amount(submission.reserved_cash) != budget
+            ):
+                raise ReconciliationError(f"{order.symbol}: 限价申报不能按冻结资金与上限复算")
+            fill = match_limited_buy(
+                submission,
+                bar,
+                frozen_state,
+                matching_cash,
+                execution,
+                used_volume=used_volume,
+            )
+        except ArithmeticError as error:
+            raise ReconciliationError(f"{order.symbol}: {error}") from error
+    else:
+        fill = quote_open_fill(
+            bar,
+            frozen_state,
+            terms.side,
+            terms.requested_quantity,
+            float(budget),
+            execution,
+            acquired_on=lot.acquired_on if lot else None,
+            used_volume=used_volume,
+        )
     if state.suspended and bar is None:
         fill = fill.model_copy(update={"reason": "not_tradable"})
     if (
