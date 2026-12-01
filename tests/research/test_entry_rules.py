@@ -367,6 +367,14 @@ def test_account_enforces_fixed_limit_at_the_open(
     ("sample_options", "reason", "execution_qualified"),
     [
         (
+            {
+                "changes": {(1, "AAA"): {"open": 9.80, "high": 9.80, "low": 9.70, "close": 9.80}},
+                "state_changes": {(1, "AAA"): {"limit_up": 9.80}},
+            },
+            "open_at_limit_up",
+            True,
+        ),
+        (
             {"changes": {(1, "AAA"): {"open": 11, "high": 11, "low": 9.50}}},
             "open_at_limit_up",
             True,
@@ -376,6 +384,11 @@ def test_account_enforces_fixed_limit_at_the_open(
         (
             {"omit_bars": {(1, "AAA")}, "omit_states": {(1, "AAA")}},
             "missing_bar_or_state",
+            False,
+        ),
+        (
+            {"state_changes": {(1, "AAA"): {"limit_down": 9.90, "is_st": True}}},
+            "risk_warning_rules_not_supported",
             False,
         ),
     ],
@@ -503,6 +516,7 @@ def test_unconfirmed_rebound_spends_no_cash_or_entry_slot(protocol_data: dict) -
 
     assert orders["AAA"].reason == "entry_rule_no_trigger"
     assert orders["AAA"].requested_quantity == 0
+    assert orders["AAA"].frozen_cash == 0
     assert orders["AAA"].limit_price is None
     assert [day.frozen_cash for day in result.daily_nav[:3]] == [0, 0, 6000]
     assert orders["BBB"].status == "filled"

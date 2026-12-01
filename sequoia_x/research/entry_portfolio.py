@@ -265,22 +265,27 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
             state = self.snapshot.state_at(order.symbol, session)
             if (
                 state is not None
-                and state.listed
-                and not state.suspended
                 and state.limit_rule == "bounded"
                 and state.limit_down is not None
-                and state.limit_up is not None
-                and order.limit_price < state.limit_down < state.limit_up
+                and order.limit_price < state.limit_down
             ):
-                self.orders[position] = order.model_copy(
-                    update={
-                        "status": "rejected",
-                        "reason": "buy_limit_below_session_limit_down",
-                        "frozen_cash": 0,
-                        "unsubmitted_quantity": order.requested_quantity,
-                    }
+                rule_quote = quote_open_fill(
+                    None, state, "buy", order.requested_quantity, order.cash_budget, self.execution
                 )
-                continue
+                # Preserve unsupported exchange rules before enforcing a known price floor.
+                if (
+                    rule_quote.limit_price is not None
+                    or rule_quote.reason == "insufficient_cash_at_limit_or_lot"
+                ):
+                    self.orders[position] = order.model_copy(
+                        update={
+                            "status": "rejected",
+                            "reason": "buy_limit_below_session_limit_down",
+                            "frozen_cash": 0,
+                            "unsubmitted_quantity": order.requested_quantity,
+                        }
+                    )
+                    continue
             limits[position] = order.limit_price
         # Keep the shared pre-auction reservation and size at the verified exchange limit-up.
         prepared = super()._prepare_opening_buys(session, opening_cash, known_nav)
