@@ -9,6 +9,7 @@ import json
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
@@ -74,7 +75,42 @@ class ComparisonSpec:
     kind: str
 
 
-def validate_plan(plan: dict) -> None:
+SliceDiagnostics = Callable[[str, EntryRule, PortfolioResult, dict], None]
+
+
+@dataclass(frozen=True)
+class StudyDefinition:
+    candidate_ids: tuple[str, ...]
+    version_prefix: str
+    summary_version: str
+    module: str
+    confirmation_note: str = ""
+    make_slice_diagnostics: (
+        Callable[[Path, DatasetSnapshot, PortfolioResult], SliceDiagnostics] | None
+    ) = None
+
+    @property
+    def comparison_count(self) -> int:
+        return 8 * len(self.candidate_ids)
+
+    @property
+    def account_count(self) -> int:
+        return 8 + self.comparison_count
+
+
+ENTRY_STUDY = StudyDefinition(
+    candidate_ids=("breakout_close", "pullback_close"),
+    version_prefix="issue18",
+    summary_version="issue18-entry-study-v1",
+    module="tools.evaluate_issue18",
+)
+
+
+def _candidate_id(candidate: dict) -> str:
+    return candidate.get("id", candidate["kind"])
+
+
+def validate_plan(plan: dict, *, study: StudyDefinition = ENTRY_STUDY) -> None:
     """Check only the matrix shape; the registered plan bytes carry the terms."""
     if not isinstance(plan, dict):
         raise ValueError("Frozen plan must be a JSON object")
@@ -85,14 +121,16 @@ def validate_plan(plan: dict) -> None:
         len(plan["strategies"]) != 2
         or len(plan["cash_models"]) != 2
         or len(plan["cost_scenarios"]) != 2
-        or len(plan["entry_candidates"]) != 2
+        or len(plan["entry_candidates"]) != len(study.candidate_ids)
     ):
-        raise ValueError("Frozen plan must remain a 2 x 2 x 2 x 2 matrix")
-    specs = comparison_specs(plan)
+        raise ValueError(
+            f"Frozen plan must remain a 2 x 2 x 2 x {len(study.candidate_ids)} matrix"
+        )
+    specs = comparison_specs(plan, study=study)
     if (
         plan.get("family_size") != len(specs)
         or plan.get("comparison_count") != len(specs)
-        or plan.get("account_count") != EXPECTED_ACCOUNTS
+        or plan.get("account_count") != study.account_count
     ):
         raise ValueError("Frozen plan family/account counts differ from the matrix")
 
@@ -142,45 +180,60 @@ def require_source_terms(source: SourceCase, plan: dict) -> None:
                 )
 
 
-def comparison_specs(plan: dict) -> tuple[ComparisonSpec, ...]:
-    """Return the frozen 16-comparison order used by the Bonferroni family."""
+def comparison_specs(
+    plan: dict, *, study: StudyDefinition = ENTRY_STUDY
+) -> tuple[ComparisonSpec, ...]:
+    """Return the frozen comparison order used by the Bonferroni family."""
     try:
         specs = tuple(
-            ComparisonSpec(cash_model, strategy, cost["id"], candidate["kind"])
+            ComparisonSpec(cash_model, strategy, cost["id"], _candidate_id(candidate))
             for cash_model in plan["cash_models"]
             for strategy in plan["strategies"]
             for cost in plan["cost_scenarios"]
             for candidate in plan["entry_candidates"]
         )
+        distinct_specs = set(specs)
+        candidate_ids = {spec.kind for spec in specs}
     except (KeyError, TypeError) as error:
-        raise ValueError("Frozen plan matrix entries are incomplete") from error
-    if (
-        len(specs) != EXPECTED_COMPARISONS
-        or len({(s.cash_model, s.strategy, s.cost_id, s.kind) for s in specs})
-        != EXPECTED_COMPARISONS
-    ):
-        raise ValueError("Frozen matrix must contain 16 distinct comparisons")
+        raise ValueError("Frozen plan matrix entries are incomplete or invalid") from error
+    if len(specs) != study.comparison_count or len(distinct_specs) != study.comparison_count:
+        raise ValueError(
+            f"Frozen matrix must contain {study.comparison_count} distinct comparisons"
+        )
+    if candidate_ids != set(study.candidate_ids):
+        raise ValueError("Frozen matrix does not contain the registered candidates")
     return specs
 
 
 def candidate_version(
-    source_version: str, cash_model: str, cost_id: str, kind: str
+    source_version: str,
+    cash_model: str,
+    cost_id: str,
+    kind: str,
+    *,
+    study: StudyDefinition = ENTRY_STUDY,
 ) -> str:
     """Name a candidate without changing the sealed source strategy version."""
-    if kind not in {"breakout_close", "pullback_close"}:
+    if kind not in study.candidate_ids:
         raise ValueError(f"Unknown entry-rule kind: {kind}")
     if not source_version or not cash_model or not cost_id:
         raise ValueError("Candidate version components must be non-empty")
-    return f"{source_version}+issue18-{cash_model}-{cost_id}-{kind}"
+    return f"{source_version}+{study.version_prefix}-{cash_model}-{cost_id}-{kind}"
 
 
-def baseline_version(source_version: str, cash_model: str, cost_id: str) -> str:
+def baseline_version(
+    source_version: str,
+    cash_model: str,
+    cost_id: str,
+    *,
+    study: StudyDefinition = ENTRY_STUDY,
+) -> str:
     """Keep the original cost baseline exact; name only the stressed baseline."""
     if not source_version or not cash_model or not cost_id:
         raise ValueError("Baseline version components must be non-empty")
     if cost_id == "original":
         return source_version
-    return f"{source_version}+issue18-{cash_model}-{cost_id}-neutral"
+    return f"{source_version}+{study.version_prefix}-{cash_model}-{cost_id}-neutral"
 
 
 def cost_execution_policy(execution: ExecutionPolicy, scenario: dict) -> ExecutionPolicy:
@@ -276,7 +329,9 @@ def bind_account_protocol(
             "multiplicity_method": plan["multiplicity_method"],
             "family_id": plan["study_id"],
             "family_members": family_members,
-            "review_schedule": "One exploratory report for the frozen 16-pair matrix.",
+            "review_schedule": (
+                f"One exploratory report for the frozen {len(family_members)}-pair matrix."
+            ),
             "test_set_rule": "single_final_use",
         },
         acceptance={
@@ -970,6 +1025,8 @@ def _run_slice(
     plan_ref: dict,
     plan: dict,
     family_members: tuple[str, ...],
+    *,
+    study: StudyDefinition = ENTRY_STUDY,
 ) -> tuple[list[dict], int]:
     require_source_terms(source, plan)
     sealed = PortfolioResult.model_validate_json(
@@ -984,7 +1041,7 @@ def _run_slice(
         cost_id = scenario["id"]
         execution = cost_execution_policy(source.execution, scenario)
         version = baseline_version(
-            source.protocol.protocol.strategy_version, cash_model, cost_id
+            source.protocol.protocol.strategy_version, cash_model, cost_id, study=study
         )
         if cost_id == "original":
             protocol = source.protocol
@@ -1038,6 +1095,12 @@ def _run_slice(
             control_parity=cost_id == "original",
         )
 
+    make_diagnostics = study.make_slice_diagnostics
+    record_diagnostics = (
+        make_diagnostics(out / cash_model / strategy, snapshot, sealed)
+        if make_diagnostics is not None
+        else None
+    )
     rows = []
     for scenario in plan["cost_scenarios"]:
         cost_id = scenario["id"]
@@ -1045,16 +1108,16 @@ def _run_slice(
         baseline = baselines[cost_id]
         baseline_protocol = baseline_protocols[cost_id]
         for candidate_spec in plan["entry_candidates"]:
-            rule = EntryRule(
-                kind=candidate_spec["kind"],
-                wait_sessions=candidate_spec["wait_sessions"],
-                pullback_bps=candidate_spec["pullback_bps"],
+            candidate_id = _candidate_id(candidate_spec)
+            rule = EntryRule.model_validate(
+                {name: value for name, value in candidate_spec.items() if name != "id"}
             )
             candidate_account_version = candidate_version(
                 source.protocol.protocol.strategy_version,
                 cash_model,
                 cost_id,
-                rule.kind,
+                candidate_id,
+                study=study,
             )
             protocol = bind_account_protocol(
                 source,
@@ -1071,7 +1134,7 @@ def _run_slice(
                 cash_model=cash_model,
                 strategy=strategy,
                 cost_id=cost_id,
-                kind=rule.kind,
+                kind=candidate_id,
             )
             candidate = _replay(
                 snapshot,
@@ -1085,7 +1148,7 @@ def _run_slice(
                 baseline, candidate, baseline_protocol, protocol
             )
             artifacts = _write_account(
-                out / cash_model / strategy / cost_id / rule.kind,
+                out / cash_model / strategy / cost_id / candidate_id,
                 candidate,
                 protocol,
                 execution,
@@ -1108,17 +1171,19 @@ def _run_slice(
                 cash_model=cash_model,
                 strategy=strategy,
                 cost_id=cost_id,
-                kind=rule.kind,
+                kind=candidate_id,
                 snapshot=snapshot,
                 rule=rule,
             )
+            if record_diagnostics is not None:
+                record_diagnostics(candidate_id, rule, candidate, row)
             rows.append(row)
             progress(
                 "candidate_comparison_completed",
                 cash_model=cash_model,
                 strategy=strategy,
                 cost_id=cost_id,
-                kind=rule.kind,
+                kind=candidate_id,
             )
             del candidate
     return rows, 2 * (1 + len(plan["entry_candidates"]))
@@ -1179,7 +1244,13 @@ def _reference_gates(rows: list[dict], pressure: list[dict], plan: dict) -> dict
     }
 
 
-def runtime_environment(research_root: Path, out: Path) -> dict:
+def runtime_environment(
+    research_root: Path,
+    out: Path,
+    *,
+    module: str = ENTRY_STUDY.module,
+    plan_sha256: str | None = None,
+) -> dict:
     packages = {}
     for name in ("ijson", "pandas", "pydantic"):
         try:
@@ -1190,20 +1261,20 @@ def runtime_environment(research_root: Path, out: Path) -> dict:
         "normalized_cli": [
             sys.executable,
             "-m",
-            "tools.evaluate_issue18",
+            module,
             "--research-root",
             str(research_root.resolve()),
             "--out",
             str(out.resolve()),
         ],
-        "plan_sha256": PLAN_SHA256,
+        "plan_sha256": PLAN_SHA256 if plan_sha256 is None else plan_sha256,
         "cwd": str(Path.cwd()),
         "python_version": platform.python_version(),
         "packages": packages,
     }
 
 
-def _source_paths() -> list[Path]:
+def _source_paths(module: str = ENTRY_STUDY.module) -> list[Path]:
     paths = [
         Path(__file__),
         ROOT / "tools" / "evaluate_issue17.py",
@@ -1220,13 +1291,22 @@ def _source_paths() -> list[Path]:
             "statistics.py",
         )),
     ]
+    if module != ENTRY_STUDY.module:
+        paths.insert(0, ROOT / f"{module.replace('.', '/')}.py")
     missing = [str(path) for path in paths if not path.is_file()]
     if missing:
         raise ValueError(f"Missing frozen #18 source files: {missing}")
     return paths
 
 
-def evaluate(research_root: Path, out: Path) -> Path:
+def evaluate(
+    research_root: Path,
+    out: Path,
+    *,
+    plan_name: str | None = None,
+    plan_sha256: str | None = None,
+    study: StudyDefinition = ENTRY_STUDY,
+) -> Path:
     """Create one complete #18 evidence directory and return the summary path."""
     root, out = research_root.resolve(), out.resolve()
     if out.exists():
@@ -1236,12 +1316,12 @@ def evaluate(research_root: Path, out: Path) -> Path:
         for directory in (BASELINE_DIR, SOURCE_DIR)
     ):
         raise ValueError("Output directory must be outside the two read-only source archives")
-    plan_content, plan_ref = verify_plan_input(
-        ROOT / "examples" / PLAN_NAME, PLAN_SHA256
-    )
+    plan_name = PLAN_NAME if plan_name is None else plan_name
+    plan_sha256 = PLAN_SHA256 if plan_sha256 is None else plan_sha256
+    plan_content, plan_ref = verify_plan_input(ROOT / "examples" / plan_name, plan_sha256)
     plan = json.loads(plan_content)
-    validate_plan(plan)
-    specs = comparison_specs(plan)
+    validate_plan(plan, study=study)
+    specs = comparison_specs(plan, study=study)
     progress("input_verification_started", research_root=str(root))
     archive = read_source_archive(root, plan)
     versions = {
@@ -1257,10 +1337,11 @@ def evaluate(research_root: Path, out: Path) -> Path:
             spec.cash_model,
             spec.cost_id,
             spec.kind,
+            study=study,
         )
         for spec in specs
     )
-    if len(set(family_members)) != EXPECTED_COMPARISONS:
+    if len(set(family_members)) != study.comparison_count:
         raise ValueError("Frozen candidate family contains duplicate versions")
     out.mkdir(parents=True, exist_ok=False)
     plan_copy = out / "plan.json"
@@ -1275,7 +1356,9 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "source_plan": plan_ref,
             "archived_plan": ref(plan_copy),
             "research_root": str(root),
-            "runtime": runtime_environment(root, out),
+            "runtime": runtime_environment(
+                root, out, module=study.module, plan_sha256=plan_sha256
+            ),
             "eligibility": EXPLORATORY_ELIGIBILITY,
             "snapshots": archive.snapshots,
             "source_cases": {
@@ -1288,12 +1371,12 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "git_head": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
             ).strip(),
-            "source_files": [ref(path) for path in _source_paths()],
+            "source_files": [ref(path) for path in _source_paths(study.module)],
             "family_members": list(family_members),
         },
     )
     inputs_ref = ref(inputs_path)
-    progress("inputs_bound", inputs=inputs_ref, plan_sha256=PLAN_SHA256)
+    progress("inputs_bound", inputs=inputs_ref, plan_sha256=plan_sha256)
     rows = []
     account_count = 0
     for cash_model in plan["cash_models"]:
@@ -1315,13 +1398,14 @@ def evaluate(research_root: Path, out: Path) -> Path:
                 plan_ref,
                 plan,
                 family_members,
+                study=study,
             )
             rows.extend(slice_rows)
             account_count += slice_accounts
         del snapshot
         gc.collect()
         progress("snapshot_released", cash_model=cash_model)
-    if len(rows) != EXPECTED_COMPARISONS or account_count != EXPECTED_ACCOUNTS:
+    if len(rows) != study.comparison_count or account_count != study.account_count:
         raise ValueError(
             f"Frozen matrix produced {len(rows)} comparisons and {account_count} accounts"
         )
@@ -1332,7 +1416,7 @@ def evaluate(research_root: Path, out: Path) -> Path:
         pending,
         {
             "schema_version": 1,
-            "summary_version": "issue18-entry-study-v1",
+            "summary_version": study.summary_version,
             "study_id": plan["study_id"],
             "evidence_kind": plan["evidence_kind"],
             "baseline_id": plan["baseline_id"],
@@ -1366,7 +1450,9 @@ def evaluate(research_root: Path, out: Path) -> Path:
             "eligibility": EXPLORATORY_ELIGIBILITY,
             "joint_power": None,
             "joint_power_reason": POWER_REASON,
-            "confirmation_status": plan["confirmation_status"],
+            "confirmation_status": (
+                f"{plan['confirmation_status']} {study.confirmation_note}".strip()
+            ),
             "adoption_recorded": False,
             "conclusion": DECISION,
         },
