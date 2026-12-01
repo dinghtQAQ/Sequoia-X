@@ -1,6 +1,7 @@
 """Entry-rule research behavior at the shared portfolio seam."""
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -141,6 +142,27 @@ def _policy():
     return PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
 
 
+def _replay_entry_rule(protocol_data, sample, rule, *, execution=None, signals=None, window=None):
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
+    from sequoia_x.research.replay import Signal
+
+    execution = execution or _execution()
+    selection = _policy()
+    if signals is None:
+        signals = (Signal(symbol="AAA", signal_date=sample.calendar[0]),)
+    return run_entry_portfolio(
+        sample,
+        _frozen(
+            protocol_data, sample, execution, selection, entry_order_time=rule.entry_order_time
+        ),
+        execution,
+        selection,
+        signals=signals,
+        entry_rule=rule,
+        window=window,
+    )
+
+
 def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
     from sequoia_x.research.entry_rules import EntryRule
 
@@ -152,8 +174,14 @@ def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
     assert breakout.pullback_bps is None
     assert pullback.pullback_bps == 200
     assert pullback == explicit_pullback
-    assert breakout.policy_id == EntryRule(kind="breakout_close").policy_id
-    assert breakout.policy_id != pullback.policy_id
+    assert breakout.model_dump() == {
+        "kind": "breakout_close", "wait_sessions": 3, "pullback_bps": None,
+    }
+    assert pullback.model_dump(mode="json") == {
+        "kind": "pullback_close", "wait_sessions": 3, "pullback_bps": 200,
+    }
+    assert breakout.policy_id == "a16f8e83aeb2501c4cdb72a8ae54682f4282ba9ada4468a917c54d8fba232c80"
+    assert pullback.policy_id == "b1634e9dfe2aea3dab62c89fceb741217d374174a3db336005f46d361caf0ab6"
     assert breakout.entry_order_time == (
         f"next_session_open_limit entry_rule:{breakout.policy_id}"
     )
@@ -163,6 +191,322 @@ def test_entry_rule_fingerprint_is_stable_and_contract_is_narrow() -> None:
         EntryRule(kind="breakout_close", pullback_bps=200)
     with pytest.raises(ValidationError):
         EntryRule(kind="pullback_close", pullback_bps=None)
+
+
+def test_next_open_limit_is_fixed_at_signal_close() -> None:
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(changes={(1, "AAA"): {"open": 10.5, "high": 10.5, "low": 9.5}})
+    signal_date, next_session = sample.calendar[:2]
+    observer = EntryRuleObserver(sample)
+    percent = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    absolute = EntryRule(
+        kind="next_open_limit", wait_sessions=1, limit_price_cny=Decimal("9.80")
+    )
+    upside = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=200)
+
+    for rule, expected in (
+        (percent, Decimal("9.80")),
+        (absolute, Decimal("9.80")),
+        (upside, Decimal("10.20")),
+    ):
+        known_at_close = observer.observe(
+            rule, symbol="AAA", signal_date=signal_date, through=signal_date
+        )
+        assert known_at_close.status == "triggered"
+        assert known_at_close.trigger_date == signal_date
+        assert known_at_close.buy_limit == expected
+        assert observer.observe(
+            rule, symbol="AAA", signal_date=signal_date, through=next_session
+        ) == known_at_close
+    assert len({percent.policy_id, absolute.policy_id, upside.policy_id}) == 3
+    restored = EntryRule.model_validate(absolute.model_dump(mode="json"))
+    assert restored.policy_id == absolute.policy_id
+
+
+def test_relative_limit_rounds_raw_signal_close_down_to_the_cent() -> None:
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(changes={
+        (0, "AAA"): {
+            "high": 10.20, "close": 10.11,
+            "indicator_open": 20, "indicator_high": 20.40,
+            "indicator_low": 20, "indicator_close": 20.22,
+        },
+    })
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    observation = EntryRuleObserver(sample).observe(
+        rule, symbol="AAA", signal_date=sample.calendar[0], through=sample.calendar[0]
+    )
+    assert observation.buy_limit == Decimal("9.90")
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {},
+        {"entry_offset_bps": -200, "limit_price_cny": "9.80"},
+        {"entry_offset_bps": -100},
+        {"limit_price_cny": "9.801"},
+        {"limit_price_cny": "0"},
+        {"limit_price_cny": "-9.80"},
+        {"limit_price_cny": "9.80", "rebound_bps": 200},
+    ],
+)
+def test_fixed_limit_requires_one_valid_price_input(limits: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    with pytest.raises(ValidationError):
+        EntryRule.model_validate({"kind": "next_open_limit", "wait_sessions": 1, **limits})
+
+
+def test_fixed_limit_that_rounds_to_zero_is_cancelled_at_signal_close(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(
+        changes={(0, "AAA"): dict.fromkeys(("open", "high", "low", "close"), 0.01)},
+        state_changes={(0, "AAA"): {
+            "limit_rule": "unbounded", "limit_up": None, "limit_down": None,
+        }},
+    )
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    observation = EntryRuleObserver(sample).observe(
+        rule, symbol="AAA", signal_date=sample.calendar[0], through=sample.calendar[0]
+    )
+    result = _replay_entry_rule(protocol_data, sample, rule)
+    (order,) = result.orders
+
+    assert observation.status == "cancelled"
+    assert observation.buy_limit is None
+    assert observation.reason == order.reason == "entry_rule_invalid_buy_limit"
+    assert order.created_on == sample.calendar[0]
+    assert order.scheduled_for is None
+    assert order.attempt_count == 0
+    assert all(day.frozen_cash == 0 for day in result.daily_nav)
+
+
+def test_rebound_freezes_the_first_close_at_least_two_percent_above_its_raw_low() -> None:
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(
+        changes={
+            (1, "AAA"): {"low": 9.80, "close": 9.99},
+            (2, "AAA"): {"low": 10, "high": 10.30, "close": 10.20},
+            (3, "AAA"): {"low": 9.90, "high": 10.40, "close": 10.40},
+        }
+    )
+    signal_date, first_day, confirmation, last_day = sample.calendar[:4]
+    observer = EntryRuleObserver(sample)
+    rule = EntryRule(kind="rebound_close", wait_sessions=3, rebound_bps=200)
+
+    waiting = observer.observe(rule, symbol="AAA", signal_date=signal_date, through=first_day)
+    assert waiting.status == "cutoff"
+    assert waiting.reason == "entry_rule_replay_cutoff"
+    assert waiting.buy_limit is None
+    resolved = observer.observe(rule, symbol="AAA", signal_date=signal_date, through=last_day)
+    assert resolved.status == "triggered"
+    assert resolved.trigger_date == confirmation
+    assert resolved.buy_limit == Decimal("10.20")
+
+
+@pytest.mark.parametrize("use_absolute_price", [False, True])
+@pytest.mark.parametrize(
+    ("opening", "slippage_bps", "high", "price", "reason"),
+    [
+        (9.80, 0, 10, 9.80, "daily_volume_is_simulation_upper_bound"),
+        (9.79, 10, 10, 9.80, "daily_volume_is_simulation_upper_bound"),
+        (9.82, 0, 10, None, "open_above_buy_limit"),
+        (9.79, 20, 10, None, "slipped_price_above_buy_limit"),
+        (9.80, 10, 9.80, None, "slipped_price_above_buy_limit"),
+    ],
+)
+def test_account_enforces_fixed_limit_at_the_open(
+    protocol_data: dict,
+    opening: float,
+    slippage_bps: int,
+    high: float,
+    price: float | None,
+    reason: str,
+    use_absolute_price: bool,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    sample = _sample(
+        changes={
+            (1, "AAA"): {"open": opening, "low": 9.50, "high": high, "close": opening},
+            (2, "AAA"): {"open": 9.75, "low": 9.70},
+        }
+    )
+    execution = _execution().model_copy(update={"slippage_bps": float(slippage_bps)})
+    rule = (
+        EntryRule(kind="next_open_limit", wait_sessions=1, limit_price_cny=Decimal("9.80"))
+        if use_absolute_price
+        else EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    )
+    result = _replay_entry_rule(protocol_data, sample, rule, execution=execution)
+
+    (order,) = result.orders
+    (attempt,) = result.fills
+    assert order.created_on == sample.calendar[0]
+    assert order.scheduled_for == attempt.session == sample.calendar[1]
+    assert order.limit_price == attempt.limit_price == 9.80
+    assert order.attempt_count == 1
+    assert order.requested_quantity == 600
+    assert order.submitted_quantity == 500
+    assert order.reserved_cash == 5500
+    assert attempt.price == price
+    assert attempt.reason == reason
+    assert result.execution_qualified
+    assert result.daily_nav[0].frozen_cash == 6000
+    assert result.daily_nav[1].frozen_cash == 0
+    assert result.daily_nav[1].cash == 10000 - (500 * price if price else 0)
+    assert result.trades[0].entry_date == (sample.calendar[1] if price else None)
+
+
+@pytest.mark.parametrize(
+    ("sample_options", "reason", "execution_qualified"),
+    [
+        (
+            {"changes": {(1, "AAA"): {"open": 11, "high": 11, "low": 9.50}}},
+            "open_at_limit_up",
+            True,
+        ),
+        ({"state_changes": {(1, "AAA"): {"suspended": True}}}, "not_tradable", True),
+        ({"omit_bars": {(1, "AAA")}}, "missing_bar_or_state", False),
+        (
+            {"omit_bars": {(1, "AAA")}, "omit_states": {(1, "AAA")}},
+            "missing_bar_or_state",
+            False,
+        ),
+    ],
+)
+def test_fixed_limit_preserves_exchange_and_data_rejections(
+    protocol_data: dict, sample_options: dict, reason: str, execution_qualified: bool,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    sample = _sample(**sample_options)
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    result = _replay_entry_rule(protocol_data, sample, rule)
+    (order,) = result.orders
+    (attempt,) = result.fills
+
+    assert order.limit_price == 9.80
+    assert order.attempt_count == 1
+    assert attempt.symbol == order.symbol
+    assert attempt.session == order.scheduled_for
+    assert attempt.reason == reason
+    assert attempt.quantity == 0
+    assert result.execution_qualified == execution_qualified
+    expected_reasons = () if execution_qualified else (f"{order.order_id}:{reason}",)
+    assert result.execution_reasons == expected_reasons
+
+
+def test_fixed_limit_below_exchange_minimum_is_never_submitted(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    sample = _sample(state_changes={(1, "AAA"): {"limit_down": 9.90}})
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    result = _replay_entry_rule(protocol_data, sample, rule)
+    (order,) = result.orders
+
+    assert order.limit_price == 9.80
+    assert order.scheduled_for == sample.calendar[1]
+    assert order.reason == "buy_limit_below_session_limit_down"
+    assert order.submitted_quantity == order.attempt_count == 0
+    assert result.fills == ()
+    assert result.execution_qualified
+    assert result.daily_nav[1].available_cash == 10000
+
+
+def test_order_keeps_strategy_cap_and_fill_records_exchange_legal_cap(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    sample = _sample()
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, limit_price_cny=Decimal("12.00"))
+    result = _replay_entry_rule(protocol_data, sample, rule)
+    (order,) = result.orders
+    (attempt,) = result.fills
+
+    assert order.order_type == "strategy_buy_limit_reserved_at_session_limit_up"
+    assert order.limit_price == 12.00
+    assert attempt.limit_price == 11.00
+    assert attempt.price == 10.00
+
+
+def test_fixed_limit_is_pending_when_next_open_is_outside_replay(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.protocol import DateWindow
+
+    sample = _sample()
+    signal_date, next_session = sample.calendar[:2]
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=200)
+    window = DateWindow(start=signal_date, end=signal_date)
+    result = _replay_entry_rule(protocol_data, sample, rule, window=window)
+    (order,) = result.orders
+
+    assert order.created_on == signal_date
+    assert order.scheduled_for == next_session
+    assert order.status == "pending"
+    assert order.limit_price == 10.20
+    assert order.reason == "entry_rule_awaiting_open"
+    assert order.attempt_count == 0
+    assert result.fills == ()
+
+
+@pytest.mark.parametrize(
+    ("opening", "price", "reason"),
+    [
+        (10.20, 10.20, "daily_volume_is_simulation_upper_bound"),
+        (10.30, None, "open_above_buy_limit"),
+    ],
+)
+def test_rebound_uses_confirmation_close_for_next_auction(
+    protocol_data: dict, opening: float, price: float | None, reason: str,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+
+    sample = _sample(
+        sessions=66,
+        changes={
+            (2, "AAA"): {"low": 10, "high": 10.20, "close": 10.20},
+            (3, "AAA"): {"open": opening, "low": 10, "high": 10.40},
+        },
+    )
+    rule = EntryRule(kind="rebound_close", wait_sessions=3, rebound_bps=200)
+    result = _replay_entry_rule(protocol_data, sample, rule)
+    (order,) = (order for order in result.orders if order.side == "buy")
+    (attempt,) = (fill for fill in result.fills if fill.side == "buy")
+
+    assert order.created_on == sample.calendar[2]
+    assert order.scheduled_for == attempt.session == sample.calendar[3]
+    assert order.limit_price == 10.20
+    assert order.attempt_count == 1
+    assert attempt.price == price
+    assert attempt.reason == reason
+    assert [day.frozen_cash for day in result.daily_nav[:3]] == [0, 0, 6000]
+    assert result.trades[0].exit_date == (sample.calendar[63] if price is not None else None)
+
+
+def test_unconfirmed_rebound_spends_no_cash_or_entry_slot(protocol_data: dict) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(symbols=("AAA", "BBB"), changes={(2, "BBB"): {"low": 9.80}})
+    signals = tuple(
+        Signal(symbol=symbol, signal_date=sample.calendar[0]) for symbol in ("AAA", "BBB")
+    )
+    rule = EntryRule(kind="rebound_close", wait_sessions=3, rebound_bps=200)
+    result = _replay_entry_rule(protocol_data, sample, rule, signals=signals)
+    orders = {order.symbol: order for order in result.orders}
+    (attempt,) = result.fills
+
+    assert orders["AAA"].reason == "entry_rule_no_trigger"
+    assert orders["AAA"].requested_quantity == 0
+    assert orders["AAA"].limit_price is None
+    assert [day.frozen_cash for day in result.daily_nav[:3]] == [0, 0, 6000]
+    assert orders["BBB"].status == "filled"
+    assert attempt.symbol == "BBB"
 
 
 def test_same_signal_has_distinct_baseline_breakout_and_pullback_entry_dates(
@@ -798,7 +1142,8 @@ def test_replay_window_cutoff_is_distinct_from_no_trigger(protocol_data: dict) -
     assert result.trades[0].entry_date is None
 
 
-def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> None:
+@pytest.mark.parametrize("kind", ["breakout_close", "rebound_close"])
+def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict, kind: str) -> None:
     from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.entry_rules import EntryRule
     from sequoia_x.research.replay import Signal
@@ -807,7 +1152,7 @@ def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> N
         sessions=5,
         changes={
             (0, "AAA"): {"open": 10, "high": 10.5, "low": 9.5, "close": 10},
-            (1, "AAA"): {"open": 10, "high": 10.5, "low": 10, "close": 10.4},
+            (1, "AAA"): {"open": 10.3, "high": 10.5, "low": 10.25, "close": 10.4},
             (2, "AAA"): {"open": 10.2, "high": 10.9, "low": 10.1, "close": 10.8},
         },
         actions=(
@@ -820,7 +1165,8 @@ def test_known_ex_date_before_trigger_cancels_the_wait(protocol_data: dict) -> N
     )
     execution = _execution()
     selection = _policy()
-    rule = EntryRule(kind="breakout_close")
+    parameters = {"rebound_bps": 200} if kind == "rebound_close" else {}
+    rule = EntryRule.model_validate({"kind": kind, **parameters})
 
     result = run_entry_portfolio(
         sample,

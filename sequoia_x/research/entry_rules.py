@@ -1,14 +1,20 @@
-"""Delay entry until a closed-bar breakout or pullback confirms."""
+"""Resolve research entry rules from completed bars."""
 
 import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from .dataset import CorporateAction, DailyBar, DatasetSnapshot, SecurityState
 from .protocol import FrozenModel
@@ -22,6 +28,9 @@ ENTRY_RULE_INVALID_STATE = "entry_rule_invalid_state"
 ENTRY_RULE_EX_DATE = "entry_rule_ex_date"
 ENTRY_RULE_NO_TRIGGER = "entry_rule_no_trigger"
 ENTRY_RULE_REPLAY_CUTOFF = "entry_rule_replay_cutoff"
+ENTRY_RULE_INVALID_BUY_LIMIT = "entry_rule_invalid_buy_limit"
+
+_CENT = Decimal("0.01")
 
 
 def _state_limit_problem(state: SecurityState) -> Literal["unknown_rule", "missing_limits"] | None:
@@ -50,9 +59,12 @@ def _bar_prices_within_state_limits(bar: DailyBar, state: SecurityState) -> bool
 class EntryRule(FrozenModel):
     """A frozen, causal observation rule between the signal and entry order."""
 
-    kind: Literal["breakout_close", "pullback_close"]
-    wait_sessions: Literal[3] = 3
+    kind: Literal["breakout_close", "pullback_close", "next_open_limit", "rebound_close"]
+    wait_sessions: Literal[1, 3] = 3
     pullback_bps: Literal[200] | None = None
+    entry_offset_bps: Literal[-200, 200] | None = None
+    limit_price_cny: Decimal | None = Field(default=None, gt=0, decimal_places=2)
+    rebound_bps: Literal[200] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -65,13 +77,48 @@ class EntryRule(FrozenModel):
             return {**data, "pullback_bps": 200}
         return data
 
+    @field_validator("limit_price_cny")
+    @classmethod
+    def normalize_limit_price(cls, price: Decimal | None) -> Decimal | None:
+        if price is None:
+            return None
+        try:
+            return price.quantize(_CENT)
+        except InvalidOperation as exc:
+            raise ValueError("买入限价无法表示为分") from exc
+
     @model_validator(mode="after")
     def thresholds_match_kind(self) -> "EntryRule":
         if self.kind == "breakout_close" and self.pullback_bps is not None:
             raise ValueError("突破入场不能设置 pullback_bps")
         if self.kind == "pullback_close" and self.pullback_bps != 200:
             raise ValueError("回踩入场必须显式使用 200 bps")
+        if self.kind == "next_open_limit":
+            if self.wait_sessions != 1 or self.pullback_bps is not None:
+                raise ValueError("固定限价入场必须在下一交易日尝试且不能设置 pullback_bps")
+            if (self.entry_offset_bps is None) == (self.limit_price_cny is None):
+                raise ValueError("固定限价入场必须且只能设置一种买入限价")
+        elif (
+            self.wait_sessions != 3
+            or self.entry_offset_bps is not None
+            or self.limit_price_cny is not None
+        ):
+            raise ValueError("收盘确认规则须等待三个交易日且不能设置固定限价")
+        if self.kind == "rebound_close":
+            if self.rebound_bps != 200 or self.pullback_bps is not None:
+                raise ValueError("反弹入场必须设置 200 bps 的反弹幅度")
+        elif self.rebound_bps is not None:
+            raise ValueError("其他入场规则不能设置 rebound_bps")
         return self
+
+    @model_serializer(mode="wrap")
+    def rule_payload(self, serialize: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        payload = serialize(self)
+        # 旧规则原先的字段集合参与协议哈希。
+        for name in ("entry_offset_bps", "limit_price_cny", "rebound_bps"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
     @property
     def policy_id(self) -> str:
@@ -91,6 +138,7 @@ class EntryRuleObservation:
     trigger_date: date | None = None
     trigger_bar: DailyBar | None = None
     trigger_state: SecurityState | None = None
+    buy_limit: Decimal | None = None
 
 
 class EntryRuleObserver:
@@ -141,7 +189,14 @@ class EntryRuleObserver:
         anchor_state_reason = self._state_reason(anchor_state, signal_date)
         if anchor_state_reason:
             return EntryRuleObservation("cancelled", anchor_state_reason, signal_date)
-        assert anchor_bar is not None
+        assert anchor_bar is not None and anchor_bar.close is not None and anchor_state is not None
+
+        if rule.kind == "next_open_limit":
+            price = rule.limit_price_cny
+            if price is None:
+                assert rule.entry_offset_bps is not None
+                price = Decimal(str(anchor_bar.close)) * (10_000 + rule.entry_offset_bps) / 10_000
+            return self._limited_trigger(signal_date, anchor_bar, anchor_state, price)
 
         observations = self.snapshot.calendar[
             calendar_index + 1 : calendar_index + 1 + rule.wait_sessions
@@ -166,6 +221,9 @@ class EntryRuleObserver:
                 return EntryRuleObservation("cancelled", ENTRY_RULE_EX_DATE, session)
             assert bar is not None and state is not None
             if self._triggers(rule, anchor_bar, bar):
+                if rule.kind == "rebound_close":
+                    assert bar.close is not None
+                    return self._limited_trigger(session, bar, state, Decimal(str(bar.close)))
                 return EntryRuleObservation(
                     "triggered",
                     None,
@@ -178,6 +236,30 @@ class EntryRuleObserver:
         if len(observations) < rule.wait_sessions:
             return EntryRuleObservation("cutoff", ENTRY_RULE_REPLAY_CUTOFF, last_observed)
         return EntryRuleObservation("cancelled", ENTRY_RULE_NO_TRIGGER, last_observed)
+
+    @staticmethod
+    def _limited_trigger(
+        session: date,
+        bar: DailyBar,
+        state: SecurityState,
+        price: Decimal,
+    ) -> EntryRuleObservation:
+        try:
+            limit = price.quantize(_CENT, rounding=ROUND_DOWN)
+        except InvalidOperation:
+            return EntryRuleObservation("cancelled", ENTRY_RULE_INVALID_BUY_LIMIT, session)
+        # The shared order ledger stores prices as floats.
+        if limit <= 0 or Decimal(str(float(limit))) != limit:
+            return EntryRuleObservation("cancelled", ENTRY_RULE_INVALID_BUY_LIMIT, session)
+        return EntryRuleObservation(
+            "triggered",
+            None,
+            session,
+            trigger_date=session,
+            trigger_bar=bar,
+            trigger_state=state,
+            buy_limit=limit,
+        )
 
     @staticmethod
     def _bar_reason(
@@ -227,6 +309,12 @@ class EntryRuleObserver:
         assert observed.close is not None
         if rule.kind == "breakout_close":
             return Decimal(str(observed.close)) > Decimal(str(anchor.high))
+        if rule.kind == "rebound_close":
+            assert observed.low is not None and rule.rebound_bps is not None
+            return (
+                Decimal(str(observed.close)) * 10_000
+                >= Decimal(str(observed.low)) * (10_000 + rule.rebound_bps)
+            )
         assert rule.pullback_bps is not None
         return (
             Decimal(str(observed.close)) * Decimal(10_000)
