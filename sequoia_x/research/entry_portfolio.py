@@ -1,11 +1,17 @@
-"""Research-only delayed-entry replay; the production account stays unchanged."""
+"""Research entry replay with shared cash, capacity, and exits."""
 
 from collections.abc import Iterable, Mapping
 from datetime import date
 from decimal import Decimal
 
 from .dataset import DailyBar, DatasetSnapshot, SecurityState
-from .entry_allocation import EntryRequest, reserve_close_entries
+from .entry_allocation import EntryRequest, cash_amount, reserve_close_entries
+from .entry_limit_execution import (
+    BELOW_SESSION_LIMIT_DOWN,
+    MODELED_LIMIT_REJECTIONS,
+    match_limited_buy,
+    prepare_limited_buy,
+)
 from .entry_rules import EntryRule, EntryRuleObservation, EntryRuleObserver
 from .portfolio import (
     BenchmarkDay,
@@ -16,7 +22,7 @@ from .portfolio import (
     _SharedAccount,
 )
 from .protocol import DateWindow, FrozenProtocol
-from .replay import ExecutionPolicy, Signal
+from .replay import ExecutionPolicy, FillAttempt, Signal
 
 
 def _validate_execution_policy(
@@ -41,7 +47,7 @@ def run_entry_portfolio(
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
 ) -> PortfolioResult:
-    """Replay delayed entry decisions without changing the production entry point."""
+    """Replay research entry decisions in one shared account."""
     protocol = frozen_protocol.protocol
     _validate_execution_policy(frozen_protocol, execution_policy, entry_rule)
     if f"selection_policy:{selection_policy.policy_id}" not in protocol.trading.capacity.split():
@@ -66,7 +72,12 @@ def run_entry_portfolio(
     if len({signal.signal_id for signal in signals}) != len(signals):
         raise ValueError("同一 signal_id 不可重复提交")
     reference = _benchmark_series(calendar, benchmark, protocol.trading.initial_capital)
-    return _EntryRuleAccount(
+    account = (
+        _LimitedEntryRuleAccount
+        if entry_rule.kind in {"next_open_limit", "rebound_close"}
+        else _EntryRuleAccount
+    )
+    return account(
         snapshot,
         frozen_protocol,
         execution_policy,
@@ -132,6 +143,7 @@ class _EntryRuleAccount(_SharedAccount):
         *,
         bars: Mapping[str, DailyBar | None],
         states: Mapping[str, SecurityState | None],
+        buy_limits: Mapping[str, Decimal | None],
     ) -> None:
         candidates = tuple(candidates)
         if not candidates:
@@ -158,6 +170,7 @@ class _EntryRuleAccount(_SharedAccount):
             lot = self.lots[signal.signal_id]
             decision = decisions[signal.signal_id]
             entry = decision if isinstance(decision, EntryRequest) else None
+            limit = buy_limits[signal.signal_id]
             self.orders.append(
                 PortfolioOrder(
                     order_id="buy:" + signal.signal_id,
@@ -172,6 +185,10 @@ class _EntryRuleAccount(_SharedAccount):
                     filled_quantity=0,
                     frozen_cash=float(entry.reserved_cash) if entry else 0,
                     cash_budget=float(entry.budget) if entry else 0,
+                    order_type=(
+                        "strategy_buy_limit" if limit is not None else self.execution.order_type
+                    ),
+                    limit_price=float(limit) if limit is not None and entry is not None else None,
                     status="rejected" if isinstance(decision, str) else "pending",
                     reason=decision if isinstance(decision, str) else "next_session_day",
                     attempt_count=0,
@@ -218,4 +235,129 @@ class _EntryRuleAccount(_SharedAccount):
                 signal.symbol: observation.trigger_state
                 for signal, observation in triggered
             },
+            buy_limits={
+                signal.signal_id: observation.buy_limit
+                for signal, observation in triggered
+            },
         )
+
+
+class _LimitedEntryRuleAccount(_EntryRuleAccount):
+    def _prepare_opening_buys(
+        self,
+        session: date,
+        opening_cash: Decimal,
+        known_nav: Decimal,
+    ) -> dict[str, tuple[Decimal, FillAttempt]]:
+        """Commit the batch using only the session rules and pre-auction cash."""
+        trading = self.frozen.protocol.trading
+        cap = cash_amount(known_nav * Decimal(str(trading.max_position_fraction)))
+        free_cash = max(Decimal(0), opening_cash - self._reserved())
+        symbol_values: dict[str, Decimal] = {}
+        for lot in self.lots.values():
+            if lot.quantity:
+                symbol = lot.signal.symbol
+                symbol_values[symbol] = (
+                    symbol_values.get(symbol, Decimal(0)) + lot.last_market_value
+                )
+
+        prepared: dict[str, tuple[Decimal, FillAttempt]] = {}
+        for position, order in enumerate(self.orders):
+            if order.side != "buy" or order.status != "pending" or order.scheduled_for != session:
+                continue
+            assert order.limit_price is not None
+            free_cash += cash_amount(order.frozen_cash)
+            symbol = order.symbol
+            if symbol not in symbol_values and len(symbol_values) >= trading.max_positions:
+                reason = "max_positions_pre_auction"
+            else:
+                value = symbol_values.get(symbol, Decimal(0))
+                budget = min(
+                    free_cash, cash_amount(order.cash_budget), max(Decimal(0), cap - value)
+                )
+                matching_cash, submission = prepare_limited_buy(
+                    self.snapshot.state_at(symbol, session),
+                    order.requested_quantity,
+                    budget,
+                    Decimal(str(order.limit_price)),
+                    self.execution,
+                )
+                reason = submission.reason
+                if reason != BELOW_SESSION_LIMIT_DOWN:
+                    reserved = cash_amount(submission.reserved_cash)
+                    free_cash -= reserved
+                    if submission.submitted_quantity:
+                        symbol_values[symbol] = value + reserved
+                    self.orders[position] = order.model_copy(
+                        update={
+                            "frozen_cash": submission.reserved_cash,
+                            "limit_price": submission.limit_price,
+                            "submitted_quantity": submission.submitted_quantity,
+                            "unsubmitted_quantity": submission.unsubmitted_quantity,
+                            "reserved_cash": submission.reserved_cash,
+                        }
+                    )
+                    prepared[order.order_id] = matching_cash, submission
+                    continue
+            self.orders[position] = order.model_copy(
+                update={
+                    "status": "rejected",
+                    "reason": reason,
+                    "frozen_cash": 0,
+                    "limit_price": None,
+                    "unsubmitted_quantity": order.requested_quantity,
+                }
+            )
+        return prepared
+
+    def _buy_pending(
+        self,
+        session: date,
+        index: int,
+        prepared: dict[str, tuple[Decimal, FillAttempt]],
+    ) -> None:
+        # The shared settlement loop quotes inline. Use its bookkeeping with a capped quote.
+        for position, order in enumerate(self.orders):
+            if order.order_id not in prepared:
+                continue
+            matching_cash, submission = prepared[order.order_id]
+            fill = match_limited_buy(
+                submission,
+                self._bar(order.symbol, session),
+                self.snapshot.state_at(order.symbol, session),
+                matching_cash,
+                self.execution,
+                used_volume=self.used_volume.get(order.symbol, 0),
+            )
+            if fill.session is None:
+                fill = fill.model_copy(update={"session": session, "symbol": order.symbol})
+            costs = self._record_fill(fill, order)
+            if fill.quantity:
+                lot = self.lots[order.signal_id]
+                lot.quantity = lot.entry_quantity = fill.quantity
+                lot.entry_date, lot.entry_index = session, index
+                lot.entry_cash = -cash_amount(fill.cash_delta)
+                lot.costs += costs
+                assert fill.market_price is not None
+                lot.last_market_value = cash_amount(Decimal(str(fill.market_price)) * fill.quantity)
+            reason = fill.reason
+            if fill.quantity < fill.submitted_quantity:
+                reason += ";entry_remainder_expired"
+            if fill.unsubmitted_quantity:
+                reason += f";unsubmitted_request:{fill.unsubmitted_quantity}"
+            self.orders[position] = order.model_copy(
+                update={
+                    "filled_quantity": fill.quantity,
+                    "frozen_cash": 0,
+                    "status": fill.status,
+                    "reason": reason,
+                    "attempt_count": 1,
+                    "released_cash": fill.released_cash,
+                    "reserved_quantity": fill.reserved_quantity,
+                    "released_quantity": fill.released_quantity,
+                }
+            )
+
+    def _record_execution_support(self, fill: FillAttempt, context: str) -> None:
+        if fill.reason not in MODELED_LIMIT_REJECTIONS:
+            super()._record_execution_support(fill, context)
