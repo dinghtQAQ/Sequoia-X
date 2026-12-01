@@ -6,6 +6,12 @@ from decimal import Decimal
 
 from .dataset import DailyBar, DatasetSnapshot, SecurityState
 from .entry_allocation import EntryRequest, cash_amount, reserve_close_entries
+from .entry_limit_execution import (
+    BELOW_SESSION_LIMIT_DOWN,
+    MODELED_LIMIT_REJECTIONS,
+    match_limited_buy,
+    prepare_limited_buy,
+)
 from .entry_rules import EntryRule, EntryRuleObservation, EntryRuleObserver
 from .portfolio import (
     BenchmarkDay,
@@ -16,18 +22,7 @@ from .portfolio import (
     _SharedAccount,
 )
 from .protocol import DateWindow, FrozenProtocol
-from .replay import ExecutionPolicy, FillAttempt, Signal, quote_open_fill
-
-_OPEN_ABOVE_BUY_LIMIT = "open_above_buy_limit"
-_SLIPPED_PRICE_ABOVE_BUY_LIMIT = "slipped_price_above_buy_limit"
-_MATCHING_REJECTIONS = frozenset(
-    {
-        "slipped_price_outside_observed_range",
-        "slipped_price_outside_price_limits",
-        "insufficient_capacity_or_lot",
-        "insufficient_cash_for_execution_costs",
-    }
-)
+from .replay import ExecutionPolicy, FillAttempt, Signal
 
 
 def _validate_execution_policy(
@@ -191,11 +186,9 @@ class _EntryRuleAccount(_SharedAccount):
                     frozen_cash=float(entry.reserved_cash) if entry else 0,
                     cash_budget=float(entry.budget) if entry else 0,
                     order_type=(
-                        "strategy_buy_limit_reserved_at_session_limit_up"
-                        if limit is not None
-                        else self.execution.order_type
+                        "strategy_buy_limit" if limit is not None else self.execution.order_type
                     ),
-                    limit_price=float(limit) if limit is not None else None,
+                    limit_price=float(limit) if limit is not None and entry is not None else None,
                     status="rejected" if isinstance(decision, str) else "pending",
                     reason=decision if isinstance(decision, str) else "next_session_day",
                     attempt_count=0,
@@ -256,42 +249,65 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
         opening_cash: Decimal,
         known_nav: Decimal,
     ) -> dict[str, tuple[Decimal, FillAttempt]]:
-        limits: dict[int, float] = {}
+        """Commit the batch using only the session rules and pre-auction cash."""
+        trading = self.frozen.protocol.trading
+        cap = cash_amount(known_nav * Decimal(str(trading.max_position_fraction)))
+        free_cash = max(Decimal(0), opening_cash - self._reserved())
+        symbol_values: dict[str, Decimal] = {}
+        for lot in self.lots.values():
+            if lot.quantity:
+                symbol = lot.signal.symbol
+                symbol_values[symbol] = (
+                    symbol_values.get(symbol, Decimal(0)) + lot.last_market_value
+                )
+
+        prepared: dict[str, tuple[Decimal, FillAttempt]] = {}
         for position, order in enumerate(self.orders):
             if order.side != "buy" or order.status != "pending" or order.scheduled_for != session:
                 continue
             assert order.limit_price is not None
-            state = self.snapshot.state_at(order.symbol, session)
-            if (
-                state is not None
-                and state.limit_rule == "bounded"
-                and state.limit_down is not None
-                and order.limit_price < state.limit_down
-            ):
-                rule_quote = quote_open_fill(
-                    None, state, "buy", order.requested_quantity, order.cash_budget, self.execution
+            free_cash += cash_amount(order.frozen_cash)
+            symbol = order.symbol
+            if symbol not in symbol_values and len(symbol_values) >= trading.max_positions:
+                reason = "max_positions_pre_auction"
+            else:
+                value = symbol_values.get(symbol, Decimal(0))
+                budget = min(
+                    free_cash, cash_amount(order.cash_budget), max(Decimal(0), cap - value)
                 )
-                # Preserve unsupported exchange rules before enforcing a known price floor.
-                if (
-                    rule_quote.limit_price is not None
-                    or rule_quote.reason == "insufficient_cash_at_limit_or_lot"
-                ):
+                matching_cash, submission = prepare_limited_buy(
+                    self.snapshot.state_at(symbol, session),
+                    order.requested_quantity,
+                    budget,
+                    Decimal(str(order.limit_price)),
+                    self.execution,
+                )
+                reason = submission.reason
+                if reason != BELOW_SESSION_LIMIT_DOWN:
+                    reserved = cash_amount(submission.reserved_cash)
+                    free_cash -= reserved
+                    if submission.submitted_quantity:
+                        symbol_values[symbol] = value + reserved
                     self.orders[position] = order.model_copy(
                         update={
-                            "status": "rejected",
-                            "reason": "buy_limit_below_session_limit_down",
-                            "frozen_cash": 0,
-                            "unsubmitted_quantity": order.requested_quantity,
+                            "frozen_cash": submission.reserved_cash,
+                            "limit_price": submission.limit_price,
+                            "submitted_quantity": submission.submitted_quantity,
+                            "unsubmitted_quantity": submission.unsubmitted_quantity,
+                            "reserved_cash": submission.reserved_cash,
                         }
                     )
+                    prepared[order.order_id] = matching_cash, submission
                     continue
-            limits[position] = order.limit_price
-        # Keep the shared pre-auction reservation and size at the verified exchange limit-up.
-        prepared = super()._prepare_opening_buys(session, opening_cash, known_nav)
-        for position, limit in limits.items():
-            order = self.orders[position]
-            if order.order_id in prepared:
-                self.orders[position] = order.model_copy(update={"limit_price": limit})
+            self.orders[position] = order.model_copy(
+                update={
+                    "status": "rejected",
+                    "reason": reason,
+                    "frozen_cash": 0,
+                    "limit_price": None,
+                    "unsubmitted_quantity": order.requested_quantity,
+                }
+            )
         return prepared
 
     def _buy_pending(
@@ -304,25 +320,14 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
         for position, order in enumerate(self.orders):
             if order.order_id not in prepared:
                 continue
-            budget, submission = prepared[order.order_id]
-            bar = self._bar(order.symbol, session)
-            fill = quote_open_fill(
-                bar,
+            matching_cash, submission = prepared[order.order_id]
+            fill = match_limited_buy(
+                submission,
+                self._bar(order.symbol, session),
                 self.snapshot.state_at(order.symbol, session),
-                "buy",
-                order.requested_quantity,
-                float(budget),
+                matching_cash,
                 self.execution,
                 used_volume=self.used_volume.get(order.symbol, 0),
-            )
-            if (
-                fill.submitted_quantity != submission.submitted_quantity
-                or fill.reserved_cash != submission.reserved_cash
-            ):
-                raise ArithmeticError("同批撮合结果不能改变事前申报预算")
-            assert order.limit_price is not None
-            fill = _apply_buy_limit(
-                fill, submission, bar, Decimal(str(order.limit_price)), self.execution
             )
             if fill.session is None:
                 fill = fill.model_copy(update={"session": session, "symbol": order.symbol})
@@ -354,40 +359,5 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
             )
 
     def _record_execution_support(self, fill: FillAttempt, context: str) -> None:
-        if fill.reason not in {_OPEN_ABOVE_BUY_LIMIT, _SLIPPED_PRICE_ABOVE_BUY_LIMIT}:
+        if fill.reason not in MODELED_LIMIT_REJECTIONS:
             super()._record_execution_support(fill, context)
-
-
-def _apply_buy_limit(
-    fill: FillAttempt,
-    submission: FillAttempt,
-    bar: DailyBar | None,
-    buy_limit: Decimal,
-    execution: ExecutionPolicy,
-) -> FillAttempt:
-    if submission.limit_price is None:
-        return fill
-    effective_limit = float(min(buy_limit, Decimal(str(submission.limit_price))))
-    reason = None
-    if (
-        bar is not None
-        and bar.open is not None
-        and (fill.quantity > 0 or fill.reason in _MATCHING_REJECTIONS)
-    ):
-        opening = Decimal(str(bar.open))
-        if opening > buy_limit:
-            reason = _OPEN_ABOVE_BUY_LIMIT
-        else:
-            # The shared quote omits prices when the open passed checks but did not fill.
-            slipped = (
-                Decimal(str(fill.price))
-                if fill.price is not None
-                else cash_amount(opening * (1 + Decimal(str(execution.slippage_bps)) / 10_000))
-            )
-            if slipped > buy_limit:
-                reason = _SLIPPED_PRICE_ABOVE_BUY_LIMIT
-    if reason is not None and bar is not None:
-        return submission.model_copy(
-            update={"reason": reason, "limit_price": effective_limit, "market_price": bar.open}
-        )
-    return fill.model_copy(update={"limit_price": effective_limit})

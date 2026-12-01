@@ -142,12 +142,14 @@ def _policy():
     return PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
 
 
-def _replay_entry_rule(protocol_data, sample, rule, *, execution=None, signals=None, window=None):
+def _replay_entry_rule(
+    protocol_data, sample, rule, *, execution=None, selection=None, signals=None, window=None,
+):
     from sequoia_x.research.entry_portfolio import run_entry_portfolio
     from sequoia_x.research.replay import Signal
 
     execution = execution or _execution()
-    selection = _policy()
+    selection = selection or _policy()
     if signals is None:
         signals = (Signal(symbol="AAA", signal_date=sample.calendar[0]),)
     return run_entry_portfolio(
@@ -352,15 +354,74 @@ def test_account_enforces_fixed_limit_at_the_open(
     assert order.limit_price == attempt.limit_price == 9.80
     assert order.attempt_count == 1
     assert order.requested_quantity == 600
-    assert order.submitted_quantity == 500
-    assert order.reserved_cash == 5500
+    assert order.submitted_quantity == 600
+    assert order.reserved_cash == 5880
     assert attempt.price == price
     assert attempt.reason == reason
     assert result.execution_qualified
     assert result.daily_nav[0].frozen_cash == 6000
     assert result.daily_nav[1].frozen_cash == 0
-    assert result.daily_nav[1].cash == 10000 - (500 * price if price else 0)
+    assert result.daily_nav[1].cash == 10000 - (600 * price if price else 0)
     assert result.trades[0].entry_date == (sample.calendar[1] if price else None)
+
+
+@pytest.mark.parametrize(
+    ("first_open", "first_reason", "first_release", "account_cash"),
+    [
+        (9.70, "daily_volume_is_simulation_upper_bound", 60.00, 249.90),
+        (9.82, "open_above_buy_limit", 5885.06, 6074.96),
+    ],
+)
+def test_limited_opening_batch_reserves_at_each_order_cap_with_fees(
+    protocol_data: dict,
+    first_open: float,
+    first_reason: str,
+    first_release: float,
+    account_cash: float,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        symbols=("AAA", "BBB"),
+        changes={
+            (1, "AAA"): {"open": first_open, "low": 9.60},
+            (1, "BBB"): {"open": 9.80, "low": 9.70},
+            (2, "AAA"): {"open": 9.70, "low": 9.60},
+        },
+    )
+    execution = _execution()
+    fee = execution.fees[0].model_copy(update={
+        "commission_rate": 0.0003, "min_commission": 5, "transfer_fee_rate": 0.00001,
+    })
+    execution = execution.model_copy(update={"fees": (fee,)})
+    selection = _policy().model_copy(update={"daily_entry_slots": 2})
+    signals = tuple(
+        Signal(symbol=symbol, signal_date=sample.calendar[0]) for symbol in ("BBB", "AAA")
+    )
+    rule = EntryRule(kind="next_open_limit", wait_sessions=1, entry_offset_bps=-200)
+    result = _replay_entry_rule(
+        protocol_data, sample, rule, execution=execution, selection=selection, signals=signals,
+    )
+    first, second = result.orders
+    first_fill, second_fill = result.fills
+
+    assert [order.symbol for order in result.orders] == ["AAA", "BBB"]
+    assert [order.requested_quantity for order in result.orders] == [600, 600]
+    assert first.limit_price == first_fill.limit_price == 9.80
+    assert first.submitted_quantity == first_fill.submitted_quantity == 600
+    assert first.reserved_cash == first_fill.reserved_cash == 5885.06
+    assert first.released_cash == first_fill.released_cash == first_release
+    assert first_fill.reason == first_reason
+    assert second.submitted_quantity == second_fill.submitted_quantity == 400
+    assert second.reserved_cash == second_fill.reserved_cash == 3925.04
+    assert second.released_cash == second_fill.released_cash == 0
+    assert (second_fill.gross, second_fill.commission, second_fill.transfer_fee) == (3920, 5, 0.04)
+    assert [order.attempt_count for order in result.orders] == [1, 1]
+    assert all(fill.session == sample.calendar[1] for fill in result.fills)
+    assert result.daily_nav[0].frozen_cash == 10000
+    assert result.daily_nav[1].frozen_cash == 0
+    assert result.daily_nav[1].cash == account_cash
 
 
 @pytest.mark.parametrize(
@@ -391,6 +452,36 @@ def test_account_enforces_fixed_limit_at_the_open(
             "risk_warning_rules_not_supported",
             False,
         ),
+        (
+            {"state_changes": {(1, "AAA"): {"limit_down": 9.001}}},
+            "unsupported_limit_price_tick",
+            False,
+        ),
+        (
+            {"state_changes": {(1, "AAA"): {"limit_up": 11.001}}},
+            "unsupported_limit_price_tick",
+            False,
+        ),
+        (
+            {"state_changes": {(1, "AAA"): {"limit_rule": "unbounded"}}},
+            "unsupported_unbounded_price_limit",
+            False,
+        ),
+        (
+            {"changes": {(1, "AAA"): {"open": 9.80, "low": 9.70, "close": None}}},
+            "missing_execution_data",
+            False,
+        ),
+        (
+            {"changes": {(1, "AAA"): {"open": 9.80, "low": 9.70, "close": 9.60}}},
+            "invalid_execution_data",
+            False,
+        ),
+        (
+            {"changes": {(1, "AAA"): {"open": 9.80, "low": 9.70, "close": 10.10}}},
+            "invalid_execution_data",
+            False,
+        ),
     ],
 )
 def test_fixed_limit_preserves_exchange_and_data_rejections(
@@ -404,12 +495,13 @@ def test_fixed_limit_preserves_exchange_and_data_rejections(
     (order,) = result.orders
     (attempt,) = result.fills
 
-    assert order.limit_price == 9.80
+    assert order.limit_price == attempt.limit_price == (9.80 if order.submitted_quantity else None)
     assert order.attempt_count == 1
     assert attempt.symbol == order.symbol
     assert attempt.session == order.scheduled_for
     assert attempt.reason == reason
     assert attempt.quantity == 0
+    assert order.released_cash == attempt.released_cash == order.reserved_cash
     assert result.execution_qualified == execution_qualified
     expected_reasons = () if execution_qualified else (f"{order.order_id}:{reason}",)
     assert result.execution_reasons == expected_reasons
@@ -423,7 +515,7 @@ def test_fixed_limit_below_exchange_minimum_is_never_submitted(protocol_data: di
     result = _replay_entry_rule(protocol_data, sample, rule)
     (order,) = result.orders
 
-    assert order.limit_price == 9.80
+    assert order.limit_price is None
     assert order.scheduled_for == sample.calendar[1]
     assert order.reason == "buy_limit_below_session_limit_down"
     assert order.submitted_quantity == order.attempt_count == 0
@@ -432,7 +524,7 @@ def test_fixed_limit_below_exchange_minimum_is_never_submitted(protocol_data: di
     assert result.daily_nav[1].available_cash == 10000
 
 
-def test_order_keeps_strategy_cap_and_fill_records_exchange_legal_cap(protocol_data: dict) -> None:
+def test_opening_order_and_fill_record_the_lower_exchange_cap(protocol_data: dict) -> None:
     from sequoia_x.research.entry_rules import EntryRule
 
     sample = _sample()
@@ -441,9 +533,10 @@ def test_order_keeps_strategy_cap_and_fill_records_exchange_legal_cap(protocol_d
     (order,) = result.orders
     (attempt,) = result.fills
 
-    assert order.order_type == "strategy_buy_limit_reserved_at_session_limit_up"
-    assert order.limit_price == 12.00
-    assert attempt.limit_price == 11.00
+    assert order.order_type == "strategy_buy_limit"
+    assert order.limit_price == attempt.limit_price == 11.00
+    assert order.submitted_quantity == 500
+    assert order.reserved_cash == 5500
     assert attempt.price == 10.00
 
 
