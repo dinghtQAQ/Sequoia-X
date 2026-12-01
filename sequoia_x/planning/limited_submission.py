@@ -12,25 +12,7 @@ from sequoia_x.research.entry_allocation import (
 )
 from sequoia_x.research.entry_limit_execution import prepare_limited_buy
 from sequoia_x.research.protocol import TradingPolicy
-from sequoia_x.research.replay import ExecutionPolicy, FillAttempt, quote_open_fill
-
-_INSUFFICIENT_CASH = "insufficient_cash_at_limit_or_lot"
-
-
-def _limited_quote(
-    state: SecurityState | None,
-    entry: EntryRequest,
-    budget: Decimal,
-    strategy_limit: Decimal,
-    execution: ExecutionPolicy,
-) -> tuple[Decimal, FillAttempt]:
-    if cash_amount(strategy_limit) == strategy_limit:
-        return prepare_limited_buy(state, entry.quantity, budget, strategy_limit, execution)
-    # 非分价格不能成为报单上限；仍先跑一遍市场规则检查，缺规则时照旧等待。
-    quote = quote_open_fill(None, state, "buy", entry.quantity, 0, execution)
-    if quote.reason == _INSUFFICIENT_CASH:
-        quote = quote.model_copy(update={"reason": "unsupported_limit_price_tick"})
-    return Decimal(0), quote
+from sequoia_x.research.replay import ExecutionPolicy
 
 
 def prepare_capped_entry_submissions(
@@ -74,7 +56,7 @@ def prepare_capped_entry_submissions(
         allocation = min(entry.budget, max(Decimal(0), cap - value))
         budget = min(entry.reserved_cash + free_cash, allocation)
         # 只传入申报规则；整批确认前不读开盘价、成交量或任何成交结果。
-        _, quote = _limited_quote(state, entry, budget, strategy_limit, execution)
+        _, quote = prepare_limited_buy(state, entry.quantity, budget, strategy_limit, execution)
         reserved = cash_amount(quote.reserved_cash)
         if await_rules and budget > 0 and needs_session_rules(quote):
             reason = "awaiting_session_rules"

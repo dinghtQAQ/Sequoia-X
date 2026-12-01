@@ -636,6 +636,13 @@ def test_paper_rejects_a_cap_plan_that_cannot_be_rebuilt(planned: int, reserved:
         _settle(order, _snapshot(state=state, bars=(_bar(),)))
 
 
+def test_paper_rejects_a_frozen_sub_cent_buy_limit():
+    state = _state()
+    order = _order(_terms(state, strategy_limit=9.801, limit=9.801, reserved="5885.66"))
+    with pytest.raises(ReconciliationError, match="不能按冻结资金与上限复算"):
+        _settle(order, _snapshot(state=state, bars=(_bar(),)))
+
+
 def test_paper_rejects_a_real_state_that_disagrees_with_the_frozen_rules():
     frozen = _state()
     actual = _state(limit_up=10.5)
