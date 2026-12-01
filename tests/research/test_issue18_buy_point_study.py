@@ -294,6 +294,87 @@ def test_diagnostic_links_both_cost_ledgers_and_keeps_no_order_signals(tmp_path,
     assert no_open["daily_bar_present"] is False
 
 
+@pytest.mark.parametrize(
+    ("verified_state", "opening", "fill_price", "strategy_cap", "order_cap", "eligible"),
+    [
+        pytest.param(False, 9.75, 9.76, "9.80", 9.80, False, id="unobservable"),
+        pytest.param(True, 11.0, 11.0, "11.20", 11.0, False, id="locked-limit-up"),
+        pytest.param(True, 9.75, 9.81, "9.80", 9.80, False, id="above-cap"),
+        pytest.param(True, 10.30, 10.31, "11.20", 11.0, True, id="clipped-cap"),
+    ],
+)
+def test_filled_ledger_requires_eligible_opening_evidence(
+    tmp_path, monkeypatch, verified_state, opening, fill_price, strategy_cap, order_cap, eligible
+):
+    signal_date = date(2026, 1, 2)
+    attempt_date = date(2026, 1, 5)
+    signal = Signal(symbol="600000", signal_date=signal_date)
+    snapshot = DatasetSnapshot(
+        manifest=DatasetManifest(
+            source="test",
+            source_version="test",
+            universe_id="test",
+            start=signal_date,
+            end=attempt_date,
+            as_of=attempt_date,
+            symbols=(signal.symbol,),
+            evidence_kind="synthetic",
+        ),
+        calendar=(signal_date, attempt_date),
+        bars=(_bar(attempt_date, open_=opening, low=9.70),),
+        states=(_state(attempt_date),) if verified_state else (),
+    )
+    observation = SimpleNamespace(
+        status="triggered",
+        reason=None,
+        resolved_on=signal_date,
+        trigger_date=signal_date,
+        buy_limit=Decimal(strategy_cap),
+        trigger_bar=_bar(signal_date, open_=10.0, low=9.70),
+        trigger_state=_state(signal_date),
+    )
+    monkeypatch.setattr(buy_points.EntryRuleObserver, "observe", lambda *args, **kw: observation)
+    order = _test_order(signal, signal_date, attempt_date, "filled", attempted=True).model_copy(
+        update={"filled_quantity": 100, "status": "filled", "limit_price": order_cap}
+    )
+    fill = PortfolioFill(
+        order_id=order.order_id,
+        trade_id=order.trade_id,
+        signal_id=signal.signal_id,
+        symbol=signal.symbol,
+        side="buy",
+        session=attempt_date,
+        requested_quantity=100,
+        submitted_quantity=100,
+        quantity=100,
+        price=fill_price,
+        market_price=opening,
+        limit_price=order_cap,
+        reason="filled",
+        status="filled",
+    )
+    account = _test_account((signal,), (order,), (fill,))
+    record = buy_points.make_slice_diagnostics(tmp_path, snapshot, account)
+    rule = EntryRule(kind="breakout_close")
+    original = {"cost_id": "original", "candidate": {"artifacts": {}}}
+    if not eligible:
+        with pytest.raises(ValueError, match=r"filled an ineligible opening: buy:"):
+            record("next_open_limit_plus_2pct", rule, account, original)
+        return
+
+    record("next_open_limit_plus_2pct", rule, account, original)
+    stressed = {"cost_id": "2x", "candidate": {"artifacts": {}}}
+    record("next_open_limit_plus_2pct", rule, account, stressed)
+    path = Path(original["buy_point_diagnostics"]["artifact"]["path"])
+    (row,) = json.loads(path.read_text())["signals"]
+    assert row["classification"] == "open_at_or_below_limit"
+    assert row["opening_locked_up"] is False
+    assert row["buy_limit_cny"] == "11.20"
+    assert row["accounts"]["original"]["order_limit_cny"] == 11.0
+    assert row["accounts"]["original"]["opening_attempt"]["limit_price"] == 11.0
+    assert row["accounts"]["original"]["filled_quantity"] == 100
+
+
 def _test_account(signals, orders, fills=()):
     return PortfolioResult(
         protocol_id="test",

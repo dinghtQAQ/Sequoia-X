@@ -220,9 +220,10 @@ class BuyPointDiagnostics:
                 "signals": [self._observe_signal(signal, rule) for signal in self.signals],
                 "interpretation": (
                     "Price classification is independent of account allocation, fees and slippage. "
-                    "Daily low is diagnostic only. Only opening attempts can fill. "
-                    "An opening at the upper price limit cannot fill this buy order. "
-                    "An open at or below the buy point only describes the observed price."
+                    "Daily low is diagnostic only. A fill requires a verified opening at or below "
+                    "the strategy buy limit and below the exchange upper limit. Its simulated "
+                    "price must stay within the strategy limit. The effective order limit can "
+                    "be lower than buy_limit_cny when clipped to the exchange band."
                 ),
             }
             original = comparison
@@ -244,15 +245,19 @@ class BuyPointDiagnostics:
             ):
                 raise ValueError(f"Buy attempt disagrees with its ledger order: {order.order_id}")
             if order.filled_quantity and (
-                signal_row["classification"] not in {"open_at_or_below_limit", "unobservable"}
-                or signal_row["opening_locked_up"] is True
+                signal_row["classification"] != "open_at_or_below_limit"
+                or signal_row["opening_locked_up"] is not False
                 or attempt is None
                 or attempt.session is None
                 or attempt.session.isoformat() != signal_row["intended_attempt_date"]
                 or attempt.price is None
                 or Decimal(str(attempt.price)) > Decimal(signal_row["buy_limit_cny"])
             ):
-                raise ValueError(f"Buy-point replay filled an ineligible opening: {order.order_id}")
+                raise ValueError(
+                    f"Buy-point replay filled an ineligible opening: {order.order_id} "
+                    f"(classification={signal_row['classification']}, "
+                    f"opening_locked_up={signal_row['opening_locked_up']})"
+                )
             signal_row["accounts"][cost_id] = {
                 "order_id": order.order_id,
                 "scheduled_for": order.scheduled_for.isoformat() if order.scheduled_for else None,
@@ -268,6 +273,7 @@ class BuyPointDiagnostics:
                         mode="json",
                         include={
                             "session",
+                            "limit_price",
                             "market_price",
                             "price",
                             "quantity",
