@@ -462,8 +462,40 @@ def test_fixed_limit_is_pending_when_next_open_is_outside_replay(protocol_data: 
     assert order.scheduled_for == next_session
     assert order.status == "pending"
     assert order.limit_price == 10.20
-    assert order.reason == "entry_rule_awaiting_open"
+    assert order.reason == "next_session_day"
     assert order.attempt_count == 0
+    assert result.fills == ()
+
+
+def test_final_rebound_close_keeps_pending_and_untriggered_orders_distinct(
+    protocol_data: dict,
+) -> None:
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.protocol import DateWindow
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(symbols=("AAA", "BBB"), changes={(3, "AAA"): {"low": 9.80}})
+    signal_date, cutoff, next_session = (sample.calendar[index] for index in (0, 3, 4))
+    rule = EntryRule(kind="rebound_close", wait_sessions=3, rebound_bps=200)
+    signals = tuple(
+        Signal(symbol=symbol, signal_date=signal_date) for symbol in ("AAA", "BBB")
+    )
+    window = DateWindow(start=signal_date, end=cutoff)
+    result = _replay_entry_rule(protocol_data, sample, rule, signals=signals, window=window)
+    orders = {order.symbol: order for order in result.orders}
+    pending, untriggered = orders["AAA"], orders["BBB"]
+
+    assert pending.created_on == cutoff
+    assert (pending.status, pending.reason) == ("pending", "next_session_day")
+    assert pending.scheduled_for == next_session
+    assert pending.limit_price == 10.00
+    assert pending.requested_quantity == 600
+    assert pending.frozen_cash == 6000
+    assert pending.attempt_count == 0
+    assert (untriggered.status, untriggered.reason) == ("rejected", "entry_rule_no_trigger")
+    assert untriggered.scheduled_for is None
+    assert untriggered.limit_price is None
+    assert untriggered.requested_quantity == untriggered.frozen_cash == 0
     assert result.fills == ()
 
 

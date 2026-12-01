@@ -176,7 +176,6 @@ class _EntryRuleAccount(_SharedAccount):
             decision = decisions[signal.signal_id]
             entry = decision if isinstance(decision, EntryRequest) else None
             limit = buy_limits[signal.signal_id]
-            pending_reason = "entry_rule_awaiting_open" if limit is not None else "next_session_day"
             self.orders.append(
                 PortfolioOrder(
                     order_id="buy:" + signal.signal_id,
@@ -198,7 +197,7 @@ class _EntryRuleAccount(_SharedAccount):
                     ),
                     limit_price=float(limit) if limit is not None else None,
                     status="rejected" if isinstance(decision, str) else "pending",
-                    reason=decision if isinstance(decision, str) else pending_reason,
+                    reason=decision if isinstance(decision, str) else "next_session_day",
                     attempt_count=0,
                 )
             )
