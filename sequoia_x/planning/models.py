@@ -163,6 +163,7 @@ class ConditionalOrder(FrozenModel):
     minimum_price: float | None = None
     maximum_price: float | None = None
     limit_price: float | None = None
+    strategy_buy_limit: float | None = Field(default=None, gt=0)
     rules_source: str | None = None
     rules: SecurityState | None = None
     requested_quantity: int = Field(ge=0)
@@ -177,10 +178,16 @@ class ConditionalOrder(FrozenModel):
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
         # 从旧档案读取时保留原先参与内容哈希的字段集合。
-        for name in ("close_reserved_cash", "submission_reserved_cash"):
+        for name in ("strategy_buy_limit", "close_reserved_cash", "submission_reserved_cash"):
             if payload.get(name) is None:
                 payload.pop(name, None)
         return payload
+
+    @model_validator(mode="after")
+    def buy_limit_only_for_buys(self) -> "ConditionalOrder":
+        if self.strategy_buy_limit is not None and self.side != "buy":
+            raise ValueError("策略买入上限只适用于买单")
+        return self
 
 
 class PlanItem(FrozenModel):
