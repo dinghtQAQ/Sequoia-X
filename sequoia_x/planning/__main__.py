@@ -9,14 +9,30 @@ from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.statistics import load_report
 
 from .daily import MARKET_ZONE, generate_plan
-from .models import AccountSnapshot, MarketSnapshot, PlanRequest
+from .models import AccountSnapshot, DailyPlan, MarketSnapshot, PlanRequest
+from .operator_selection import FLAG_REBOUND_STUDY
 from .reporting import render_plan
 from .store import PlanStore
 
 
+def _archived_close(
+    store: PlanStore, study_id: str, on: date, account_id: str
+) -> DailyPlan | None:
+    return next(
+        (
+            frozen.plan
+            for frozen in reversed(store.history(study_id, on))
+            if frozen.plan.request.data_cutoff.astimezone(MARKET_ZONE).date() == on
+            and frozen.plan.account
+            and frozen.plan.account.account_id == account_id
+        ),
+        None,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Sequoia-X 已验证单策略的每日条件计划；历史回填使用 python main.py --backfill",
+        description="Sequoia-X 单策略每日条件计划；历史回填使用 python main.py --backfill",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     generate = commands.add_parser("generate", help="导入明确快照并追加冻结计划")
@@ -28,6 +44,9 @@ def main(argv: list[str] | None = None) -> None:
         default=datetime.now(MARKET_ZONE).date(),
     )
     generate.add_argument("--cutoff", type=datetime.fromisoformat)
+    generate.add_argument(
+        "--observation-start", type=date.fromisoformat, help="FLAG 反弹的手工账户启用日"
+    )
     generate.add_argument("--market", type=Path)
     generate.add_argument("--account", type=Path)
     generate.add_argument("--submission-account", type=Path, help="开盘集合竞价前的最新账户快照")
@@ -87,10 +106,27 @@ def main(argv: list[str] | None = None) -> None:
                 signal_date=args.signal_date,
                 data_cutoff=args.cutoff or (market.as_of if market else datetime.now(MARKET_ZONE)),
                 revision_reason=args.revision_reason,
+                observation_start=args.observation_start,
             )
+            operator = args.study_id == FLAG_REBOUND_STUDY
+            if request.observation_start and not operator:
+                raise ValueError("--observation-start 只用于 flag-rebound")
+            closing_plan = previous_signal_plan = None
+            if operator and account and market:
+                on = request.signal_date
+                if request.data_cutoff.astimezone(MARKET_ZONE).date() > on:
+                    closing_plan = _archived_close(store, args.study_id, on, account.account_id)
+                else:
+                    previous = next(
+                        (day for day in reversed(market.snapshot.calendar) if day < on), None
+                    )
+                    if previous:
+                        previous_signal_plan = _archived_close(
+                            store, args.study_id, previous, account.account_id
+                        )
             frozen = store.freeze(
                 generate_plan(
-                    ResearchRegistry(args.registry),
+                    None if operator else ResearchRegistry(args.registry),
                     request,
                     market=market,
                     account=account,
@@ -98,6 +134,8 @@ def main(argv: list[str] | None = None) -> None:
                     report=report,
                     input_errors=tuple(errors),
                     report_file_sha256=args.report_sha256 if report else None,
+                    closing_plan=closing_plan,
+                    previous_signal_plan=previous_signal_plan,
                 )
             )
         print(frozen.model_dump_json() if args.json else render_plan(frozen))

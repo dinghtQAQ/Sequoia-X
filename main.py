@@ -1,4 +1,4 @@
-"""日常入口生成经过研究准入的条件计划；--backfill 保留历史回填。"""
+"""生成每日条件计划；--backfill 保留历史回填。"""
 
 import argparse
 import socket

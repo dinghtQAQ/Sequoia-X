@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> None:
             )
         else:
             plans = PlanStore(args.plan_store)
-            registry = ResearchRegistry(args.registry)
+            registry = ResearchRegistry(args.registry) if args.registry.exists() else None
             market, report, errors = _inputs(args.market, args.report, args.report_sha256)
             if args.command == "close":
                 result = account.close(

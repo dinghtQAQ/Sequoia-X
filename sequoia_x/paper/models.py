@@ -4,9 +4,10 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder, DailyPlan
+from sequoia_x.planning.operator_selection import OperatorReference
 from sequoia_x.research.dataset import DailyBar, SecurityState
 from sequoia_x.research.protocol import DateWindow, FrozenModel
 from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt
@@ -138,6 +139,14 @@ class PaperStarted(FrozenModel):
     kind: Literal["started"] = "started"
     recorded_at: datetime
     config: PaperConfig
+    operator_reference: OperatorReference | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.operator_reference is None:
+            payload.pop("operator_reference", None)
+        return payload
 
 
 class PaperAlert(FrozenModel):
@@ -161,12 +170,34 @@ class PaperSubmission(FrozenModel):
     close_plan_id: str
     plan_id: str
     input_id: str
-    baseline_report_id: str
-    plan_report_sha256: str
+    baseline_report_id: str | None
+    plan_report_sha256: str | None
     plan_report_file_sha256: str | None
     account: AccountSnapshot
     orders: tuple[PaperOrder, ...]
     action_ids: tuple[str, ...]
+    operator_reference_id: str | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.operator_reference_id is None:
+            payload.pop("operator_reference_id", None)
+        return payload
+
+    @model_validator(mode="after")
+    def validate_reference(self) -> "PaperSubmission":
+        if self.operator_reference_id is not None:
+            if any(
+                value is not None
+                for value in (
+                    self.baseline_report_id, self.plan_report_sha256, self.plan_report_file_sha256
+                )
+            ):
+                raise ValueError("用户选用申报不能绑定历史研究报告")
+        elif self.baseline_report_id is None or self.plan_report_sha256 is None:
+            raise ValueError("纸面申报缺少冻结的策略来源")
+        return self
 
 
 class PaperSubmissionDraft(FrozenModel):
@@ -230,6 +261,18 @@ class PaperDay(FrozenModel):
     orders: tuple[PaperOrderResult, ...]
     lots: tuple[PaperLot, ...]
     actions: tuple[PaperAction, ...]
+    operator_reference: OperatorReference | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.operator_reference is None:
+            payload.pop("operator_reference", None)
+        return payload
+
+    @property
+    def strategy_reference(self) -> PaperBaseline | OperatorReference | None:
+        return self.baseline or self.operator_reference
 
 
 class PaperCloseDraft(FrozenModel):
@@ -302,6 +345,14 @@ class PaperReport(FrozenModel):
     next_review_date: date | None
     evidence_gaps: tuple[str, ...]
     assumption: str = "按已冻结限价、费用、滑点及日成交量上界模拟开盘；无法验证实盘排队和撮合。"
+    operator_reference: OperatorReference | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.operator_reference is None:
+            payload.pop("operator_reference", None)
+        return payload
 
 
 class PaperReview(FrozenModel):
