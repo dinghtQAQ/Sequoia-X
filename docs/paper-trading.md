@@ -1,6 +1,6 @@
 # 逐日纸面交易
 
-纸面账户用已确认的单策略和每日计划模拟执行。账本单独存储现金、模拟委托和成交、
+纸面账户用已启用的单策略和每日计划模拟执行。账本单独存储现金、模拟委托和成交、
 持仓、应收及净值。成交复用研究的原始价格、交易日历、T+1、限价、数量、按日费用、
 滑点与日成交量上界。日线无法观测开盘排队和实际可成交量。结果标记为
 `paper_trading`，历史对照标记为 `historical_simulation`。
@@ -28,7 +28,7 @@
 python -m sequoia_x.paper init /path/to/paper-account.json
 ```
 
-首日收盘后提供 [每日计划的行情输入](daily-plan.md#行情输入-marketsnapshot)、
+研究通过版本在首日收盘后提供 [每日计划的行情输入](daily-plan.md#行情输入-marketsnapshot)、
 研究登记簿和已采用报告。纸面账户以自身现金和持仓生成 `AccountSnapshot`。
 报告文件须提供登记时的原始 SHA256。首个合格计划要求初始现金与通过版本一致，
 观察从冻结研究数据截止之后开始。当前可见研究登记簿缺少已采用报告时，日结
@@ -70,6 +70,31 @@ python -m sequoia_x.paper submit --market /path/to/pre-open-market.json \
 `sequoia_x.planning show` 查看。已有研究执行指纹变化时，恢复原契约后才能继续核对
 这一账户。采用新版后，旧账户只按仍可核对的原通过契约处理存量退出，新版测量
 使用独立账户。新版在盘前到来时，原收盘候选与触发留在存档中，旧买单停止申报。
+
+## FLAG 收盘反弹的独立账户
+
+为 #18 的用户选用版本创建新的账户配置。将示例中的 `account_id` 改为独立标识，
+`study_id` 填 `flag-rebound`，`initial_cash` 填 `100000.00`，`first_session` 填实际准备
+开始观察的市场交易日，最早为 2026-12-01。复核日期须晚于首日。历史行情保留至少
+40 + 3 个市场交易日和下一市场交易日，供应与每日计划相同的沪主板证券池及核实状态。
+首次收盘和日后续跑均使用该账户的实际观察起点。 [FLAG 每日计划](daily-plan.md#用户选用的-flag-收盘反弹)
+
+```sh
+python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite \
+  init /path/to/flag-rebound-account.json
+python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite \
+  close --market /path/to/close-market.json --plan-store /path/to/flag-rebound-paper-plans.sqlite
+python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite \
+  submit --market /path/to/pre-open-market.json --plan-store /path/to/flag-rebound-paper-plans.sqlite
+python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite report
+```
+
+收盘冻结和次日上海时间 09:15 前的申报核对沿用同一流程，可省略研究登记簿和研究报告。
+只有及时冻结的信号才能接续观察，等待确认期间没有买单和资金预留。确认后按上一收盘
+冻结的策略上限和盘前核实的报单规则模拟一次，未成交或部分成交的余量到期。行情缺失
+时记下告警或执行覆盖缺口。`PaperDay` 和纸面报告保存 `operator_reference`，申报历史用
+`operator_reference_id` 对应其中的策略指纹。历史报告对照和偏差只用于有有效历史报告的
+账户，FLAG 用户选用账户的 `historical_reference` 和 `deviation` 均为空。
 
 ## 暂停、重跑与人工干预
 

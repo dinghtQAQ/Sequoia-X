@@ -14,6 +14,9 @@ from pydantic import (
 
 from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.protocol import FrozenModel
+from sequoia_x.research.replay import Signal
+
+from .operator_selection import OperatorReference
 
 SELL_FEE_RULE = (
     "单笔卖出所得不足以支付费用时，差额由冻结买单后本批共用的现金按撮合顺序支付"
@@ -25,6 +28,14 @@ class PlanRequest(FrozenModel):
     signal_date: date
     data_cutoff: datetime
     revision_reason: str = "日常计算"
+    observation_start: date | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.observation_start is None:
+            payload.pop("observation_start", None)
+        return payload
 
     @field_validator("data_cutoff")
     @classmethod
@@ -183,6 +194,14 @@ class ConditionalOrder(FrozenModel):
         return payload
 
 
+class FlagEntryObservation(FrozenModel):
+    signal: Signal
+    status: Literal["waiting", "confirmed", "cancelled"]
+    resolved_on: date
+    reason: str | None = None
+    buy_limit: float | None = None
+
+
 class PlanItem(FrozenModel):
     item_id: str
     kind: Literal["candidate", "position", "order"]
@@ -209,6 +228,14 @@ class PlanItem(FrozenModel):
     max_position_fraction: float | None = None
     holding_sessions: int | None = None
     exit_not_before: date | None = None
+    entry_observation: FlagEntryObservation | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.entry_observation is None:
+            payload.pop("entry_observation", None)
+        return payload
 
 
 class DailyPlan(FrozenModel):
@@ -247,11 +274,21 @@ class DailyPlan(FrozenModel):
     rules_as_of: datetime | None = None
     submission_account: AccountSnapshot | None = None
     shared_sell_fee_deficit_cash: float | None = Field(default=None, ge=0)
+    operator_reference: OperatorReference | None = None
+    signal_input_id: str | None = None
+    previous_signal_plan_id: str | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
-        for name in ("rules_as_of", "submission_account", "shared_sell_fee_deficit_cash"):
+        for name in (
+            "rules_as_of",
+            "submission_account",
+            "shared_sell_fee_deficit_cash",
+            "operator_reference",
+            "signal_input_id",
+            "previous_signal_plan_id",
+        ):
             if payload.get(name) is None:
                 payload.pop(name, None)
         return payload

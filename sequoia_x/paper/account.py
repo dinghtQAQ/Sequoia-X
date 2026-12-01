@@ -8,11 +8,17 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
-from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_strategy
+from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_plan_strategy
 from sequoia_x.planning.daily import MARKET_ZONE, OPENING_AUCTION_START, generate_plan
-from sequoia_x.planning.models import DailyPlan, MarketSnapshot, PlanItem, PlanRequest
+from sequoia_x.planning.models import DailyPlan, MarketSnapshot, PlanRequest
+from sequoia_x.planning.operator_selection import (
+    FLAG_REBOUND,
+    FLAG_REBOUND_STUDY,
+    OperatorReference,
+)
+from sequoia_x.planning.revisions import frozen_order_conflicts, signal_input_id
 from sequoia_x.planning.store import PlanStore
-from sequoia_x.research.dataset import SecurityState, audit_dataset
+from sequoia_x.research.dataset import audit_dataset
 from sequoia_x.research.entry_allocation import cash_amount
 from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.statistics import BaselineReport, implementation_fingerprint
@@ -50,16 +56,22 @@ from .settlement import (
 )
 
 CLOSE = time(15)
+# 24c31c2 的历史已批准入口在此版本保持相同的订单契约。
+_PRE_REBOUND_PLANNER = "46deca21564a9ce002d03f664a834d1d72f19f030f183ff62e67ad8d6ddb8216"
 
 
 def _market_now() -> datetime:
     return datetime.now(MARKET_ZONE)
 
 
-def _config(events: tuple[PaperEvent, ...]) -> PaperConfig:
+def _started(events: tuple[PaperEvent, ...]) -> PaperStarted:
     if not events or not isinstance(events[0], PaperStarted):
         raise ValueError("须先初始化独立纸面账户")
-    return events[0].config
+    return events[0]
+
+
+def _config(events: tuple[PaperEvent, ...]) -> PaperConfig:
+    return _started(events).config
 
 
 def _days(events: tuple[PaperEvent, ...]) -> tuple[PaperDay, ...]:
@@ -131,20 +143,6 @@ def _session_data_id(market: MarketSnapshot, on: date) -> str:
     return "sha256:" + sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _signal_input_id(market: MarketSnapshot, on: date, next_session: date) -> str:
-    # A pre-open revision may add verified facts about the next auction.
-    snapshot = market.snapshot
-    signal_input = snapshot.model_copy(
-        update={
-            "calendar": tuple(day for day in snapshot.calendar if day <= next_session),
-            "states": tuple(state for state in snapshot.states if state.effective_date <= on),
-            "actions": tuple(action for action in snapshot.actions if action.ex_date <= on),
-        }
-    )
-    identity = (signal_input.snapshot_id, market.as_of.isoformat())
-    return "sha256:" + sha256(json.dumps(identity).encode()).hexdigest()
-
-
 def _actions_for(market: MarketSnapshot, on: date, lots: tuple[PaperLot, ...]) -> tuple[str, ...]:
     symbols = {lot.symbol for lot in lots if lot.quantity}
     return tuple(
@@ -180,6 +178,15 @@ def _baseline(approved: ApprovedStrategy, report_file_sha256: str | None) -> Pap
         research_review_schedule=schedule,
         historical_metrics=report.candidate,
     )
+
+
+def _paper_reference(
+    active: ApprovedStrategy | OperatorReference, report_file_sha256: str | None
+) -> PaperBaseline | OperatorReference:
+    if isinstance(active, OperatorReference):
+        return active
+    return _baseline(active, report_file_sha256)
+
 
 
 def _can_exit_original(
@@ -228,6 +235,7 @@ def _candidates(plan: DailyPlan) -> tuple[tuple, ...]:
             item.raw_close,
             item.raw_close_date,
             item.ordering_basis,
+            item.entry_observation,
             (
                 item.order.trigger,
                 item.order.requested_quantity,
@@ -240,66 +248,6 @@ def _candidates(plan: DailyPlan) -> tuple[tuple, ...]:
         for item in plan.items
         if item.kind == "candidate"
     )
-
-
-def _known_rule_facts(rule: SecurityState) -> dict[str, object]:
-    excluded = {"available_on"}
-    if rule.limit_rule == "unknown":
-        excluded.update(("limit_rule", "limit_up", "limit_down"))
-    if rule.board.startswith("UNVERIFIED"):
-        excluded.add("board")
-    return rule.model_dump(exclude=excluded, exclude_none=True)
-
-
-def _order_conflict_reasons(close_item: PlanItem, revised_item: PlanItem) -> tuple[str, ...]:
-    close_order = close_item.order
-    revised_order = revised_item.order
-    if close_order is None or revised_order is None:
-        return ()
-
-    reasons = []
-    prefix = f"{close_item.item_id}:{close_item.symbol}"
-    for field in ("side", "session", "valid_until", "trigger"):
-        if getattr(close_order, field) != getattr(revised_order, field):
-            reasons.append(f"{prefix}:{field}")
-
-    close_rule = close_order.rules
-    revised_rule = revised_order.rules
-    if close_rule is not None and revised_rule is not None:
-        revised_facts = _known_rule_facts(revised_rule)
-        reasons.extend(
-            f"{prefix}:rules.{field}"
-            for field, value in _known_rule_facts(close_rule).items()
-            if field in revised_facts and value != revised_facts[field]
-        )
-
-    for field in ("minimum_price", "maximum_price", "limit_price"):
-        close_value = getattr(close_order, field)
-        revised_value = getattr(revised_order, field)
-        if (
-            close_value is not None
-            and revised_value is not None
-            and close_value != revised_value
-        ):
-            reasons.append(f"{prefix}:{field}")
-    return tuple(reasons)
-
-
-def _frozen_order_conflicts(close: DailyPlan, revised: DailyPlan) -> tuple[str, ...]:
-    revised_orders = {item.item_id: item for item in revised.items if item.order is not None}
-    reasons = []
-    for close_item in close.items:
-        if close_item.order is None:
-            continue
-        revised_item = revised_orders.get(close_item.item_id)
-        if revised_item is None:
-            if close_item.order.planned_quantity:
-                reasons.append(
-                    f"{close_item.item_id}:{close_item.symbol}:missing_revised_order"
-                )
-            continue
-        reasons.extend(_order_conflict_reasons(close_item, revised_item))
-    return tuple(dict.fromkeys(reasons))
 
 
 def _retain_close_candidates(plan: DailyPlan, close: DailyPlan) -> DailyPlan:
@@ -327,7 +275,7 @@ def _retain_close_candidates(plan: DailyPlan, close: DailyPlan) -> DailyPlan:
 def _order_batch(
     plan: DailyPlan,
     on: date,
-    baseline: PaperBaseline,
+    reference: PaperBaseline | OperatorReference,
     *,
     exit_only: bool,
 ) -> tuple[PaperOrder, ...]:
@@ -348,15 +296,30 @@ def _order_batch(
             or terms.valid_until != on
         ):
             raise ReconciliationError("订单缺少信号、策略或该 DAY 批次的有效期")
+        if isinstance(reference, PaperBaseline):
+            source_matches = (
+                item.protocol_id == reference.protocol_id
+                and item.experiment_id == reference.experiment_id
+                and item.report_id == reference.report_id
+            )
+        else:
+            source_matches = plan.operator_reference == reference
+            if terms.side == "buy":
+                observation = item.entry_observation
+                source_matches = bool(
+                    source_matches
+                    and observation
+                    and observation.resolved_on == plan.request.signal_date
+                    and observation.buy_limit is not None
+                    and observation.buy_limit == getattr(terms, "strategy_buy_limit", None)
+                )
         if (
-            item.strategy_version != baseline.strategy_version
-            or item.protocol_id != baseline.protocol_id
-            or item.experiment_id != baseline.experiment_id
-            or item.report_id != baseline.report_id
-            or item.execution_policy_id != baseline.execution.policy_id
+            not source_matches
+            or item.strategy_version != reference.strategy_version
+            or item.execution_policy_id != reference.execution.policy_id
             or (exit_only and terms.side != "sell")
         ):
-            raise ReconciliationError("申报批次的订单与纸面账户的原通过契约不一致")
+            raise ReconciliationError("申报批次的订单与纸面账户的冻结策略契约不一致")
         result.append(
             PaperOrder(
                 order_id=f"{on}:{terms.side}:{item.signal_id}",
@@ -384,8 +347,9 @@ class PaperAccount:
             raise ValueError("前瞻纸面账户只使用运行环境的实际时钟")
         return PlanRequest.zoned((self._clock or _market_now)()).astimezone(MARKET_ZONE)
 
-    def _check_archives(self, plans: PlanStore, registry: ResearchRegistry) -> None:
-        if self._journal.path.resolve() in (plans.path.resolve(), registry.path.resolve()):
+    def _check_archives(self, plans: PlanStore, registry: ResearchRegistry | None) -> None:
+        ledger = self._journal.path.resolve()
+        if ledger == plans.path.resolve() or (registry and ledger == registry.path.resolve()):
             raise ValueError("纸面账本必须与计划存档和研究登记簿分开")
 
     def start(self, config: PaperConfig) -> PaperStarted:
@@ -398,7 +362,15 @@ class PaperAccount:
                 raise ValueError("纸面账户和复核日期已冻结")
             if now.date() > config.first_session:
                 raise ValueError("首个市场会话不能回填")
-            started = PaperStarted(recorded_at=now, config=config)
+            reference = FLAG_REBOUND if config.study_id == FLAG_REBOUND_STUDY else None
+            if reference:
+                if config.first_session < reference.effective_from:
+                    raise ValueError(f"FLAG 反弹纸面起始会话须自 {reference.effective_from} 起")
+                if cash_amount(config.initial_cash) != cash_amount(
+                    reference.trading.initial_capital
+                ):
+                    raise ValueError("FLAG 反弹纸面账户的起始资金须为 100000 元")
+            started = PaperStarted(recorded_at=now, config=config, operator_reference=reference)
             self._journal.append(connection, started)
             return started
 
@@ -436,7 +408,7 @@ class PaperAccount:
     def close(
         self,
         plans: PlanStore,
-        registry: ResearchRegistry,
+        registry: ResearchRegistry | None,
         market: MarketSnapshot | None,
         *,
         report: BaselineReport | None = None,
@@ -446,7 +418,8 @@ class PaperAccount:
     ) -> PaperDay | PaperAlert:
         self._check_archives(plans, registry)
         with self._journal.write() as (connection, events):
-            config = _config(events)
+            started = _started(events)
+            config = started.config
             now = self._now(config)
             on = session or now.date()
             days = _days(events)
@@ -483,14 +456,19 @@ class PaperAccount:
                     "changed_observed_history", ("已记录行情、状态、公司行动或日历发生变化",)
                 )
 
-            baseline = last.baseline if last else None
-            if baseline and baseline.research_fingerprint != implementation_fingerprint():
+            frozen_reference = last.strategy_reference if last else started.operator_reference
+            if (
+                isinstance(frozen_reference, PaperBaseline)
+                and frozen_reference.research_fingerprint != implementation_fingerprint()
+            ):
                 return alert(
                     "execution_implementation_changed",
                     ("当前研究执行实现与冻结对照指纹不一致",),
                 )
-            if baseline and market.snapshot.manifest.universe_id != baseline.universe_id:
-                return alert("observed_universe_mismatch", ("收盘行情股票池与冻结对照不一致",))
+            if frozen_reference and (
+                market.snapshot.manifest.universe_id != frozen_reference.universe_id
+            ):
+                return alert("observed_universe_mismatch", ("收盘行情股票池与冻结策略不一致",))
             prior_lots = outstanding(last.lots) if last else ()
             acquired = min(
                 (lot.acquired_on for lot in prior_lots if lot.quantity),
@@ -534,7 +512,7 @@ class PaperAccount:
                     submitted.orders if submitted else (),
                     market.snapshot,
                     on,
-                    baseline.execution if baseline else None,
+                    frozen_reference.execution if frozen_reference else None,
                     cancellations=cancellations,
                     excluded=exclusion is not None,
                 )
@@ -585,26 +563,37 @@ class PaperAccount:
             exit_only = False
             day_reasons = [f"执行覆盖缺口：{gap}" for gap in gaps]
             if now.date() == on:
-                request = PlanRequest(study_id=config.study_id, signal_date=on, data_cutoff=now)
-                approved, _ = resolve_strategy(registry, request, report)
+                using_operator = config.study_id == FLAG_REBOUND_STUDY
+                request = PlanRequest(
+                    study_id=config.study_id,
+                    signal_date=on,
+                    data_cutoff=now,
+                    observation_start=config.first_session if using_operator else None,
+                )
+                active, _ = resolve_plan_strategy(registry, request, report)
                 reference = None
-                if approved:
-                    reference = _baseline(approved, report_file_sha256)
-                    if baseline and reference != baseline:
-                        exit_only = _can_exit_original(
-                            registry,
-                            request,
-                            baseline,
-                            approved,
-                            account.lots,
+                if active:
+                    reference = _paper_reference(active, report_file_sha256)
+                    if frozen_reference and reference != frozen_reference:
+                        exit_only = bool(
+                            registry
+                            and isinstance(frozen_reference, PaperBaseline)
+                            and isinstance(active, ApprovedStrategy)
+                            and _can_exit_original(
+                                registry, request, frozen_reference, active, account.lots
+                            )
                         )
                         if not exit_only:
-                            data_errors.append("通过版本或报告与本账户冻结对照不一致")
-                    if baseline is None:
+                            data_errors.append("策略来源与本账户冻结契约不一致")
+                    if frozen_reference is None and isinstance(reference, PaperBaseline):
                         if reference.initial_capital != cash_amount(config.initial_cash):
                             data_errors.append("纸面起始资金与通过版本不一致")
                         if config.first_session <= reference.research_data_cutoff:
                             data_errors.append("纸面观察与历史研究数据窗口重叠")
+                previous_signal_plan = (
+                    plans.get(last.plan_id).plan
+                    if using_operator and last and last.plan_id else None
+                )
                 plan = generate_plan(
                     registry,
                     request,
@@ -613,9 +602,10 @@ class PaperAccount:
                     report=report,
                     report_file_sha256=report_file_sha256,
                     input_errors=tuple(data_errors),
+                    previous_signal_plan=previous_signal_plan,
                 )
-                if baseline is None and plan.status in ("ready", "no_candidates"):
-                    baseline = reference
+                if frozen_reference is None and plan.status in ("ready", "no_candidates"):
+                    frozen_reference = reference
                 day_reasons.extend(plan.reasons)
             else:
                 day_reasons.append("迟到观察；未补发历史计划")
@@ -636,7 +626,7 @@ class PaperAccount:
                 status="paused" if day_reasons or valuation_reasons else "reconciled",
                 reasons=tuple(dict.fromkeys((*day_reasons, *valuation_reasons))),
                 input_id=market.snapshot_id,
-                signal_input_id=_signal_input_id(market, on, next_session),
+                signal_input_id=signal_input_id(market, on, next_session),
                 session_data_id=_session_data_id(market, on),
                 market_snapshot_id=market.snapshot.snapshot_id,
                 market_as_of=market.as_of,
@@ -646,7 +636,10 @@ class PaperAccount:
                 receivables_value=account.receivables_value,
                 costs=account.costs,
                 account=snapshot,
-                baseline=baseline,
+                baseline=frozen_reference if isinstance(frozen_reference, PaperBaseline) else None,
+                operator_reference=(
+                    frozen_reference if isinstance(frozen_reference, OperatorReference) else None
+                ),
                 plan_id=plan.plan_id if plan else None,
                 submission_plan_id=submitted.plan_id if submitted else None,
                 excluded_submission=exclusion is not None,
@@ -694,7 +687,7 @@ class PaperAccount:
     def submit(
         self,
         plans: PlanStore,
-        registry: ResearchRegistry,
+        registry: ResearchRegistry | None,
         market: MarketSnapshot | None,
         *,
         report: BaselineReport | None = None,
@@ -708,6 +701,10 @@ class PaperAccount:
             on = now.date()
             input_id = market.snapshot_id if market else None
             alert = self._alerts(connection, events, now, on, "submit", input_id)
+            using_operator = config.study_id == FLAG_REBOUND_STUDY
+            if using_operator:
+                report = None
+                report_file_sha256 = None
             report_sha = sha256(report.model_dump_json().encode()).hexdigest() if report else None
             existing = _submission(events, on)
             if existing:
@@ -731,8 +728,9 @@ class PaperAccount:
             if last is None or last.next_session != on or last.plan_id is None:
                 return alert("missing_close_plan", ("缺少与该会话相连的已登记收盘计划",))
             close_plan = plans.get(last.plan_id)
-            if last.baseline is None or not _usable_plan(close_plan.plan, last.exit_only):
-                return alert("blocked_close_plan", close_plan.plan.reasons or ("没有冻结通过版本",))
+            frozen_reference = last.strategy_reference
+            if frozen_reference is None or not _usable_plan(close_plan.plan, last.exit_only):
+                return alert("blocked_close_plan", close_plan.plan.reasons or ("没有冻结策略",))
             if input_errors:
                 return alert("invalid_submission_input", input_errors)
             if market is None:
@@ -741,7 +739,7 @@ class PaperAccount:
                 return alert(
                     "submission_sync_failed", ("单股同步失败：" + ",".join(market.sync_failures),)
                 )
-            if _signal_input_id(market, last.session, on) != last.signal_input_id:
+            if signal_input_id(market, last.session, on) != last.signal_input_id:
                 return alert("changed_signal_input", ("申报输入改变了收盘已冻结的信号行情或日历",))
             if close_plan.plan.plan_id != last.plan_id or close_plan.plan.account != last.account:
                 return alert("close_account_mismatch", ("冻结计划未使用该日纸面账户快照",))
@@ -750,24 +748,24 @@ class PaperAccount:
                 signal_date=last.session,
                 data_cutoff=now,
                 revision_reason="纸面申报前核对",
+                observation_start=config.first_session if using_operator else None,
             )
-            approved, reasons = resolve_strategy(registry, request, report)
-            if approved is None:
+            active, reasons = resolve_plan_strategy(registry, request, report)
+            if active is None:
                 return alert("approval_unavailable", reasons)
             prior_lots = outstanding(last.lots)
-            reference = _baseline(approved, report_file_sha256)
-            exit_only = reference != last.baseline
-            if exit_only and not _can_exit_original(
-                registry,
-                request,
-                last.baseline,
-                approved,
-                prior_lots,
+            reference = _paper_reference(active, report_file_sha256)
+            exit_only = reference != frozen_reference
+            if exit_only and not (
+                registry
+                and isinstance(frozen_reference, PaperBaseline)
+                and isinstance(active, ApprovedStrategy)
+                and _can_exit_original(registry, request, frozen_reference, active, prior_lots)
             ):
-                return alert("baseline_mismatch", ("申报对照与收盘冻结对照不一致",))
+                return alert("baseline_mismatch", ("申报策略与收盘冻结策略不一致",))
             if last.exit_only and not exit_only:
                 return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
-            changed_exit_approval = exit_only and (
+            changed_exit_approval = exit_only and isinstance(reference, PaperBaseline) and (
                 reference.report_sha256 != close_plan.plan.report_sha256
                 or report_file_sha256 != close_plan.plan.report_file_sha256
             )
@@ -798,20 +796,24 @@ class PaperAccount:
                 submission_account=opening_account,
                 report=report,
                 report_file_sha256=report_file_sha256,
+                closing_plan=close_plan.plan,
             )
             if not _usable_plan(plan, exit_only):
                 return alert("blocked_submission_plan", plan.reasons or ("申报计划未就绪",))
-            if plan.planner_fingerprint != close_plan.plan.planner_fingerprint:
+            if plan.planner_fingerprint != close_plan.plan.planner_fingerprint and not (
+                isinstance(frozen_reference, PaperBaseline)
+                and close_plan.plan.planner_fingerprint == _PRE_REBOUND_PLANNER
+            ):
                 return alert("planner_implementation_changed", ("收盘后计划实现指纹已变化",))
             if changed_exit_approval:
                 plan = _retain_close_candidates(plan, close_plan.plan)
-            conflicts = _frozen_order_conflicts(close_plan.plan, plan)
+            conflicts = frozen_order_conflicts(close_plan.plan, plan)
             if conflicts:
                 return alert("frozen_order_terms_conflict", conflicts)
             if _candidates(plan) != _candidates(close_plan.plan):
                 return alert("changed_frozen_candidates", ("盘前修订不能更改收盘候选与入场请求",))
             try:
-                orders = _order_batch(plan, on, last.baseline, exit_only=exit_only)
+                orders = _order_batch(plan, on, frozen_reference, exit_only=exit_only)
             except ReconciliationError as error:
                 return alert("invalid_order_batch", (str(error),))
             if (
@@ -830,7 +832,7 @@ class PaperAccount:
                 )
             if input_id is None:
                 raise ReconciliationError("申报缺少输入指纹")
-            gaps = submission_gaps(orders, opening, last.baseline.execution)
+            gaps = submission_gaps(orders, opening, frozen_reference.execution)
             record = PaperSubmission(
                 exit_only=exit_only,
                 status="paused" if gaps else "registered",
@@ -840,8 +842,17 @@ class PaperAccount:
                 close_plan_id=last.plan_id,
                 plan_id=plan.plan_id,
                 input_id=input_id,
-                baseline_report_id=last.baseline.report_id,
-                plan_report_sha256=sha256(approved.report.model_dump_json().encode()).hexdigest(),
+                baseline_report_id=(
+                    frozen_reference.report_id
+                    if isinstance(frozen_reference, PaperBaseline) else None
+                ),
+                operator_reference_id=(
+                    frozen_reference.strategy_fingerprint
+                    if isinstance(frozen_reference, OperatorReference) else None
+                ),
+                plan_report_sha256=(
+                    reference.report_sha256 if isinstance(reference, PaperBaseline) else None
+                ),
                 plan_report_file_sha256=report_file_sha256,
                 account=opening_account,
                 orders=orders,

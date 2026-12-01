@@ -15,6 +15,7 @@ from .models import (
     PaperLot,
     PaperReport,
     PaperReview,
+    PaperStarted,
 )
 from .settlement import ZERO
 
@@ -70,6 +71,10 @@ def summarize(
     initial = cash_amount(config.initial_cash)
     nav = last.nav if last else initial
     baseline = last.baseline if last else None
+    first = events[0] if events else None
+    operator = last.operator_reference if last else (
+        first.operator_reference if isinstance(first, PaperStarted) else None
+    )
     settle_next = last.next_session if last else config.first_session
     unsettled = settle_next if now >= datetime.combine(settle_next, time(15), now.tzinfo) else None
     open_lots = tuple(lot for lot in last.lots if lot.quantity) if last else ()
@@ -119,7 +124,7 @@ def summarize(
     )
     minimum = config.minimum_mature_signal_dates
     incomplete = (
-        not baseline
+        not (baseline or operator)
         or bool(paused)
         or unsettled is not None
         or bool(early)
@@ -127,7 +132,7 @@ def summarize(
     )
     minimum_met = len(cohorts) >= minimum if minimum is not None else None
     gaps = ["尚未取得前瞻样本的依赖调整、有效样本及功效证据"]
-    if baseline is None:
+    if baseline is None and operator is None:
         gaps.append("无可核对的已采用历史对照")
     if len(days) - first_entry < 60:
         gaps.append("自首笔入场起尚未观察满 60 个市场交易日")
@@ -195,6 +200,7 @@ def summarize(
         open_exposure=float((market_value + receivables) / nav) if last else None,
         unexitable_exposure=float(unavailable / nav) if last else None,
         historical_reference=baseline,
+        operator_reference=operator,
         deviation=deviation,
         observed_events=observed,
         missing_required_events=missing_events,
