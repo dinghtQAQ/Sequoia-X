@@ -302,6 +302,7 @@ class _Lot:
     signal: Signal
     quantity: int = 0
     entry_quantity: int = 0
+    entry_price: Decimal | None = None
     entry_date: date | None = None
     entry_index: int | None = None
     exit_date: date | None = None
@@ -499,6 +500,7 @@ class _SharedAccount:
                 lot.entry_cash = -_amount(fill.cash_delta)
                 lot.costs += costs
                 assert fill.market_price is not None
+                lot.entry_price = _amount(Decimal(str(fill.price)))
                 lot.last_market_value = _amount(Decimal(str(fill.market_price)) * fill.quantity)
             reason = fill.reason
             if fill.quantity < fill.submitted_quantity:
