@@ -1298,7 +1298,7 @@ def risk_warning_limit_diagnostic(
 def _known_gap_exposure_summary(rows: list[dict]) -> dict:
     exposures = []
     initial_capitals = set()
-    observed_net_pnls = []
+    observed_net_pnls_by_account = []
     seen: dict[tuple[str, str, str, str], dict] = {}
     for row in rows:
         for side in ("baseline", "candidate"):
@@ -1326,18 +1326,29 @@ def _known_gap_exposure_summary(rows: list[dict]) -> dict:
                 }
                 seen[key] = record
                 exposures.append(record)
-                observed_net_pnls.extend(
+                account_pnls = [
                     trade["net_pnl"]
                     for trade in exposure["trades"]
                     if trade.get("symbol") == KNOWN_GAP_SYMBOL
                     and trade.get("status") == "closed"
                     and trade.get("net_pnl") is not None
-                )
-    observed_total = sum(observed_net_pnls) if observed_net_pnls else None
+                ]
+                if account_pnls:
+                    observed_net_pnls_by_account.append(sum(account_pnls))
+    observed_total = (
+        sum(observed_net_pnls_by_account)
+        if observed_net_pnls_by_account
+        else None
+    )
+    observed_worst = (
+        min(observed_net_pnls_by_account)
+        if observed_net_pnls_by_account
+        else None
+    )
     initial_capital = min(initial_capitals) if len(initial_capitals) == 1 else None
     observed_share = (
-        abs(observed_total) / initial_capital
-        if observed_total is not None and initial_capital
+        abs(observed_worst) / initial_capital
+        if observed_worst is not None and initial_capital
         else None
     )
     return {
@@ -1348,19 +1359,23 @@ def _known_gap_exposure_summary(rows: list[dict]) -> dict:
         "comparison_exposure_records": sum(
             record["comparison_occurrences"] for record in exposures
         ),
-        "observed_closed_net_pnl_cny": observed_total,
+        "observed_closed_net_pnl_by_account_cny": observed_net_pnls_by_account,
+        "observed_worst_account_net_pnl_cny": observed_worst,
+        "observed_total_closed_net_pnl_cny": observed_total,
         "observed_initial_capital_cny": initial_capital,
-        "observed_loss_share_of_initial_capital": observed_share,
+        "observed_worst_account_loss_share_of_initial_capital": observed_share,
         "accounts": exposures,
         "note": (
             "The frozen adapter is known not to support the 2026-07-14 603826 "
             "stock-plus-cash event. Any exposure is reported, not repaired in this ticket."
         ),
         "sensitivity_boundary": (
-            "The observed closed net P&L is the sealed adapter's loss magnitude, not an "
-            "estimate of the missing corporate-action adjustment. It is not added to or "
-            "subtracted from any candidate return and does not make the used history "
-            "adoption evidence."
+            "The per-account observed closed net P&L is the sealed adapter's loss "
+            "magnitude, not an estimate of the missing corporate-action adjustment. "
+            "The same 603826 trade appears in the min and max cash-model baselines, so "
+            "the total across accounts is not a portfolio loss. The figure is not added "
+            "to or subtracted from any candidate return and does not make the used "
+            "history adoption evidence."
         ),
     }
 
@@ -1577,9 +1592,11 @@ def _compact_gap_exposure(exposure: dict) -> dict:
             "has_exposure",
             "unique_account_count",
             "comparison_exposure_records",
-            "observed_closed_net_pnl_cny",
+            "observed_closed_net_pnl_by_account_cny",
+            "observed_worst_account_net_pnl_cny",
+            "observed_total_closed_net_pnl_cny",
             "observed_initial_capital_cny",
-            "observed_loss_share_of_initial_capital",
+            "observed_worst_account_loss_share_of_initial_capital",
             "note",
             "sensitivity_boundary",
         )
