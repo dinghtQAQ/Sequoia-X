@@ -1603,6 +1603,188 @@ def _compact_gap_exposure(exposure: dict) -> dict:
     } | {"accounts": accounts}
 
 
+def _compact_account(account: dict) -> dict:
+    def grouped(reasons: list[str]) -> dict[str, int]:
+        groups: dict[str, int] = {}
+        for reason in reasons:
+            if reason.startswith("执行模型或输入未覆盖:"):
+                group = "执行模型或输入未覆盖:" + reason.rsplit(":", 1)[-1]
+            elif reason.startswith(("buy:", "sell:")):
+                group = reason.rsplit(":", 1)[-1]
+            else:
+                group = reason.split("：", 1)[0]
+            groups[group] = groups.get(group, 0) + 1
+        return groups
+
+    qualification_reasons = list(account.get("qualification_reasons") or [])
+    execution_reasons = list(account.get("execution_reasons") or [])
+    metric_names = (
+        "annualized_net_return",
+        "average_loss",
+        "average_win",
+        "closed_trades",
+        "max_drawdown",
+        "net_expectancy",
+        "net_win_rate",
+        "open_exposure",
+        "portfolio_net_return",
+        "total_costs",
+        "turnover",
+        "unexitable_exposure",
+    )
+    selected = {
+        "strategy_version": account.get("strategy_version"),
+        "metrics": {
+            name: account.get("metrics", {}).get(name) for name in metric_names
+        },
+        "coverage": _stable_coverage(account.get("coverage", {})),
+        "data_qualified": account.get("data_qualified"),
+        "execution_qualified": account.get("execution_qualified"),
+        "qualification_reason_count": len(qualification_reasons),
+        "qualification_reasons_first": qualification_reasons[:3],
+        "qualification_reason_groups": grouped(qualification_reasons),
+        "execution_reason_count": len(execution_reasons),
+        "execution_reasons_first": execution_reasons[:3],
+        "execution_reason_groups": grouped(execution_reasons),
+        "exit_rule": account.get("exit_rule"),
+        "exit_policy_id": account.get("exit_policy_id"),
+        "exit_event_count": account.get("exit_event_count"),
+        "stop_skip_count": len(account.get("stop_skips", [])),
+        "cash_outcomes": account.get("cash_outcomes"),
+        "tail_risk": account.get("tail_risk"),
+    }
+    return selected
+
+
+def _compact_capital_release(release: dict) -> dict:
+    details = release.get("details", [])
+    return {
+        **{name: value for name, value in release.items() if name != "details"},
+        "detail_count": len(details),
+        "examples": details[:1],
+    }
+
+
+def _compact_exit_diagnostics(diagnostics: list[dict]) -> dict:
+    priority = {"603067", "605117", "603826"}
+    ordered = sorted(
+        diagnostics,
+        key=lambda item: (
+            item.get("symbol") not in priority,
+            item.get("retry_count", 0) == 0
+            and item.get("reference_to_actual_fill_gap_reason") is None
+            and item.get("stop_reference_method") == "actual_entry_fill_price",
+        ),
+    )
+    examples = []
+    for item in ordered[:1]:
+        examples.append(
+            {
+                name: item.get(name)
+                for name in (
+                    "order_id",
+                    "trade_id",
+                    "signal_id",
+                    "symbol",
+                    "trigger_date",
+                    "scheduled_for",
+                    "trigger_reasons",
+                    "trigger_close_price",
+                    "entry_fill_price",
+                    "stop_reference_price",
+                    "stop_reference_method",
+                    "stop_reference_actions",
+                    "stop_threshold",
+                    "actual_fill_date",
+                    "last_fill_date",
+                    "actual_fill_price",
+                    "filled_quantity",
+                    "retry_count",
+                    "reference_to_actual_fill_gap",
+                    "reference_to_actual_fill_gap_reason",
+                )
+            }
+            | {
+                "retry_reasons": [
+                    reason
+                    for reason in item.get("retry_reasons", [])
+                    if reason.get("status") != "filled"
+                ]
+            }
+        )
+    return {
+        "event_count": len(diagnostics),
+        "retry_event_count": sum(
+            item.get("retry_count", 0) > 0 for item in diagnostics
+        ),
+        "corporate_action_reference_count": sum(
+            item.get("stop_reference_method")
+            == "corporate_action_adjusted_entry_fill_price"
+            for item in diagnostics
+        ),
+        "incomparable_gap_count": sum(
+            item.get("reference_to_actual_fill_gap_reason") is not None
+            for item in diagnostics
+        ),
+        "examples": examples,
+    }
+
+
+def _compact_comparison(row: dict) -> dict:
+    diagnostics = row.get("exit_event_diagnostics", [])
+    reason_codes = []
+    for reason in row["reasons"]:
+        if reason.startswith("Historical data was already observed"):
+            reason_codes.append("already_used_history")
+        elif reason.startswith("B0 is a descriptive reference"):
+            reason_codes.append("no_approved_full_account_comparator")
+        elif reason.startswith("The 2024 warmup"):
+            reason_codes.append("no_independent_untouched_sample")
+        elif reason.startswith("Formal joint power"):
+            reason_codes.append("joint_power_not_estimable")
+        elif reason.startswith(("control account", "candidate account")):
+            reason_codes.append(reason.split(" ", 1)[0] + "_account_unqualified")
+        else:
+            reason_codes.append(reason)
+    return {
+        "cash_model": row["cash_model"],
+        "strategy": row["strategy"],
+        "cost_id": row["cost_id"],
+        "kind": row["kind"],
+        "baseline": _compact_account(row["baseline"]),
+        "candidate": _compact_account(row["candidate"]),
+        "delta_candidate_minus_baseline": row["delta_candidate_minus_baseline"],
+        "tail_risk_delta": row["tail_risk_delta"],
+        "capital_release": _compact_capital_release(row["capital_release"]),
+        "exit_event_diagnostics": (
+            _compact_exit_diagnostics(diagnostics)
+            if row["kind"] != "fixed_40"
+            else {
+                "event_count": len(diagnostics),
+                "note": "fixed_40 has no optional stop; full fill diagnostics are in summary.json",
+            }
+        ),
+        "adjusted_intervals": row["adjusted_intervals"],
+        "necessary_conditions": row["necessary_conditions"],
+        "eligibility": row["eligibility"],
+        "positive_net_gain": row["positive_net_gain"],
+        "conclusion": row["conclusion"],
+        "reasons": reason_codes,
+    }
+
+
+def _compact_risk_warning(value: dict) -> dict:
+    compact = dict(value)
+    compact["by_cash_model"] = {
+        name: {
+            **record,
+            "examples": record.get("examples", [])[:1],
+        }
+        for name, record in value.get("by_cash_model", {}).items()
+    }
+    return compact
+
+
 def compact_summary(summary_path: Path) -> dict:
     """Build the small checked-in result view from a full summary."""
     content = summary_path.read_bytes()
@@ -1618,20 +1800,28 @@ def compact_summary(summary_path: Path) -> dict:
         "baseline_id": summary["baseline_id"],
         "window": summary["window"],
         "session_count": summary["session_count"],
+        "historical_exposure": summary["historical_exposure"],
         "plan": {
             "sha256": summary["plan"]["sha256"],
             "revision_sha256": summary["plan"].get("revision_sha256"),
         },
         "input_binding": summary["input_binding"],
         "result_evidence": evidence,
-        "comparisons": [_stable_comparison(row) for row in summary["comparisons"]],
+        "comparisons": [_compact_comparison(row) for row in summary["comparisons"]],
         "cost_pressure_checks": summary["cost_pressure_checks"],
         "reference_gates": summary["reference_gates"],
-        "risk_warning_limit_change": summary["risk_warning_limit_change"],
+        "risk_warning_limit_change": _compact_risk_warning(
+            summary["risk_warning_limit_change"]
+        ),
         "known_gap_exposure": _compact_gap_exposure(summary["known_gap_exposure"]),
         "deployed_flag_rebound_interaction": summary[
             "deployed_flag_rebound_interaction"
         ],
+        "source_limitations": summary["source_limitations"],
+        "known_dataset_gaps": summary["known_dataset_gaps"],
+        "eligibility": summary["eligibility"],
+        "joint_power": summary["joint_power"],
+        "joint_power_reason": summary["joint_power_reason"],
         "evidence_status": summary["evidence_status"],
         "confirmation_status": summary["confirmation_status"],
         "adoption_recorded": summary["adoption_recorded"],
@@ -1666,6 +1856,21 @@ def runtime_environment(research_root: Path, out: Path) -> dict:
         "python_version": platform.python_version(),
         "packages": packages,
     }
+
+
+def write_compact(path: Path, value: object) -> None:
+    """Write the checked-in digest without thousands of formatting lines."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf8") as stream:
+        stream.write(
+            json.dumps(
+                value,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        )
 
 
 def _source_paths() -> list[Path]:
@@ -1930,7 +2135,7 @@ def main() -> None:
             parser.error("--compact-summary requires --compact-out")
         if args.compact_out.exists():
             raise FileExistsError(f"Compact output must be new: {args.compact_out}")
-        write(args.compact_out, compact_summary(args.compact_summary))
+        write_compact(args.compact_out, compact_summary(args.compact_summary))
         return
     if args.research_root is None or args.out is None:
         parser.error("--research-root and --out are required unless --compact-summary is used")

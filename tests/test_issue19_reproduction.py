@@ -88,6 +88,11 @@ def _minimal_summary() -> dict:
         "baseline_id": "B0-20261115-v1",
         "window": {"start": "2025-01-01", "end": "2026-11-06"},
         "session_count": 446,
+        "historical_exposure": {
+            "prior": [],
+            "current_run": [],
+            "note": "synthetic",
+        },
         "plan": {"sha256": "c31e2c5e"},
         "input_binding": {
             "identity_sha256": "input-identity",
@@ -119,6 +124,11 @@ def _minimal_summary() -> dict:
         "risk_warning_limit_change": {"on_session": "2026-07-06"},
         "known_gap_exposure": {"has_exposure": False},
         "deployed_flag_rebound_interaction": {"formal_confirmation": "optional skipped"},
+        "source_limitations": [],
+        "known_dataset_gaps": [],
+        "eligibility": {"confirmation_eligible": False},
+        "joint_power": None,
+        "joint_power_reason": "synthetic",
         "confirmation_status": "not formally confirmed",
         "evidence_status": {
             "historical_simulation": "produced",
