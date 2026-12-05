@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "study_id": "issue19-exit-rules-v1",
+  "evidence_kind": "exploratory_historical_simulation",
+  "baseline_id": "B0-20261115-v1",
+  "baseline_sha256": "fc5820187d313ffeb8b3a8fa0055f90379449a35f90e9e557aac66e7b713ff2a",
+  "source_seal_sha256": "75f23df1b98ae9d969b13fd845b4417980bcc97efc9cad0be79d4b4fddbdba28",
+  "window": {
+    "start": "2025-01-01",
+    "end": "2026-11-06"
+  },
+  "expected_sessions": 446,
+  "first_session": "2025-01-02",
+  "last_session": "2026-11-06",
+  "warmup": "2024-01-02 through 2024-12-31 is used only to warm up the original MA and flag signal rules. The evaluation window has already been observed and is not independent confirmation.",
+  "strategies": [
+    "ma",
+    "flag"
+  ],
+  "cash_models": [
+    "min",
+    "max"
+  ],
+  "baseline_selection": "symbol_order",
+  "daily_entry_slots": 5,
+  "selection_repeats": 1,
+  "selection_seed": 20261114,
+  "account_terms": {
+    "initial_capital_cny": 100000,
+    "daily_new_entry_slots": 5,
+    "maximum_holdings": 5,
+    "maximum_position_fraction": 0.2,
+    "holding_sessions_from_actual_entry": 60,
+    "lot_size_shares": 100,
+    "commission_rate": 0.0003,
+    "minimum_commission_cny": 5,
+    "sell_stamp_tax_rate": 0.0005,
+    "transfer_fee_rate": 0.00001,
+    "slippage_bps": 10,
+    "maximum_volume_participation": 0.01
+  },
+  "baseline_description": "B0-20261115-v1 is a descriptive sealed reference. It is not an approved full-account comparator, and this study cannot establish formal adoption. Its original exit is 60 full sessions from the actual entry, with the sale submitted after the day-60 close and attempted at the next full-market open.",
+  "exit_candidates": [
+    {
+      "id": "fixed_40",
+      "kind": "fixed_sessions",
+      "fixed_sessions": 40,
+      "stop_loss_bps": null
+    },
+    {
+      "id": "close_stop_8pct",
+      "kind": "close_stop",
+      "fixed_sessions": null,
+      "stop_loss_bps": 800
+    }
+  ],
+  "cost_scenarios": [
+    {
+      "id": "original",
+      "commission_rate_multiplier": 1,
+      "min_commission_multiplier": 1,
+      "stamp_tax_rate_multiplier": 1,
+      "transfer_fee_rate_multiplier": 1,
+      "slippage_multiplier": 1,
+      "max_volume_participation_multiplier": 1
+    },
+    {
+      "id": "2x",
+      "commission_rate_multiplier": 2,
+      "min_commission_multiplier": 2,
+      "stamp_tax_rate_multiplier": 2,
+      "transfer_fee_rate_multiplier": 2,
+      "slippage_multiplier": 2,
+      "max_volume_participation_multiplier": 1
+    }
+  ],
+  "version_formula": "<source_strategy_version>+issue19-<cash_model>-<cost_id>-<candidate_id>; the 2x neutral baseline uses <source_strategy_version>+issue19-<cash_model>-2x-neutral; the original neutral baseline keeps the exact sealed source version",
+  "exit_rule_protocol": {
+    "common_trigger_information": "Only the actual entry fill, the per-session explicit exchange state, and the raw session close available by that session close may trigger an early exit. No intraday low/high, future bar, adjusted price, or inferred percentage band may trigger an exit.",
+    "fixed_40": "After the 40th full-market session counted from the actual entry session as day 1, submit one sell order. The original 60-session holding limit remains the backstop if an earlier trigger cannot be executed.",
+    "close_stop_8pct": "After any session close at or before the 60-session backstop, trigger when the raw close is at or below the actual entry fill price multiplied by 0.92 (the 8% stop is 800 bps below the entry fill price; the threshold is not rounded to a quote tick). The reference is a trigger reference, not a guaranteed sale price.",
+    "priority": "close_stop precedes the fixed/backstop session trigger; a 60-session backstop precedes nothing else. If the stop and the 60-session backstop are true at the same close, only one sell order is created for the next open. A fixed_40 candidate has no stop component.",
+    "execution": "A trigger observed at session close creates one sell order for the next full-market session opening auction. It is a DAY order at the explicitly verified daily limit-down price. No same-close or same-session fill is possible.",
+    "unfilled": "If the next open is suspended, opens at limit-down, has missing or late state/bar data, fails the verified price band, or lacks capacity, no fill is fabricated. The remaining lot is retried at each subsequent full-market open until filled or the replay ends. A partial sell retries the remainder.",
+    "t_plus_one": "The actual entry session is day 1 and can never be sold on that session. A stop observed at the entry-session close may create the sell order for the next session open, but not a same-session sale.",
+    "same_bar_multiple_conditions": "The engine uses close-only information. If several close conditions are true together, it records all applicable reasons in the frozen priority order and still creates one next-open sell order. It never uses the daily low to infer an intraday stop fill.",
+    "gap": "A gap through the stop reference is accepted as a lower next-open sale price if the opening auction is otherwise executable. The stop reference is not a floor or a guaranteed price.",
+    "suspension_limit_down": "Suspension, an open at limit-down, an unverified or unbounded daily price band, missing raw execution data, or insufficient capacity blocks the simulated sale and keeps the lot for a later retry. The account keeps the marked position and reports unexitable exposure.",
+    "cash_release": "Sale proceeds become usable only after the opening auction in which they are filled. The shared account prepares and freezes all same-batch buy submissions before matching that auction, so a same-batch sale cannot fund an already-frozen buy. The next session's plan may use the released cash.",
+    "backstop": "The original 60-session exit remains in force for every candidate. No candidate can hold longer than the original strategy merely because its earlier trigger did not fill."
+  },
+  "dependence_method": "moving_block_signal_date_v1",
+  "multiplicity_method": "bonferroni_family_metrics_v1",
+  "resampling": {
+    "block_sessions": 90,
+    "resamples": 20000,
+    "seed": 20261130
+  },
+  "confidence_level": 0.95,
+  "family_size": 16,
+  "comparison_count": 16,
+  "account_count": 24,
+  "thresholds": {
+    "minimum_annualized_net_return_delta_lower": 0.02,
+    "minimum_net_win_rate_lower": 0.5,
+    "minimum_net_win_rate_delta_lower": 0,
+    "maximum_drawdown": 0.2,
+    "maximum_open_exposure": 1,
+    "minimum_joint_power": 0.8
+  },
+  "cost_pressure_requirement": "For every strategy and cash model, each exit candidate must increase the matched baseline account net return under both original and 2x costs.",
+  "all_extra_exits_same_gate": true,
+  "legal_limits_and_risk_budget_shared": true,
+  "tail_risk_definitions": {
+    "worst_single_trade_net_pnl": "Minimum net_pnl among complete closed lots.",
+    "worst_five_trades_sum_net_pnl": "Sum of the five lowest complete closed-lot net_pnl values, or all lots when fewer than five exist.",
+    "lower_5pct_cvar": "Mean net_pnl of the worst max(1, ceil(0.05 * closed_lots)) complete closed lots.",
+    "gate": "Tail losses are reported for both accounts and their difference. The frozen risk gate remains the maximum drawdown and open-exposure thresholds; no tail threshold is added or tuned after seeing results."
+  },
+  "capital_release_definitions": {
+    "early_exit": "A candidate complete lot whose exit_date is earlier than the matched baseline lot with the same signal_id.",
+    "sessions_earlier": "Full-market account sessions from the candidate exit date to the baseline exit date.",
+    "cash_release": "Candidate exit_cash for each early exit and the candidate cash, available cash and frozen cash on the exit session and the next session.",
+    "reinvestment": "The first later candidate BUY fill after the early exit, with its session, symbol, filled quantity and gross amount. Same-session buys are identified separately and are not treated as funded by that session's sale.",
+    "same_batch_rule": "All buy submissions are frozen before the opening auction matching. Positive sale proceeds are available only after that auction and only for a later batch."
+  },
+  "deployed_flag_rebound": {
+    "version": "flag-rebound-close-v1",
+    "status": "user-selected deployed version, not a statistically approved version",
+    "live_observation_start": "2026-12-01",
+    "study_window_end": "2026-11-06",
+    "coverage": "No real live-start observations or fills exist inside this study window. The primary FLAG comparison therefore uses the sealed original flag-existing-fixed-rules-v1 entry as a same-window counterfactual for the original baseline. It is not confirmation of the deployed rebound version.",
+    "interaction": "The adopted rebound entry is not silently substituted into the exit comparison. Production and its entry rules remain unchanged; any later combination requires a new independent sample and a new frozen comparison."
+  },
+  "risk_warning_limit_change": {
+    "effective_date": "2026-07-06",
+    "authority": "上海证券交易所发〔2026〕41号",
+    "source_url": "https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml",
+    "rule": "Main-board risk-warning stock price limits changed from 5% to 10%. The engine must consume each day's explicit verified limit_up and limit_down; it must not infer a uniform percentage.",
+    "handling": "Both baseline and candidate read the same per-session SecurityState from the same snapshot. The report records whether the sealed data actually contains the expected explicit widening and whether ST states are complete. Any missing, late, unknown or unbounded state is a data/execution limitation and blocks adoption."
+  },
+  "known_dataset_gaps": [
+    "603826/2026-07-14 has a Baostock stock-plus-cash event that the frozen adapter does not support; affected flag full-window exact economic returns remain unverified.",
+    "The retrospective fixed 1,700-security cached SSE_MAIN universe is not a verified survivorship-free historical full-market universe.",
+    "The 2024 warmup and 2025-01-01 through 2026-11-06 evaluation history have already been observed; no independent final confirmation is asserted.",
+    "Daily bars do not prove intraday queue position or fillability; the 1% volume participation is a conservative simulation upper bound.",
+    "Historical market-cap and industry classifications with reliable as-of dates are missing, so attribution to size or industry is not supported.",
+    "Closed-lot win rate and expectancy omit still-open positions, while portfolio return and NAV include their marked value.",
+    "The 2026-07-06 risk-warning limit change must be checked against explicit daily states. A verified 5%/10% transition in the sealed data does not by itself prove every historical ST state is complete."
+  ],
+  "diagnostics": "Report both cash models, both original signal families, both cost scenarios and both exit candidates against their matched neutral baselines. Include the frozen trigger, session count, entry fill reference, trigger close, actual exit date and price, retry reasons, gap from trigger reference to fill, corrected intervals, net win rate, average win/loss, net expectancy, portfolio and annualized return deltas, drawdown, tail losses, cash release, later reinvestment, same-session buy/sell counts, cost, turnover, open and unexitable exposure, 603826 exposure, the 2026-07-06 risk-warning limit diagnostic, data/execution qualification, and all known gaps. Historical simulation is the only evidence kind produced; no paper or live fills are claimed.",
+  "adoption_recorded": false,
+  "conclusion": "evidence insufficient"
+}
