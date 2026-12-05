@@ -3,8 +3,7 @@
 import pytest
 
 
-@pytest.fixture
-def protocol_data() -> dict:
+def make_protocol_data() -> dict:
     return {
         "study_id": "ma-baseline",
         "hypothesis": "候选版本在相同资金约束下提高扣费组合收益",
@@ -48,6 +47,11 @@ def protocol_data() -> dict:
             "claim": "return_improvement",
         },
     }
+
+
+@pytest.fixture
+def protocol_data() -> dict:
+    return make_protocol_data()
 
 
 @pytest.fixture
