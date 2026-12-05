@@ -351,9 +351,9 @@ FLAG `fixed_40` 的尾损在原始成本下比基线小，但双倍成本下最�
 已实际执行：
 
 ```text
-聚焦 Issue #19：31 passed in 0.57s
-全量 pytest：655 passed, 4 warnings in 42.04s
-Pyright 1.1.414（5 个变更 Python 文件）：0 errors, 0 warnings, 0 informations
+聚焦 Issue #19：31 passed in 0.35s
+全量 pytest：655 passed, 4 warnings in 41.28s
+Pyright 1.1.414（任务指定的 5 个 Python 文件）：0 errors, 0 warnings, 0 informations
 ```
 
 Ruff 0.17.6 路径：

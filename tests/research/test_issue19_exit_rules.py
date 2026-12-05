@@ -855,9 +855,8 @@ def test_exit_diagnostics_use_the_actual_fill_not_an_unfilled_retry(
     assert diagnostic["reference_to_actual_fill_gap"] == 8.80 / 10.00 - 1
 
 
-def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable():
-    trigger = date(2025, 1, 8)
-    fill = date(2025, 1, 9)
+def _exit_diagnostic_case(action_trade_id: str) -> tuple[PortfolioResult, ExitEvent]:
+    trigger, fill = date(2025, 1, 8), date(2025, 1, 9)
     event = ExitEvent(
         order_id="sell:AAA",
         trade_id="lot:AAA",
@@ -897,7 +896,7 @@ def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable(
         ),
         corporate_actions=(
             PortfolioCorporateAction(
-                trade_id="lot:AAA",
+                trade_id=action_trade_id,
                 signal_id="AAA",
                 symbol="AAA",
                 date=fill,
@@ -912,7 +911,12 @@ def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable(
             ),
         ),
     )
+    return account, event
 
+
+def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable():
+    fill = date(2025, 1, 9)
+    account, event = _exit_diagnostic_case("lot:AAA")
     diagnostic = _exit_event_diagnostics(account, (event,))[0]
 
     assert diagnostic["actual_fill_date"] == fill.isoformat()
@@ -923,63 +927,7 @@ def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable(
 
 
 def test_exit_diagnostics_ignore_corporate_actions_from_other_lots():
-    trigger = date(2025, 1, 8)
-    fill = date(2025, 1, 9)
-    event = ExitEvent(
-        order_id="sell:AAA",
-        trade_id="lot:AAA",
-        signal_id="AAA",
-        symbol="AAA",
-        entry_date=date(2025, 1, 2),
-        entry_index=0,
-        trigger_date=trigger,
-        trigger_index=5,
-        holding_sessions=5,
-        reasons=("close_stop",),
-        trigger_reason="close_stop",
-        close_price=6.43,
-        entry_fill_price=10.0,
-        stop_reference_price=10.0,
-        stop_reference_method="actual_entry_fill_price",
-        stop_reference_actions=(),
-        stop_threshold=9.2,
-        scheduled_for=trigger,
-        backstop_sessions=40,
-    )
-    account = PortfolioResult.model_construct(
-        fills=(
-            PortfolioFill(
-                order_id="sell:AAA",
-                trade_id="lot:AAA",
-                signal_id="AAA",
-                side="sell",
-                session=fill,
-                symbol="AAA",
-                requested_quantity=140,
-                price=6.43,
-                quantity=140,
-                status="filled",
-                reason="filled",
-            ),
-        ),
-        corporate_actions=(
-            PortfolioCorporateAction(
-                trade_id="lot:OTHER",
-                signal_id="AAA",
-                symbol="AAA",
-                date=fill,
-                quantity_before=100,
-                quantity_after=140,
-                cash_delta=0,
-                distribution_accrual=0,
-                withholding_tax=0,
-                receivables_value=0,
-                events=(),
-                reasons=(),
-            ),
-        ),
-    )
-
+    account, event = _exit_diagnostic_case("lot:OTHER")
     diagnostic = _exit_event_diagnostics(account, (event,))[0]
 
     assert diagnostic["reference_to_actual_fill_gap"] == 6.43 / 10.0 - 1
