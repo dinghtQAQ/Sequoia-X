@@ -46,7 +46,6 @@ class TradingPolicy(FrozenModel):
     exit_order_time: Literal["after_day_60_close_next_tradable_open"] = (
         "after_day_60_close_next_tradable_open"
     )
-    exit_rule_id: str | None = None
     trade_attribution: Literal["signal_lot_aggregate_partial_fills_until_flat"] = (
         "signal_lot_aggregate_partial_fills_until_flat"
     )

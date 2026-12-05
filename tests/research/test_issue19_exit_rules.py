@@ -8,13 +8,13 @@ from pathlib import Path
 import pytest
 
 from sequoia_x.research.dataset import DatasetSnapshot
-from sequoia_x.research.exit_rules import ExitRule, exit_trigger
 from sequoia_x.research.exit_portfolio import run_exit_portfolio
+from sequoia_x.research.exit_rules import ExitRule, ExitRuleBinding, exit_trigger
 from sequoia_x.research.portfolio import PortfolioPolicy, run_portfolio
 from sequoia_x.research.protocol import ResearchProtocol
 from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule, Signal
-from tools.evaluate_issue19 import risk_warning_limit_diagnostic
+from tools.evaluate_issue19 import _exit_event_diagnostics, risk_warning_limit_diagnostic
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN_PATH = ROOT / "examples" / "research_issue19_exits.json"
@@ -25,6 +25,7 @@ def _sample(
     sessions=70,
     symbols=("AAA",),
     changes=None,
+    state_defaults=None,
     state_changes=None,
     actions=(),
     start=date(2024, 1, 1),
@@ -61,6 +62,7 @@ def _sample(
                 "limit_up": 11,
                 "limit_down": 9,
             }
+            state.update(state_defaults or {})
             state.update((state_changes or {}).get((index, symbol), {}))
             states.append(state)
     return DatasetSnapshot.model_validate(
@@ -87,7 +89,7 @@ def _sample(
     )
 
 
-def _execution():
+def _execution(*, slippage_bps=0):
     return ExecutionPolicy(
         fees=(
             FeeSchedule(
@@ -99,7 +101,7 @@ def _execution():
             ),
         ),
         max_order_quantity=1_000_000,
-        slippage_bps=0,
+        slippage_bps=slippage_bps,
         max_volume_participation=1,
         volume_model="daily_volume_upper_bound",
     )
@@ -116,9 +118,11 @@ def _frozen(
     capital=10000,
     max_positions=1,
     max_position_fraction=0.6,
+    data_cutoff=None,
 ):
     values = {
         **protocol_data,
+        "data_cutoff": data_cutoff or protocol_data["data_cutoff"],
         "data_snapshot_id": sample.snapshot_id,
         "universe": sample.manifest.universe_id,
         "trading": {
@@ -130,12 +134,15 @@ def _frozen(
             "entry_order_time": "next_session_open_limit",
             "fees": [f"execution_policy:{execution.policy_id}"],
             "capacity": f"selection_policy:{selection.policy_id}",
-            "exit_rule_id": exit_rule.protocol_token if exit_rule else None,
         },
     }
     return ResearchRegistry(tmp_path / "protocol.sqlite").freeze(
         ResearchProtocol.model_validate(values)
     )
+
+
+def _binding(frozen, rule):
+    return ExitRuleBinding(protocol_id=frozen.protocol_id, exit_rule=rule)
 
 
 def _selection(**changes):
@@ -245,6 +252,7 @@ def test_t_plus_one_and_fixed_40_exit_next_open(tmp_path, protocol_data):
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -284,6 +292,7 @@ def test_stop_trigger_on_entry_close_sells_only_next_session(tmp_path, protocol_
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -323,6 +332,7 @@ def test_stop_and_60_session_backstop_on_the_same_close_create_one_order(
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -381,6 +391,7 @@ def test_stop_sale_retries_after_limit_down_or_suspension(
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -422,6 +433,7 @@ def test_stop_gap_through_reference_uses_actual_next_open_not_stop_price(
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -469,6 +481,7 @@ def test_stop_does_not_fire_from_unverifiable_close(
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=(signal,),
     )
 
@@ -508,6 +521,7 @@ def test_early_exit_releases_cash_for_a_later_batch_not_the_same_auction(
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(frozen, rule),
         signals=signals,
     )
 
@@ -554,6 +568,7 @@ def test_fixed_60_reproduces_the_original_portfolio_account(tmp_path, protocol_d
         execution,
         selection,
         exit_rule=rule,
+        binding=_binding(candidate_frozen, rule),
         signals=(signal,),
     ).account
 
@@ -570,3 +585,420 @@ def test_production_entry_does_not_import_the_exit_research_path():
         assert "exit_portfolio" not in text
         assert "issue19" not in text
         assert "ExitRule" not in text
+
+
+def test_production_fingerprint_matches_the_pre_issue19_baseline():
+    from sequoia_x.research.protocol import TradingPolicy
+    from sequoia_x.research.statistics import implementation_fingerprint
+
+    assert "exit_rule_id" not in TradingPolicy.model_fields
+    assert implementation_fingerprint() == (
+        "ca844f1f7c74d85303e77b9024af4e8600b8b3977f4d0e7ae2b19a6cfccff731"
+    )
+
+
+def test_exit_binding_sidecar_must_match_the_frozen_protocol(tmp_path, protocol_data):
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    sample = _sample(sessions=8)
+    execution = _execution()
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+    )
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    with pytest.raises(ValueError, match="sidecar"):
+        run_exit_portfolio(
+            sample,
+            frozen,
+            execution,
+            selection,
+            exit_rule=rule,
+            binding=ExitRuleBinding(protocol_id="wrong-protocol", exit_rule=rule),
+            signals=(signal,),
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "start",
+        "capital",
+        "entry_open",
+        "post_action_close",
+        "post_action_bounds",
+        "cash_per_share",
+    ),
+    [
+        (
+            date(2025, 5, 16),
+            10000,
+            21.56,
+            14.86,
+            {"limit_up": 16, "limit_down": 13},
+            0.171,
+        ),
+        (
+            date(2026, 4, 8),
+            30000,
+            124.95,
+            113.70,
+            {"limit_up": 130, "limit_down": 100},
+            1.62,
+        ),
+    ],
+)
+def test_split_and_cash_dividend_do_not_trigger_a_false_stop(
+    tmp_path,
+    protocol_data,
+    start,
+    capital,
+    entry_open,
+    post_action_close,
+    post_action_bounds,
+    cash_per_share,
+):
+    """603067/605117: a 1.4x split plus cash must not look like an 8% loss."""
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    sample = _sample(
+        sessions=8,
+        start=start,
+        changes={
+            (1, "AAA"): {
+                "open": entry_open,
+                    "high": entry_open + 0.20,
+                    "low": entry_open - 0.20,
+                "close": entry_open + 0.02,
+            },
+            (2, "AAA"): {
+                "open": post_action_close,
+                "high": post_action_close + 0.10,
+                "low": post_action_close - 0.10,
+                "close": post_action_close,
+            },
+        },
+            state_defaults=(
+                {"limit_up": 25.87, "limit_down": 17.25}
+                if entry_open == 21.56
+                else {"limit_up": entry_open * 1.2, "limit_down": entry_open * 0.8}
+            ),
+        state_changes={(2, "AAA"): post_action_bounds},
+        actions=(
+            {
+                "symbol": "AAA",
+                "ex_date": start + timedelta(days=2),
+                "available_on": start,
+                "share_multiplier": 1.4,
+                "cash_per_share": cash_per_share,
+                "withholding_tax_per_share": cash_per_share * 0.1,
+                "pay_date": start + timedelta(days=2),
+            },
+        ),
+    )
+    execution = _execution(slippage_bps=10)
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+        capital=capital,
+        max_position_fraction=1.0,
+        data_cutoff=date(2026, 12, 31),
+    )
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    result = run_exit_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        exit_rule=rule,
+        binding=_binding(frozen, rule),
+        signals=(signal,),
+    )
+
+    assert result.events == ()
+    assert result.account.trades[0].status == "open"
+    assert result.stop_skips == ()
+
+
+def test_cash_dividend_adjusts_the_stop_reference(tmp_path, protocol_data):
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    start = date(2025, 1, 6)
+    sample = _sample(
+        sessions=8,
+        start=start,
+        changes={
+            (2, "AAA"): {
+                "open": 8.80,
+                "high": 8.90,
+                "low": 8.70,
+                "close": 8.80,
+            },
+        },
+        state_changes={(2, "AAA"): {"limit_up": 10, "limit_down": 8.5}},
+        actions=(
+            {
+                "symbol": "AAA",
+                "ex_date": start + timedelta(days=2),
+                "available_on": start,
+                "cash_per_share": 0.5,
+                "pay_date": start + timedelta(days=2),
+            },
+        ),
+    )
+    execution = _execution()
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+        data_cutoff=date(2026, 12, 31),
+    )
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    result = run_exit_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        exit_rule=rule,
+        binding=_binding(frozen, rule),
+        signals=(signal,),
+    )
+
+    assert result.events == ()
+    assert result.account.trades[0].status == "open"
+
+
+def test_exit_diagnostics_use_the_actual_fill_not_an_unfilled_retry(
+    tmp_path, protocol_data
+):
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    start = date(2025, 1, 6)
+    sample = _sample(
+        sessions=8,
+        start=start,
+        changes={
+            (2, "AAA"): {
+                "open": 9.50,
+                "high": 9.60,
+                "low": 8.90,
+                "close": 9.00,
+            },
+            (3, "AAA"): {
+                "open": 9.00,
+                "high": 9.00,
+                "low": 9.00,
+                "close": 9.00,
+            },
+            (4, "AAA"): {
+                "open": 8.80,
+                "high": 8.90,
+                "low": 8.70,
+                "close": 8.80,
+            },
+        },
+        state_changes={
+            (3, "AAA"): {"limit_up": 10, "limit_down": 9.00},
+            (4, "AAA"): {"limit_up": 10, "limit_down": 8.00},
+        },
+    )
+    execution = _execution()
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+        data_cutoff=date(2026, 12, 31),
+    )
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    result = run_exit_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        exit_rule=rule,
+        binding=_binding(frozen, rule),
+        signals=(signal,),
+    )
+
+    diagnostic = _exit_event_diagnostics(result.account, result.events)[0]
+    assert diagnostic["trigger_date"] == sample.calendar[2].isoformat()
+    assert diagnostic["scheduled_for"] == sample.calendar[3].isoformat()
+    assert diagnostic["actual_fill_date"] == sample.calendar[4].isoformat()
+    assert diagnostic["actual_fill_price"] == 8.80
+    assert diagnostic["retry_count"] == 1
+    assert diagnostic["retry_reasons"][0]["session"] == sample.calendar[3].isoformat()
+    assert diagnostic["retry_reasons"][0]["status"] == "unfilled"
+    assert "limit_down" in diagnostic["retry_reasons"][0]["reason"]
+    assert diagnostic["reference_to_actual_fill_gap"] == 8.80 / 10.00 - 1
+
+
+def test_exit_diagnostics_mark_a_split_between_trigger_and_fill_as_incomparable():
+    from types import SimpleNamespace
+
+    trigger = date(2025, 1, 8)
+    fill = date(2025, 1, 9)
+    event = SimpleNamespace(
+        order_id="sell:AAA",
+        trade_id="lot:AAA",
+        signal_id="AAA",
+        symbol="AAA",
+        trigger_date=trigger,
+        scheduled_for=trigger,
+        reasons=("close_stop",),
+        close_price=6.43,
+        entry_fill_price=10.0,
+        stop_reference_price=10.0,
+        stop_reference_method="actual_entry_fill_price",
+        stop_reference_actions=(),
+        stop_threshold=9.2,
+    )
+    account = SimpleNamespace(
+        fills=[
+            SimpleNamespace(
+                side="sell",
+                trade_id="lot:AAA",
+                session=fill,
+                price=6.43,
+                quantity=140,
+                status="filled",
+                reason="filled",
+            )
+        ],
+        corporate_actions=[
+            SimpleNamespace(
+                symbol="AAA",
+                date=fill,
+                quantity_before=100,
+                quantity_after=140,
+            )
+        ],
+    )
+
+    diagnostic = _exit_event_diagnostics(account, (event,))[0]
+
+    assert diagnostic["actual_fill_date"] == fill.isoformat()
+    assert diagnostic["reference_to_actual_fill_gap"] is None
+    assert diagnostic["reference_to_actual_fill_gap_reason"] == (
+        "corporate_action_changed_share_basis_between_trigger_and_fill"
+    )
+
+
+def test_unadapted_603826_action_disables_only_the_optional_stop(
+    tmp_path, protocol_data
+):
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    start = date(2026, 7, 1)
+    sample = _sample(
+        sessions=70,
+        start=start,
+        symbols=("603826",),
+        changes={
+            (13, "603826"): {
+                "open": 7.0,
+                "high": 7.1,
+                "low": 6.9,
+                "close": 7.0,
+            },
+        },
+        state_changes={(13, "603826"): {"limit_up": 8, "limit_down": 6.5}},
+    )
+    execution = _execution()
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+        data_cutoff=date(2026, 12, 31),
+    )
+    signal = Signal(symbol="603826", signal_date=sample.calendar[0])
+
+    result = run_exit_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        exit_rule=rule,
+        binding=_binding(frozen, rule),
+        signals=(signal,),
+    )
+
+    assert [event.reasons for event in result.events] == [("holding_backstop",)]
+    assert result.events[0].trigger_date == sample.calendar[60]
+    assert result.account.trades[0].exit_date == sample.calendar[61]
+    assert len(result.stop_skips) == 1
+    assert "603826" in result.stop_skips[0].reason
+    assert "2026-07-14" in result.stop_skips[0].reason
+
+
+def test_stop_skips_a_corporate_action_that_was_not_known_by_the_session(
+    tmp_path, protocol_data
+):
+    rule = ExitRule(kind="close_stop", stop_loss_bps=800)
+    start = date(2025, 1, 6)
+    sample = _sample(
+        sessions=8,
+        start=start,
+        changes={
+            (2, "AAA"): {
+                "open": 8.80,
+                "high": 8.90,
+                "low": 8.70,
+                "close": 8.80,
+            },
+        },
+        state_changes={(2, "AAA"): {"limit_up": 10, "limit_down": 8.5}},
+        actions=(
+            {
+                "symbol": "AAA",
+                "ex_date": start + timedelta(days=2),
+                "available_on": start + timedelta(days=5),
+                "cash_per_share": 0.5,
+                "pay_date": start + timedelta(days=6),
+            },
+        ),
+    )
+    execution = _execution()
+    selection = _selection()
+    frozen = _frozen(
+        tmp_path,
+        protocol_data,
+        sample,
+        execution,
+        selection,
+        exit_rule=rule,
+    )
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    result = run_exit_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        exit_rule=rule,
+        binding=_binding(frozen, rule),
+        signals=(signal,),
+    )
+
+    assert result.events == ()
+    assert result.account.trades[0].status == "open"
+    assert any("not_known" in skip.reason for skip in result.stop_skips)

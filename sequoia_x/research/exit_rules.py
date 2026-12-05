@@ -56,6 +56,24 @@ class ExitRule(FrozenModel):
         return f"exit_rule:{self.policy_id}"
 
 
+class ExitRuleBinding(FrozenModel):
+    """Research-only sidecar binding; it does not alter the frozen protocol model."""
+
+    schema_version: Literal[1] = 1
+    protocol_id: str
+    exit_rule: ExitRule
+
+    @property
+    def binding_id(self) -> str:
+        payload = {
+            "schema": "research-exit-rule-binding-v1",
+            "protocol_id": self.protocol_id,
+            "exit_rule": self.exit_rule.model_dump(mode="json"),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+
 class ExitTrigger(FrozenModel):
     reasons: tuple[str, ...]
     holding_sessions: int = Field(ge=1)

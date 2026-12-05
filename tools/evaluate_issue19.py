@@ -19,7 +19,7 @@ from typing import Any
 
 from sequoia_x.research.dataset import DatasetSnapshot
 from sequoia_x.research.exit_portfolio import ExitPortfolioResult, run_exit_portfolio
-from sequoia_x.research.exit_rules import ExitRule
+from sequoia_x.research.exit_rules import ExitRule, ExitRuleBinding
 from sequoia_x.research.portfolio import (
     PortfolioPolicy,
     PortfolioResult,
@@ -48,6 +48,11 @@ from tools.evaluate_issue18 import (
 ROOT = Path(__file__).resolve().parents[1]
 PLAN_NAME = "research_issue19_exits.json"
 PLAN_SHA256 = "c31e2c5e04dd798df08fff45482f3838f7b0ef30c7d34540a2b9707c72243177"
+REVISION_PATH = ROOT / "examples" / "research_issue19_exits_revision1.json"
+REVISION_SHA256 = "fd750faa50ddd9b5b1e586fb35a5ca90349b2b36ba5bbb02d8e1699aea80b244"
+FROZEN_AT = datetime(
+    2026, 12, 5, 13, 4, 15, tzinfo=timezone.utc  # noqa: UP017 - Python 3.10
+)
 EXPECTED_COMPARISONS = 16
 EXPECTED_ACCOUNTS = 24
 _FAMILY_METRIC_COUNT = 12
@@ -70,6 +75,7 @@ EXPLORATORY_ELIGIBILITY = {
 KNOWN_GAP_SYMBOL = "603826"
 KNOWN_GAP_DATE = date(2026, 7, 14)
 RISK_WARNING_LIMIT_DATE = date(2026, 7, 6)
+RESULT_EVIDENCE_SCHEMA = "issue19-exit-result-evidence-v1"
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,63 @@ def validate_plan(plan: dict) -> None:
         raise ValueError("Risk-warning limit change date was changed")
     if plan.get("adoption_recorded") is not False:
         raise ValueError("Exploratory plan cannot record adoption")
+
+
+def validate_revision(revision: dict, plan: dict | None = None) -> None:
+    """Require a defect-correction revision, not a post-result parameter change."""
+    if revision.get("revision_kind") != "defect_correction_after_review":
+        raise ValueError("Issue #19 revision must be a defect correction")
+    if revision.get("parameters_changed") is not False:
+        raise ValueError("Issue #19 revision cannot change frozen parameters")
+    if revision.get("adoption_thresholds_unchanged") is not True:
+        raise ValueError("Issue #19 revision must keep adoption thresholds")
+    if revision.get("adoption_recorded") is not False:
+        raise ValueError("Issue #19 revision cannot record adoption")
+    if revision["prior_plan"]["sha256"] != PLAN_SHA256:
+        raise ValueError("Issue #19 revision references a different prior plan")
+    if revision["prior_defect_evidence"]["summary_sha256"] != (
+        "d85d88bedf5d3a2eb7d093a89e7546e0094694cfb7407cc635cd58accb426f1d"
+    ):
+        raise ValueError("Issue #19 revision references a different defect summary")
+    unchanged = revision["unchanged"]
+    if unchanged["fixed_sessions"] != 40 or unchanged["stop_loss_bps"] != 800:
+        raise ValueError("Issue #19 revision changed the 40-session or 8% candidate")
+    if unchanged["window"] != {"start": "2025-01-01", "end": "2026-11-06"}:
+        raise ValueError("Issue #19 revision changed the evaluation window")
+    if unchanged["expected_sessions"] != 446:
+        raise ValueError("Issue #19 revision changed the expected session count")
+    if unchanged["thresholds"] != {
+        "minimum_annualized_net_return_delta_lower": 0.02,
+        "minimum_net_win_rate_lower": 0.5,
+        "minimum_net_win_rate_delta_lower": 0,
+        "maximum_drawdown": 0.2,
+        "maximum_open_exposure": 1,
+        "minimum_joint_power": 0.8,
+    }:
+        raise ValueError("Issue #19 revision changed the adoption gates")
+    if unchanged["resampling"] != {
+        "block_sessions": 90,
+        "resamples": 20000,
+        "seed": 20261130,
+    }:
+        raise ValueError("Issue #19 revision changed the resampling plan")
+    if plan is not None:
+        if unchanged["window"] != plan["window"]:
+            raise ValueError("Issue #19 revision window differs from the frozen plan")
+        if unchanged["expected_sessions"] != plan["expected_sessions"]:
+            raise ValueError("Issue #19 revision session count differs from the frozen plan")
+        if unchanged["thresholds"] != plan["thresholds"]:
+            raise ValueError("Issue #19 revision thresholds differ from the frozen plan")
+        if unchanged["resampling"] != plan["resampling"]:
+            raise ValueError("Issue #19 revision resampling differs from the frozen plan")
+        if unchanged["family_size"] != plan["family_size"]:
+            raise ValueError("Issue #19 revision family size differs from the frozen plan")
+        if unchanged["account_count"] != plan["account_count"]:
+            raise ValueError("Issue #19 revision account count differs from the frozen plan")
+        if unchanged["cost_scenarios"] != [
+            item["id"] for item in plan["cost_scenarios"]
+        ]:
+            raise ValueError("Issue #19 revision cost scenarios differ from the frozen plan")
 
 
 def comparison_specs(plan: dict) -> tuple[ComparisonSpec, ...]:
@@ -215,7 +278,6 @@ def bind_exit_protocol(
     )
     if f"selection_policy:{source.neutral.policy_id}" not in trading["capacity"].split():
         raise ValueError("Sealed protocol does not bind the frozen selection policy")
-    trading["exit_rule_id"] = exit_rule.protocol_token if exit_rule else None
     trading["entry_order_time"] = "next_session_open_limit"
     if exit_rule is not None and strategy_version not in family_members:
         raise ValueError("Candidate version is not in the complete frozen family")
@@ -257,6 +319,7 @@ def bind_exit_protocol(
     content = {
         "parent_id": source.protocol.protocol_id,
         "plan_sha256": PLAN_SHA256,
+        "revision_sha256": REVISION_SHA256,
         "protocol": protocol.model_dump(mode="json"),
     }
     encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -264,7 +327,7 @@ def bind_exit_protocol(
         protocol_id=hashlib.sha256(encoded).hexdigest(),
         parent_id=source.protocol.protocol_id,
         revision=source.protocol.revision + 1,
-        frozen_at=datetime.now(timezone.utc),  # noqa: UP017 - Python 3.10
+        frozen_at=FROZEN_AT,
         protocol=protocol,
     )
 
@@ -275,19 +338,18 @@ def require_paired_experiment(
     baseline_protocol: FrozenProtocol,
     candidate_protocol: FrozenProtocol,
     exit_rule: ExitRule,
+    binding: ExitRuleBinding,
 ) -> tuple[date, ...]:
     """Reject changed controls before computing any paired statistic."""
     calendar = require_paired_accounts(baseline, candidate)
     if baseline.selection_policy_id != candidate.selection_policy_id:
         raise ValueError("Paired accounts differ in selection policy")
-    if baseline_protocol.protocol.trading.model_dump(
-        exclude={"exit_rule_id"}
-    ) != candidate_protocol.protocol.trading.model_dump(exclude={"exit_rule_id"}):
+    if baseline_protocol.protocol.trading != candidate_protocol.protocol.trading:
         raise ValueError("Paired protocols differ in trading constraints")
-    if baseline_protocol.protocol.trading.exit_rule_id is not None:
-        raise ValueError("Baseline protocol must not bind an exit rule")
-    if candidate_protocol.protocol.trading.exit_rule_id != exit_rule.protocol_token:
-        raise ValueError("Candidate protocol does not bind the exit rule")
+    if binding.protocol_id != candidate_protocol.protocol_id:
+        raise ValueError("Exit-rule sidecar does not bind the candidate protocol")
+    if binding.exit_rule.policy_id != exit_rule.policy_id:
+        raise ValueError("Exit-rule sidecar does not bind the requested rule")
     if candidate_protocol.protocol.comparison_version != baseline.strategy_version:
         raise ValueError("Candidate comparison_version does not match the paired baseline")
     for field in (
@@ -428,7 +490,14 @@ def _capital_release(
                 "exit_cash_cny": tested.exit_cash,
                 "cash_on_exit_session_cny": day.cash,
                 "available_cash_on_exit_session_cny": day.available_cash,
+                "frozen_cash_on_exit_session_cny": day.frozen_cash,
                 "cash_on_next_session_cny": next_day.cash if next_day else None,
+                "available_cash_on_next_session_cny": (
+                    next_day.available_cash if next_day else None
+                ),
+                "frozen_cash_on_next_session_cny": (
+                    next_day.frozen_cash if next_day else None
+                ),
                 "same_exit_session_buy_fills": same_day_buys,
                 "next_buy_fill": (
                     {
@@ -460,6 +529,81 @@ def _capital_release(
         ),
         "details": details,
     }
+
+
+def _exit_event_diagnostics(account: PortfolioResult, events: tuple) -> list[dict]:
+    """Keep actual sell fills and retry reasons, not only the trigger close."""
+    diagnostics = []
+    for event in events:
+        attempts = [
+            fill
+            for fill in account.fills
+            if fill.side == "sell" and fill.trade_id == event.trade_id
+        ]
+        fills = [fill for fill in attempts if fill.quantity > 0]
+        filled_quantity = sum(fill.quantity for fill in fills)
+        average_price = (
+            sum(fill.price * fill.quantity for fill in fills) / filled_quantity
+            if filled_quantity
+            else None
+        )
+        first_session = min((fill.session for fill in fills if fill.session), default=None)
+        last_session = max((fill.session for fill in fills if fill.session), default=None)
+        gap = None
+        gap_reason = None
+        if (
+            event.stop_reference_price is not None
+            and average_price is not None
+            and first_session is not None
+        ):
+            basis_changed = any(
+                action.symbol == event.symbol
+                and action.quantity_before != action.quantity_after
+                and event.trigger_date < action.date <= last_session
+                for action in account.corporate_actions
+            )
+            if basis_changed:
+                gap_reason = (
+                    "corporate_action_changed_share_basis_between_trigger_and_fill"
+                )
+            else:
+                gap = average_price / event.stop_reference_price - 1
+        diagnostics.append(
+            {
+                "order_id": event.order_id,
+                "trade_id": event.trade_id,
+                "signal_id": event.signal_id,
+                "symbol": event.symbol,
+                "trigger_date": event.trigger_date.isoformat(),
+                "scheduled_for": (
+                    event.scheduled_for.isoformat() if event.scheduled_for else None
+                ),
+                "trigger_reasons": list(event.reasons),
+                "trigger_close_price": event.close_price,
+                "entry_fill_price": event.entry_fill_price,
+                "stop_reference_price": event.stop_reference_price,
+                "stop_reference_method": event.stop_reference_method,
+                "stop_reference_actions": list(event.stop_reference_actions),
+                "stop_threshold": event.stop_threshold,
+                "actual_fill_date": first_session.isoformat() if first_session else None,
+                "last_fill_date": last_session.isoformat() if last_session else None,
+                "actual_fill_price": average_price,
+                "filled_quantity": filled_quantity,
+                "retry_count": max(0, len(attempts) - 1),
+                "retry_reasons": [
+                    {
+                        "session": fill.session.isoformat() if fill.session else None,
+                        "status": fill.status,
+                        "reason": fill.reason,
+                        "filled_quantity": fill.quantity,
+                    }
+                    for fill in attempts
+                ],
+                "reference_to_actual_fill_gap": gap,
+                "reference_to_actual_fill_gap_reason": gap_reason,
+            }
+        )
+    return diagnostics
 
 
 def _known_gap_exposure(account: PortfolioResult) -> dict:
@@ -502,6 +646,7 @@ def _account_summary(
     *,
     exit_rule: ExitRule | None,
     events: tuple = (),
+    stop_skips: tuple = (),
 ) -> dict:
     last = account.daily_nav[-1]
     return {
@@ -522,6 +667,9 @@ def _account_summary(
         "exit_rule": exit_rule.model_dump(mode="json") if exit_rule else None,
         "exit_policy_id": exit_rule.policy_id if exit_rule else None,
         "exit_event_count": len(events),
+        "stop_skips": [
+            skip.model_dump(mode="json") for skip in stop_skips
+        ],
         "open_at_end": {
             "market_value_cny": last.market_value,
             "receivables_value_cny": last.receivables_value,
@@ -583,6 +731,7 @@ def _comparison(
     kind: str,
     rule: ExitRule,
     events: tuple,
+    stop_skips: tuple = (),
 ) -> dict:
     dependence = summarize_dependence(
         calendar,
@@ -596,7 +745,11 @@ def _comparison(
     )
     controls = _account_summary(baseline, baseline_artifacts, exit_rule=None)
     tested = _account_summary(
-        candidate, candidate_artifacts, exit_rule=rule, events=events
+        candidate,
+        candidate_artifacts,
+        exit_rule=rule,
+        events=events,
+        stop_skips=stop_skips,
     )
     deltas = {}
     for name in (
@@ -658,6 +811,7 @@ def _comparison(
         "delta_candidate_minus_baseline": deltas,
         "tail_risk_delta": tail,
         "capital_release": _capital_release(baseline, candidate, events),
+        "exit_event_diagnostics": _exit_event_diagnostics(candidate, events),
         "adjusted_intervals": dependence.model_dump(mode="json"),
         "necessary_conditions": checks,
         "eligibility": {
@@ -688,6 +842,7 @@ def _write_account(
     *,
     exit_rule: ExitRule | None,
     events: tuple = (),
+    stop_skips: tuple = (),
 ) -> dict:
     case_dir.mkdir(parents=True, exist_ok=False)
     account_path = case_dir / "account.json"
@@ -698,8 +853,18 @@ def _write_account(
         "account_version": account_version,
         "exit_rule": exit_rule.model_dump(mode="json") if exit_rule else None,
         "policy_id": exit_rule.policy_id if exit_rule else None,
-        "protocol_exit_rule_id": protocol.protocol.trading.exit_rule_id,
+        "protocol_id": protocol.protocol_id,
+        "binding_schema": "research-exit-rule-binding-v1",
+        "binding_id": (
+            ExitRuleBinding(
+                protocol_id=protocol.protocol_id,
+                exit_rule=exit_rule,
+            ).binding_id
+            if exit_rule
+            else None
+        ),
         "events": [event.model_dump(mode="json") for event in events],
+        "stop_skips": [skip.model_dump(mode="json") for skip in stop_skips],
     }
     rule_path = case_dir / "exit_rule.json"
     write(rule_path, rule_record)
@@ -756,12 +921,14 @@ def _replay_candidate(
     sealed: PortfolioResult,
     rule: ExitRule,
 ) -> ExitPortfolioResult:
+    binding = ExitRuleBinding(protocol_id=protocol.protocol_id, exit_rule=rule)
     return run_exit_portfolio(
         snapshot,
         protocol,
         execution,
         selection,
         exit_rule=rule,
+        binding=binding,
         signals=sealed.signals,
         benchmark={item.date: item.nav for item in sealed.benchmark}
         if sealed.benchmark
@@ -898,8 +1065,12 @@ def _run_slice(
                 rule,
             )
             candidate = replayed.account
+            binding = ExitRuleBinding(
+                protocol_id=protocol.protocol_id,
+                exit_rule=rule,
+            )
             calendar = require_paired_experiment(
-                baseline, candidate, baseline_protocol, protocol, rule
+                baseline, candidate, baseline_protocol, protocol, rule, binding
             )
             artifacts = _write_account(
                 out / cash_model / strategy / cost_id / kind,
@@ -915,6 +1086,7 @@ def _run_slice(
                 candidate_account_version,
                 exit_rule=rule,
                 events=replayed.events,
+                stop_skips=replayed.stop_skips,
             )
             rows.append(
                 _comparison(
@@ -930,6 +1102,7 @@ def _run_slice(
                     kind=kind,
                     rule=rule,
                     events=replayed.events,
+                    stop_skips=replayed.stop_skips,
                 )
             )
             progress(
@@ -1124,10 +1297,13 @@ def risk_warning_limit_diagnostic(
 
 def _known_gap_exposure_summary(rows: list[dict]) -> dict:
     exposures = []
+    initial_capitals = set()
+    observed_net_pnls = []
     seen: dict[tuple[str, str, str, str], dict] = {}
     for row in rows:
         for side in ("baseline", "candidate"):
             exposure = row[side]["known_gap_exposure"]
+            initial_capitals.add(row[side]["initial_capital_cny"])
             if exposure["has_exposure"]:
                 key = (
                     row["cash_model"],
@@ -1150,6 +1326,20 @@ def _known_gap_exposure_summary(rows: list[dict]) -> dict:
                 }
                 seen[key] = record
                 exposures.append(record)
+                observed_net_pnls.extend(
+                    trade["net_pnl"]
+                    for trade in exposure["trades"]
+                    if trade.get("symbol") == KNOWN_GAP_SYMBOL
+                    and trade.get("status") == "closed"
+                    and trade.get("net_pnl") is not None
+                )
+    observed_total = sum(observed_net_pnls) if observed_net_pnls else None
+    initial_capital = min(initial_capitals) if len(initial_capitals) == 1 else None
+    observed_share = (
+        abs(observed_total) / initial_capital
+        if observed_total is not None and initial_capital
+        else None
+    )
     return {
         "symbol": KNOWN_GAP_SYMBOL,
         "known_gap_date": KNOWN_GAP_DATE.isoformat(),
@@ -1158,12 +1348,283 @@ def _known_gap_exposure_summary(rows: list[dict]) -> dict:
         "comparison_exposure_records": sum(
             record["comparison_occurrences"] for record in exposures
         ),
+        "observed_closed_net_pnl_cny": observed_total,
+        "observed_initial_capital_cny": initial_capital,
+        "observed_loss_share_of_initial_capital": observed_share,
         "accounts": exposures,
         "note": (
             "The frozen adapter is known not to support the 2026-07-14 603826 "
             "stock-plus-cash event. Any exposure is reported, not repaired in this ticket."
         ),
+        "sensitivity_boundary": (
+            "The observed closed net P&L is the sealed adapter's loss magnitude, not an "
+            "estimate of the missing corporate-action adjustment. It is not added to or "
+            "subtracted from any candidate return and does not make the used history "
+            "adoption evidence."
+        ),
     }
+
+
+def _canonical_sha256(value: object) -> str:
+    encoded = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _stable_coverage(coverage: dict) -> dict:
+    return {
+        name: coverage[name]
+        for name in (
+            "total_sessions",
+            "raw_signal_count",
+            "accepted_entry_orders",
+            "filled_entries",
+            "unfilled_entries",
+            "closed_trade_count",
+            "open_lots",
+            "stale_valuation_dates",
+        )
+        if name in coverage
+    }
+
+
+def _stable_account(account: dict) -> dict:
+    selected = {
+        name: account[name]
+        for name in (
+            "strategy_version",
+            "protocol_id",
+            "data_snapshot_id",
+            "execution_policy_id",
+            "selection_policy_id",
+            "initial_capital_cny",
+            "window",
+            "metrics",
+            "data_evidence_kind",
+            "data_qualified",
+            "execution_qualified",
+            "qualification_reasons",
+            "execution_reasons",
+            "exit_rule",
+            "exit_policy_id",
+            "exit_event_count",
+            "open_at_end",
+            "cash_outcomes",
+            "tail_risk",
+            "known_gap_exposure",
+            "stop_skips",
+        )
+        if name in account
+    }
+    if "coverage" in account:
+        selected["coverage"] = _stable_coverage(account["coverage"])
+    return selected
+
+
+def _stable_comparison(row: dict) -> dict:
+    return {
+        "cash_model": row["cash_model"],
+        "strategy": row["strategy"],
+        "cost_id": row["cost_id"],
+        "kind": row["kind"],
+        "baseline": _stable_account(row["baseline"]),
+        "candidate": _stable_account(row["candidate"]),
+        "delta_candidate_minus_baseline": row["delta_candidate_minus_baseline"],
+        "tail_risk_delta": row["tail_risk_delta"],
+        "capital_release": row["capital_release"],
+        "exit_event_diagnostics": row.get("exit_event_diagnostics", []),
+        "adjusted_intervals": row["adjusted_intervals"],
+        "necessary_conditions": row["necessary_conditions"],
+        "eligibility": row["eligibility"],
+        "positive_net_gain": row["positive_net_gain"],
+        "conclusion": row["conclusion"],
+        "reasons": row["reasons"],
+    }
+
+
+def result_evidence(summary: dict) -> dict:
+    """Stable result identity: no paths, wall-clock metadata or runtime package data."""
+    payload = {
+        "schema": RESULT_EVIDENCE_SCHEMA,
+        "study_id": summary.get("study_id"),
+        "baseline_id": summary.get("baseline_id"),
+        "window": summary.get("window"),
+        "session_count": summary.get("session_count"),
+        "plan_sha256": summary.get("plan", {}).get("sha256"),
+        "revision_sha256": summary.get("plan", {}).get("revision_sha256"),
+        "input_identity_sha256": summary.get("input_binding", {}).get("identity_sha256"),
+        "comparisons": [_stable_comparison(row) for row in summary.get("comparisons", [])],
+        "cost_pressure_checks": summary.get("cost_pressure_checks"),
+        "reference_gates": summary.get("reference_gates"),
+        "risk_warning_limit_change": summary.get("risk_warning_limit_change"),
+        "known_gap_exposure": summary.get("known_gap_exposure"),
+        "deployed_flag_rebound_interaction": summary.get(
+            "deployed_flag_rebound_interaction"
+        ),
+        "confirmation_status": summary.get("confirmation_status"),
+        "conclusion": summary.get("conclusion"),
+    }
+    return {
+        "schema": RESULT_EVIDENCE_SCHEMA,
+        "sha256": _canonical_sha256(payload),
+        "comparison_count": len(payload["comparisons"]),
+        "account_count": summary.get("account_count"),
+        "plan_sha256": payload["plan_sha256"],
+        "revision_sha256": payload["revision_sha256"],
+        "input_identity_sha256": payload["input_identity_sha256"],
+    }
+
+
+def stable_input_identity(
+    archive,
+    plan: dict,
+    *,
+    family_members: tuple[str, ...],
+) -> dict:
+    """Bind measurement inputs without output paths, current time or process data."""
+    source_files = []
+    for path in _source_paths():
+        relative = path.relative_to(ROOT)
+        content = path.read_bytes()
+        source_files.append(
+            {
+                "path": str(relative),
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        )
+    source_cases = {}
+    for cash_model in plan["cash_models"]:
+        source_cases[cash_model] = {}
+        for strategy in plan["strategies"]:
+            case = archive.cases[cash_model, strategy]
+            source_cases[cash_model][strategy] = {
+                "member_id": case.member_id,
+                "protocol_id": case.protocol.protocol_id,
+                "report_sha256": case.references["report"]["sha256"],
+                "account_sha256": case.references["account"]["sha256"],
+                "protocol_sha256": case.references["protocol"]["sha256"],
+            }
+    payload = {
+        "schema_version": 1,
+        "study_id": plan["study_id"],
+        "plan_sha256": PLAN_SHA256,
+        "revision_sha256": REVISION_SHA256,
+        "baseline_sha256": archive.baseline_ref["sha256"],
+        "source_seal_sha256": archive.seal_ref["sha256"],
+        "snapshots": {
+            cash_model: {
+                "sha256": snapshot_ref["sha256"],
+                "bytes": snapshot_ref["bytes"],
+            }
+            for cash_model, snapshot_ref in archive.snapshots.items()
+        },
+        "source_cases": source_cases,
+        "source_files": source_files,
+        "family_members": list(family_members),
+        "git_commit": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+    }
+    return {**payload, "sha256": _canonical_sha256(payload)}
+
+
+def _compact_gap_exposure(exposure: dict) -> dict:
+    accounts = []
+    for record in exposure.get("accounts", []):
+        raw = record.get("exposure", {})
+        accounts.append(
+            {
+                "cash_model": record.get("cash_model"),
+                "strategy": record.get("strategy"),
+                "cost_id": record.get("cost_id"),
+                "kind": record.get("kind"),
+                "side": record.get("side"),
+                "strategy_version": record.get("strategy_version"),
+                "has_exposure": raw.get("has_exposure"),
+                "trade_count": raw.get("trade_count"),
+                "fill_count": raw.get("fill_count"),
+                "action_count": raw.get("action_count"),
+                "comparison_occurrences": record.get("comparison_occurrences"),
+                "trades": [
+                    {
+                        name: trade.get(name)
+                        for name in (
+                            "symbol",
+                            "entry_date",
+                            "exit_date",
+                            "entry_quantity",
+                            "entry_cash",
+                            "exit_cash",
+                            "distributions",
+                            "net_pnl",
+                        )
+                    }
+                    for trade in raw.get("trades", [])
+                ],
+            }
+        )
+    return {
+        name: exposure.get(name)
+        for name in (
+            "symbol",
+            "known_gap_date",
+            "has_exposure",
+            "unique_account_count",
+            "comparison_exposure_records",
+            "observed_closed_net_pnl_cny",
+            "observed_initial_capital_cny",
+            "observed_loss_share_of_initial_capital",
+            "note",
+            "sensitivity_boundary",
+        )
+    } | {"accounts": accounts}
+
+
+def compact_summary(summary_path: Path) -> dict:
+    """Build the small checked-in result view from a full summary."""
+    content = summary_path.read_bytes()
+    summary = json.loads(content)
+    evidence = result_evidence(summary)
+    recorded = summary.get("result_evidence")
+    if recorded is not None and recorded.get("sha256") != evidence["sha256"]:
+        raise ValueError("Summary result evidence hash does not match its measurements")
+    compact = {
+        "schema_version": 1,
+        "study_id": summary["study_id"],
+        "evidence_kind": summary["evidence_kind"],
+        "baseline_id": summary["baseline_id"],
+        "window": summary["window"],
+        "session_count": summary["session_count"],
+        "plan": {
+            "sha256": summary["plan"]["sha256"],
+            "revision_sha256": summary["plan"].get("revision_sha256"),
+        },
+        "input_binding": summary["input_binding"],
+        "result_evidence": evidence,
+        "comparisons": [_stable_comparison(row) for row in summary["comparisons"]],
+        "cost_pressure_checks": summary["cost_pressure_checks"],
+        "reference_gates": summary["reference_gates"],
+        "risk_warning_limit_change": summary["risk_warning_limit_change"],
+        "known_gap_exposure": _compact_gap_exposure(summary["known_gap_exposure"]),
+        "deployed_flag_rebound_interaction": summary[
+            "deployed_flag_rebound_interaction"
+        ],
+        "evidence_status": summary["evidence_status"],
+        "confirmation_status": summary["confirmation_status"],
+        "adoption_recorded": summary["adoption_recorded"],
+        "conclusion": summary["conclusion"],
+        "full_summary": {
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "bytes": len(content),
+        },
+    }
+    return compact
 
 
 def runtime_environment(research_root: Path, out: Path) -> dict:
@@ -1230,6 +1691,9 @@ def evaluate(research_root: Path, out: Path) -> Path:
     )
     plan = json.loads(plan_content)
     validate_plan(plan)
+    revision_content, revision_ref = verify_plan_input(REVISION_PATH, REVISION_SHA256)
+    revision = json.loads(revision_content)
+    validate_revision(revision, plan)
     specs = comparison_specs(plan)
     progress("input_verification_started", research_root=str(root))
     archive = read_source_archive(root, plan)
@@ -1255,34 +1719,59 @@ def evaluate(research_root: Path, out: Path) -> Path:
     plan_copy = out / "plan.json"
     with plan_copy.open("xb") as stream:
         stream.write(plan_content)
+    revision_copy = out / "revision.json"
+    with revision_copy.open("xb") as stream:
+        stream.write(revision_content)
+    identity = stable_input_identity(
+        archive,
+        plan,
+        family_members=family_members,
+    )
+    environment_path = out / "environment.json"
+    write(
+        environment_path,
+        {
+            "schema_version": 1,
+            "runtime": runtime_environment(root, out),
+            "output_directory": str(out),
+            "research_root": str(root),
+            "plan": plan_ref,
+            "revision": revision_ref,
+            "archived_plan": ref(plan_copy),
+            "archived_revision": ref(revision_copy),
+            "inputs": {
+                "baseline": archive.baseline_ref,
+                "source_seal": archive.seal_ref,
+                "snapshots": archive.snapshots,
+                "source_cases": {
+                    model: {
+                        strategy: archive.cases[model, strategy].references
+                        for strategy in plan["strategies"]
+                    }
+                    for model in plan["cash_models"]
+                },
+                "source_files": [ref(path) for path in _source_paths()],
+            },
+        },
+    )
     inputs_path = out / "inputs.json"
     write(
         inputs_path,
         {
-            "baseline": archive.baseline_ref,
-            "source_seal": archive.seal_ref,
-            "source_plan": plan_ref,
-            "archived_plan": ref(plan_copy),
-            "research_root": str(root),
-            "runtime": runtime_environment(root, out),
+            "identity": identity,
+            "identity_sha256": identity["sha256"],
+            "plan_sha256": PLAN_SHA256,
+            "revision_sha256": REVISION_SHA256,
+            "environment": ref(environment_path),
             "eligibility": EXPLORATORY_ELIGIBILITY,
-            "snapshots": archive.snapshots,
-            "source_cases": {
-                model: {
-                    strategy: archive.cases[model, strategy].references
-                    for strategy in plan["strategies"]
-                }
-                for model in plan["cash_models"]
-            },
-            "git_head": subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-            ).strip(),
-            "source_files": [ref(path) for path in _source_paths()],
-            "family_members": list(family_members),
         },
     )
-    inputs_ref = ref(inputs_path)
-    progress("inputs_bound", inputs=inputs_ref, plan_sha256=PLAN_SHA256)
+    progress(
+        "inputs_bound",
+        identity_sha256=identity["sha256"],
+        plan_sha256=PLAN_SHA256,
+        revision_sha256=REVISION_SHA256,
+    )
     rows = []
     account_count = 0
     limit_diagnostics = {}
@@ -1302,7 +1791,7 @@ def evaluate(research_root: Path, out: Path) -> Path:
                 archive.cases[cash_model, strategy],
                 snapshot,
                 snapshot_ref,
-                inputs_ref,
+                identity,
                 plan_ref,
                 plan,
                 family_members,
@@ -1319,65 +1808,86 @@ def evaluate(research_root: Path, out: Path) -> Path:
     pressure = _cost_pressure_checks(rows)
     summary = out / "summary.json"
     pending = out / ".summary.tmp"
-    write(
-        pending,
-        {
-            "schema_version": 1,
-            "summary_version": "issue19-exit-study-v1",
-            "study_id": plan["study_id"],
-            "evidence_kind": plan["evidence_kind"],
-            "baseline_id": plan["baseline_id"],
-            "baseline_description": plan["baseline_description"],
-            "window": plan["window"],
-            "session_count": plan["expected_sessions"],
-            "historical_exposure": {
-                "prior": archive.prior_exposure,
-                "current_run": archive.current_run_exposure,
-                "note": plan["warmup"],
-            },
-            "plan": plan_ref,
-            "input_binding": inputs_ref,
-            "matrix": {
-                "strategies": plan["strategies"],
-                "cash_models": plan["cash_models"],
-                "cost_scenarios": plan["cost_scenarios"],
-                "exit_candidates": plan["exit_candidates"],
-                "family_members": list(family_members),
-                "family_size": plan["family_size"],
-            },
-            "family_size": plan["family_size"],
-            "familywise_interval_count": plan["family_size"] * _FAMILY_METRIC_COUNT,
-            "comparison_count": len(rows),
-            "account_count": account_count,
-            "comparisons": rows,
-            "cost_pressure_checks": pressure,
-            "reference_gates": _reference_gates(rows, pressure, plan),
-            "risk_warning_limit_change": {
-                "official_effective_date": RISK_WARNING_LIMIT_DATE.isoformat(),
-                "source_url": plan["risk_warning_limit_change"]["source_url"],
-                "by_cash_model": limit_diagnostics,
-                "assessment": plan["risk_warning_limit_change"]["handling"],
-            },
-            "known_gap_exposure": _known_gap_exposure_summary(rows),
-            "deployed_flag_rebound_interaction": plan["deployed_flag_rebound"],
-            "evidence_status": {
-                "historical_simulation": "produced",
-                "paper_trading": "none",
-                "live_fills": "none",
-            },
-            "source_limitations": archive.limitations,
-            "known_dataset_gaps": plan["known_dataset_gaps"],
-            "eligibility": EXPLORATORY_ELIGIBILITY,
-            "joint_power": None,
-            "joint_power_reason": POWER_REASON,
-            "confirmation_status": (
-                "not formally confirmed: already-used history, no approved full-account "
-                "comparator, and no independent untouched sample"
-            ),
-            "adoption_recorded": False,
-            "conclusion": DECISION,
+    summary_payload = {
+        "schema_version": 1,
+        "summary_version": "issue19-exit-study-v1",
+        "study_id": plan["study_id"],
+        "evidence_kind": plan["evidence_kind"],
+        "baseline_id": plan["baseline_id"],
+        "baseline_description": plan["baseline_description"],
+        "window": plan["window"],
+        "session_count": plan["expected_sessions"],
+        "historical_exposure": {
+            "prior": archive.prior_exposure,
+            "current_run": archive.current_run_exposure,
+            "note": plan["warmup"],
         },
-    )
+        "plan": {
+            "sha256": PLAN_SHA256,
+            "revision_sha256": REVISION_SHA256,
+            "revision": {
+                "revision": revision["revision"],
+                "revision_kind": revision["revision_kind"],
+                "frozen_at": revision["frozen_at"],
+                "prior_plan_sha256": revision["prior_plan"]["sha256"],
+                "prior_summary_sha256": revision["prior_defect_evidence"]["summary_sha256"],
+            },
+        },
+        "input_binding": {
+            "identity_sha256": identity["sha256"],
+            "plan_sha256": PLAN_SHA256,
+            "revision_sha256": REVISION_SHA256,
+            "git_commit": identity["git_commit"],
+            "snapshots": identity["snapshots"],
+            "source_cases": identity["source_cases"],
+        },
+        "matrix": {
+            "strategies": plan["strategies"],
+            "cash_models": plan["cash_models"],
+            "cost_scenarios": plan["cost_scenarios"],
+            "exit_candidates": plan["exit_candidates"],
+            "family_members": list(family_members),
+            "family_size": plan["family_size"],
+        },
+        "family_size": plan["family_size"],
+        "familywise_interval_count": plan["family_size"] * _FAMILY_METRIC_COUNT,
+        "comparison_count": len(rows),
+        "account_count": account_count,
+        "comparisons": rows,
+        "cost_pressure_checks": pressure,
+        "reference_gates": _reference_gates(rows, pressure, plan),
+        "risk_warning_limit_change": {
+            "official_effective_date": RISK_WARNING_LIMIT_DATE.isoformat(),
+            "source_url": plan["risk_warning_limit_change"]["source_url"],
+            "by_cash_model": limit_diagnostics,
+            "assessment": plan["risk_warning_limit_change"]["handling"],
+        },
+        "known_gap_exposure": _known_gap_exposure_summary(rows),
+        "deployed_flag_rebound_interaction": {
+            **plan["deployed_flag_rebound"],
+            "formal_confirmation": "optional skipped",
+            "coverage_inside_study_window": False,
+            "comparison_use": "historical counterfactual only",
+        },
+        "evidence_status": {
+            "historical_simulation": "produced",
+            "paper_trading": "none",
+            "live_fills": "none",
+        },
+        "source_limitations": archive.limitations,
+        "known_dataset_gaps": plan["known_dataset_gaps"],
+        "eligibility": EXPLORATORY_ELIGIBILITY,
+        "joint_power": None,
+        "joint_power_reason": POWER_REASON,
+        "confirmation_status": (
+            "not formally confirmed: already-used history, no approved full-account "
+            "comparator, and no independent untouched sample"
+        ),
+        "adoption_recorded": False,
+        "conclusion": DECISION,
+    }
+    summary_payload["result_evidence"] = result_evidence(summary_payload)
+    write(pending, summary_payload)
     pending.rename(summary)
     progress("summary_written", summary=ref(summary))
     return summary
@@ -1385,9 +1895,28 @@ def evaluate(research_root: Path, out: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--research-root", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--research-root", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--compact-summary",
+        type=Path,
+        help="Read an existing summary and write the compact checked-in view.",
+    )
+    parser.add_argument(
+        "--compact-out",
+        type=Path,
+        help="Destination for --compact-summary; must not already exist.",
+    )
     args = parser.parse_args()
+    if args.compact_summary is not None:
+        if args.compact_out is None:
+            parser.error("--compact-summary requires --compact-out")
+        if args.compact_out.exists():
+            raise FileExistsError(f"Compact output must be new: {args.compact_out}")
+        write(args.compact_out, compact_summary(args.compact_summary))
+        return
+    if args.research_root is None or args.out is None:
+        parser.error("--research-root and --out are required unless --compact-summary is used")
     evaluate(args.research_root, args.out)
 
 

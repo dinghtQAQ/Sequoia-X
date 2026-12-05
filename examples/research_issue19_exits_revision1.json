@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "study_id": "issue19-exit-rules-v1",
+  "revision": 1,
+  "revision_kind": "defect_correction_after_review",
+  "revision_reason": "Correct production fingerprint regression, corporate-action false stops, and reproduction identity contamination without changing the frozen experiment parameters or adoption gates.",
+  "frozen_at": "2026-12-05T13:04:15Z",
+  "prior_plan": {
+    "path": "examples/research_issue19_exits.json",
+    "sha256": "c31e2c5e04dd798df08fff45482f3838f7b0ef30c7d34540a2b9707c72243177",
+    "frozen_commit": "fa1fb60b309109fbd3ba0e2ff542405e47dc6954",
+    "frozen_at": "2026-12-05T13:04:15Z"
+  },
+  "prior_defect_evidence": {
+    "summary_path": "/private/tmp/sequoia-issue19-exits-20261205-r5/summary.json",
+    "summary_sha256": "d85d88bedf5d3a2eb7d093a89e7546e0094694cfb7407cc635cd58accb426f1d",
+    "compact_path": "docs/research-issue19-exits-results.json",
+    "compact_sha256": "ea97cf77b538f5d4e440a915ef86c01658b715b7811df0febe5c59ccc9f2c22e",
+    "result_commit": "a161610b9b0fad3f1a47f6b15132c036efe5c4e6",
+    "evidence_kind": "exploratory_historical_simulation_with_known_defects",
+    "decision_under_defects": "evidence insufficient; not adopted"
+  },
+  "defects": [
+    {
+      "id": "production_fingerprint_regression",
+      "description": "The candidate added fields to portfolio.py and protocol.py, both inputs to statistics.implementation_fingerprint(). Old approved reports and old paper accounts therefore stopped matching the production fingerprint.",
+      "correction": "Restore portfolio.py, protocol.py and the unnecessary entry_portfolio.py change to the baseline e78d78c bytes. Bind the research-only exit rule through an explicit sidecar object keyed by the frozen protocol id."
+    },
+    {
+      "id": "corporate_action_false_stop",
+      "description": "The close-stop compared the raw post-split close with the pre-split entry fill. 603067 entered at 21.58; after a 1.4x bonus-share event the 14.86 close was below the unchanged 19.8536 threshold even though the economic reference was about 15.29. 605117 has the same defect.",
+      "correction": "Use the actual entry fill price and actual entry quantity, then adjust the reference for only those corporate actions known and effective by that session. Cash dividends reduce the reference by the auditable net cash per original share. Share multipliers change the reference denominator. Unknown, fractional, multiple-share or known-unadapted actions skip only the optional stop and keep the fixed 60-session backstop."
+    },
+    {
+      "id": "unadapted_603826_event",
+      "description": "The frozen snapshot has no reliable 603826 2026-07-14 stock-plus-cash action. Treating the whole observed loss as the missing adjustment would overstate the correction.",
+      "correction": "Disable the optional close-stop for 603826 while a position spans 2026-07-14, record the skip, keep the fixed backstop, and report the observed loss magnitude as a sensitivity boundary rather than an estimate."
+    },
+    {
+      "id": "unstable_reproduction_identity",
+      "description": "The first summary hash changed with the output path and wall-clock frozen_at metadata, so the same measurement did not have a stable result identity.",
+      "correction": "Freeze the protocol timestamp at the plan freeze time, separate runtime/path metadata from measurement inputs, and add a canonical result_evidence hash plus a compact-summary command."
+    },
+    {
+      "id": "incorrect_drawdown_wording",
+      "description": "The first report said the FLAG fixed_40 drawdown rose to 23.0%, while the matched baseline was about 33.83%. The candidate drawdown fell but still exceeded the 20% gate.",
+      "correction": "Report the direction and the remaining gate failure accurately, without causal language for the observed turnover association."
+    }
+  ],
+  "unchanged": {
+    "fixed_sessions": 40,
+    "stop_loss_bps": 800,
+    "window": {
+      "start": "2025-01-01",
+      "end": "2026-11-06"
+    },
+    "expected_sessions": 446,
+    "cost_scenarios": [
+      "original",
+      "2x"
+    ],
+    "thresholds": {
+      "minimum_annualized_net_return_delta_lower": 0.02,
+      "minimum_net_win_rate_lower": 0.5,
+      "minimum_net_win_rate_delta_lower": 0,
+      "maximum_drawdown": 0.2,
+      "maximum_open_exposure": 1,
+      "minimum_joint_power": 0.8
+    },
+    "resampling": {
+      "block_sessions": 90,
+      "resamples": 20000,
+      "seed": 20261130
+    },
+    "family_size": 16,
+    "account_count": 24
+  },
+  "adoption_thresholds_unchanged": true,
+  "parameters_changed": false,
+  "adoption_recorded": false,
+  "conclusion": "evidence insufficient"
+}

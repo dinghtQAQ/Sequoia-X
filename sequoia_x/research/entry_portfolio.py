@@ -339,7 +339,6 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
                 lot.entry_cash = -cash_amount(fill.cash_delta)
                 lot.costs += costs
                 assert fill.market_price is not None
-                lot.entry_price = cash_amount(Decimal(str(fill.price)))
                 lot.last_market_value = cash_amount(Decimal(str(fill.market_price)) * fill.quantity)
             reason = fill.reason
             if fill.quantity < fill.submitted_quantity:
