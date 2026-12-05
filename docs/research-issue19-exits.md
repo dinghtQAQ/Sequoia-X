@@ -20,7 +20,7 @@
 | 初版紧凑结果 | 旧 `docs/research-issue19-exits-results.json`，`ea97cf77b538f5d4e440a915ef86c01658b715b7811df0febe5c59ccc9f2c22e` |
 | 初版结果提交 | `a161610b9b0fad3f1a47f6b15132c036efe5c4e6` |
 | 计划修订 | `examples/research_issue19_exits_revision1.json`，`fd750faa50ddd9b5b1e586fb35a5ca90349b2b36ba5bbb02d8e1699aea80b244`，提交 `f99e4d2` |
-| 修正后复跑代码 SHA | `458007d70c288330ba11475d5ae67d15f7526887` |
+| 修正后复跑代码 SHA | `61d5e02aec777e53fd5f2ff74a1b83abaaec5bd6`（在 `458007d` 基础上只修 Pyright 类型契约） |
 | 复跑日期 | `2026-12-05` |
 
 修订文件记录了初版计划、初版结果证据、初版提交和五类缺陷；完整旧报告仍在 Git 历史里。初版结果只作为“带缺陷的探索性历史模拟”保留，不作为采用证据。
@@ -191,19 +191,21 @@ min 和 max 两个封存 FLAG 基线账户都持有同一笔 603826：
 
 `summary.json` 的文件哈希会包含输出路径、运行环境和目录等元数据，因此不再把它当作唯一结果身份。稳定的 `result_evidence.sha256` 只覆盖计划、修订、输入身份和 16 组测量结果，不含输出路径、当前钟表或运行时包信息；`input_identity_sha256` 也不含输出路径和当前时间，固定使用计划冻结时间与代码提交。
 
-本轮代码 SHA `458007d70c288330ba11475d5ae67d15f7526887` 的实际结果：
+本轮代码 SHA `61d5e02aec777e53fd5f2ff74a1b83abaaec5bd6` 的实际结果：
 
 | 项目 | 值 |
 |---|---|
-| 输出目录 | `/private/tmp/sequoia-issue19-exits-20261205-r8` |
-| 完整摘要 `summary.json` | `2,515,996` 字节，SHA-256 `03e24e701728f6538e5c99c505c67be9a720d5f21c5c3fa5e9206fb31c0fad52` |
-| 紧凑结果 `compact.json` | `203,135` 字节，单行 JSON，SHA-256 `be0160f41b11141c523a1f87f5b799de1f203277c74a5aa6f9ed5cf0302bb9db` |
-| 稳定结果证据 `result_evidence.sha256` | `75d64d78eef2d9d50de3506e5efc6aec796531bd8ee56ae513cb9178f01d11ad` |
-| 输入身份 `input_identity_sha256` | `7a6742231245711f2b5b17eeed667dcc174d7db4ff4f0243a6c2ed300786ce3c` |
-| 运行环境 `environment.json` | `1ed5ffaba5ae93771f710b15f02c41864d8c23823e1c3ae727886715d1ba72ee`，单独追踪 |
-| 输入清单 `inputs.json` | `7783a786c5cb286c2f20913d22cccfe6455b3df879b2eaf5410f0c203d38d709` |
+| 输出目录 | `/private/tmp/sequoia-issue19-exits-20261205-pyright-1` |
+| 完整摘要 `summary.json` | `2,516,892` 字节，SHA-256 `e5da8feda1cdca15ec103c3cf864a28fcb1b075dfc3f3749d725342617c06afc` |
+| 紧凑结果 `compact.json` | `203,135` 字节，单行 JSON，SHA-256 `ec27555f22f218186f69df32a4e89f75470657087053e4afcfceed5169fa754a` |
+| 稳定结果证据 `result_evidence.sha256` | `1a837b8a762f1b492a1349e2a457f4150880e4cbed3fb95207ddf9ffa6a63294` |
+| 输入身份 `input_identity_sha256` | `5acb497b5f6503338d6dab8378b601c943b0a361b6e7d9781909715229b0bdb2` |
+| 运行环境 `environment.json` | `9c1ac8a5a8ed732ab095e349476a79a29db7dad3c350d79aa7acc44c6d491d62`，单独追踪 |
+| 输入清单 `inputs.json` | `8a07e7171907f096ab2231104ac46cd6e4877718de568093359f6c27f3c8a4f5` |
 
-`result_evidence` 在重复计算时不受输出目录和当前钟表影响；`summary.json` 的字节哈希只用于定位这一份运行产物。r7 和 r8 两个不同输出目录的 16 组稳定比较逐项一致；summary 字节哈希会随路径、运行环境或代码提交变化，稳定身份用 `result_evidence`。仓库内只保留单行紧凑结果，完整 2.5 MB 摘要留在上述输出目录并可复算，避免把五千多行派生 JSON 再提交一遍。
+`result_evidence` 在重复计算时不受输出目录和当前钟表影响；`summary.json` 的字节哈希只用于定位这一份运行产物。本次从 `61d5e02` 用两个新目录各完整跑了一遍，`result_evidence` 和 `input_identity` 两次都相同；`comparisons` 只有写入产物的 `artifacts.path` 和 `artifacts.binding.sha256` 不同（`binding.json` 内含输出路径），16 组稳定测量逐项一致。summary 字节哈希会随路径、运行环境或代码提交变化，稳定身份用 `result_evidence`。仓库内只保留单行紧凑结果，完整 2.5 MB 摘要留在上述输出目录并可复算，避免把五千多行派生 JSON 再提交一遍。
+
+`input_identity` 从上一轮的 `7a6742...` 变成 `5acb49...`，原因是身份覆盖的源文件里 `tools/evaluate_issue19.py` 和 `sequoia_x/research/exit_portfolio.py` 改了类型契约，加上 `git_commit` 变为 `61d5e02`。两份快照、source case 和计划/修订哈希都没有变；`result_evidence` 里 16 组稳定测量与上一轮 `75d64d...` 版本逐项相同，变的只是它引用的 `input_identity`。
 
 复跑必须使用新的输出目录，不能覆盖旧目录：
 
@@ -220,11 +222,11 @@ export PYTHONPATH=/Volumes/samsung980/Sequoia-X/.venv/lib/python3.13/site-packag
 
 ```sh
 "$PY" -m tools.evaluate_issue19 \
-  --compact-summary /private/tmp/sequoia-issue19-exits-20261205-r8/summary.json \
-  --compact-out /private/tmp/sequoia-issue19-exits-20261205-r8/compact-regenerated.json
+  --compact-summary /private/tmp/sequoia-issue19-exits-20261205-pyright-1/summary.json \
+  --compact-out /private/tmp/sequoia-issue19-exits-20261205-pyright-1/compact-regenerated.json
 ```
 
-本次重新生成的紧凑文件与原 `compact.json` 字节一致，SHA-256 均为 `be0160f...`。
+本次重新生成的紧凑文件与原 `compact.json` 字节一致，SHA-256 均为 `ec27555...`。
 
 ## 结果
 
@@ -344,13 +346,14 @@ FLAG `fixed_40` 的尾损在原始成本下比基线小，但双倍成本下最�
 
 ## 复现和检查
 
-代码复跑使用 clean SHA `458007d70c288330ba11475d5ae67d15f7526887`；报告提交在复跑之后，报告提交本身不改变这个代码身份。
+代码复跑使用 clean SHA `61d5e02aec777e53fd5f2ff74a1b83abaaec5bd6`；报告提交在复跑之后，报告提交本身不改变这个代码身份。
 
 已实际执行：
 
 ```text
-聚焦 Issue #19：30 passed in 0.35s
-全量 pytest：654 passed, 4 warnings in 39.46s
+聚焦 Issue #19：31 passed in 0.57s
+全量 pytest：655 passed, 4 warnings in 42.04s
+Pyright 1.1.414（5 个变更 Python 文件）：0 errors, 0 warnings, 0 informations
 ```
 
 Ruff 0.17.6 路径：
@@ -359,7 +362,24 @@ Ruff 0.17.6 路径：
 /private/tmp/sequoia-issue18-uv-cache/archive-v0/L2rfAsa8MNappGnM/ruff-0.17.6.data/scripts/ruff
 ```
 
-变更文件全部通过 Ruff；全库仍有 31 项既有 Ruff 错误，均不在本次变更文件内，变更范围零新增。Ruff 配置有既有的顶层 `select` 弃用警告，不是本次引入。Pyright 在当前环境没有可执行文件/配置，本次未运行，不写成通过。
+变更文件全部通过 Ruff；全库仍有 31 项既有 Ruff 错误，均不在本次变更文件内，变更范围零新增。Ruff 配置有既有的顶层 `select` 弃用警告，不是本次引入。
+
+Pyright 1.1.414 的实际命令和结果：
+
+```sh
+PYTHONPATH=/Volumes/samsung980/Sequoia-X/.venv/lib/python3.13/site-packages:/private/tmp/sequoia-uv-cache/archive-v0/k_eqdRdXIPBtlKLy \
+  node "$HOME/.cache/uv/archive-v0/b4uk2JraBEPdfHZs/pyright/dist/index.js" \
+  --pythonpath "$HOME/.local/share/uv/python/cpython-3.13.18-macos-aarch64-none/bin/python3.13" \
+  sequoia_x/research/exit_rules.py sequoia_x/research/exit_portfolio.py \
+  tools/evaluate_issue19.py tests/research/test_issue19_exit_rules.py \
+  tests/test_issue19_reproduction.py
+```
+
+```text
+0 errors, 0 warnings, 0 informations
+```
+
+六项原有报错按类型契约修复，没有改规则、阈值、样本窗口或既有数值：正成交必须带价格（用 assert 明确失败）；止损参考方法只在成功时赋 `Literal` 值，跳过原因单独返回；公司行动诊断只匹配同一 `trade_id`；测试改用真实 `ExitEvent`/`PortfolioFill`/`PortfolioCorporateAction` 模型；复现测试直接复用共享 fixture 工厂，不再访问 `__wrapped__`。
 
 ## 最终状态
 
