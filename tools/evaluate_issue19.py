@@ -541,12 +541,13 @@ def _exit_event_diagnostics(account: PortfolioResult, events: tuple) -> list[dic
             if fill.side == "sell" and fill.trade_id == event.trade_id
         ]
         fills = [fill for fill in attempts if fill.quantity > 0]
-        filled_quantity = sum(fill.quantity for fill in fills)
-        average_price = (
-            sum(fill.price * fill.quantity for fill in fills) / filled_quantity
-            if filled_quantity
-            else None
-        )
+        filled_quantity = 0
+        filled_value = 0.0
+        for fill in fills:
+            assert fill.price is not None, "positive sell fill must have a price"
+            filled_quantity += fill.quantity
+            filled_value += fill.price * fill.quantity
+        average_price = filled_value / filled_quantity if filled_quantity else None
         first_session = min((fill.session for fill in fills if fill.session), default=None)
         last_session = max((fill.session for fill in fills if fill.session), default=None)
         gap = None
@@ -555,9 +556,11 @@ def _exit_event_diagnostics(account: PortfolioResult, events: tuple) -> list[dic
             event.stop_reference_price is not None
             and average_price is not None
             and first_session is not None
+            and last_session is not None
         ):
             basis_changed = any(
-                action.symbol == event.symbol
+                action.trade_id == event.trade_id
+                and action.symbol == event.symbol
                 and action.quantity_before != action.quantity_after
                 and event.trigger_date < action.date <= last_session
                 for action in account.corporate_actions

@@ -38,6 +38,11 @@ KNOWN_UNSUPPORTED_STOP_ACTIONS = {
     ),
 }
 
+StopReferenceMethod = Literal[
+    "actual_entry_fill_price",
+    "corporate_action_adjusted_entry_fill_price",
+]
+
 
 class ExitEvent(FrozenModel):
     """The close-confirmed trigger and its next-open order."""
@@ -56,10 +61,7 @@ class ExitEvent(FrozenModel):
     close_price: float | None = None
     entry_fill_price: float | None = None
     stop_reference_price: float | None = None
-    stop_reference_method: Literal[
-        "actual_entry_fill_price",
-        "corporate_action_adjusted_entry_fill_price",
-    ] | None = None
+    stop_reference_method: StopReferenceMethod | None = None
     stop_reference_actions: tuple[str, ...] = ()
     stop_threshold: float | None = None
     scheduled_for: date | None = None
@@ -194,6 +196,7 @@ class _ExitRuleAccount(_SharedAccount):
         super()._buy_pending(session, index, prepared)
         for fill in self.fills[before:]:
             if fill.side == "buy" and fill.quantity:
+                assert fill.price is not None, "positive buy fill must have a price"
                 self.entry_fill_prices[fill.trade_id] = fill.price
 
     def _record_stop_skip(
@@ -223,17 +226,23 @@ class _ExitRuleAccount(_SharedAccount):
         self,
         lot,
         session: date,
-    ) -> tuple[float | None, str | None, tuple[str, ...]]:
+    ) -> tuple[
+        float | None,
+        StopReferenceMethod | None,
+        str | None,
+        tuple[str, ...],
+    ]:
         """Return the economic entry reference on the same raw-price basis as the close."""
         entry_fill = self.entry_fill_prices.get(lot.trade_id)
         if entry_fill is None or lot.entry_date is None or lot.entry_quantity <= 0:
-            return None, "missing_actual_entry_fill", ()
+            return None, None, "missing_actual_entry_fill", ()
         for (symbol, event_date), gap_reason in KNOWN_UNSUPPORTED_STOP_ACTIONS.items():
             if (
                 symbol == lot.signal.symbol
                 and lot.entry_date < event_date <= session
             ):
                 return (
+                    None,
                     None,
                     f"known_unadapted_corporate_action:{symbol}/{event_date.isoformat()}:{gap_reason}",
                     (),
@@ -245,15 +254,25 @@ class _ExitRuleAccount(_SharedAccount):
             and lot.entry_date < action.ex_date <= session
         ]
         if any(action.available_on > session for action in actions):
-            return None, "corporate_action_not_known_by_session", ()
+            return None, None, "corporate_action_not_known_by_session", ()
         share_actions = [action for action in actions if action.share_multiplier != 1]
         if len(share_actions) > 1:
-            return None, "multiple_share_actions_require_verified_combined_factor", ()
+            return (
+                None,
+                None,
+                "multiple_share_actions_require_verified_combined_factor",
+                (),
+            )
         if any(
             action.cash_per_share == 0 and action.withholding_tax_per_share > 0
             for action in actions
         ):
-            return None, "withholding_tax_without_auditable_cash_distribution", ()
+            return (
+                None,
+                None,
+                "withholding_tax_without_auditable_cash_distribution",
+                (),
+            )
 
         shares = Decimal(lot.entry_quantity)
         basis = Decimal(str(entry_fill)) * shares
@@ -264,7 +283,12 @@ class _ExitRuleAccount(_SharedAccount):
                 action for action in day_actions if action.share_multiplier != 1
             ]
             if len(day_share_actions) > 1:
-                return None, "multiple_share_actions_require_verified_combined_factor", ()
+                return (
+                    None,
+                    None,
+                    "multiple_share_actions_require_verified_combined_factor",
+                    (),
+                )
             shares_at_session_start = shares
             for action in day_actions:
                 if action.cash_per_share:
@@ -273,16 +297,21 @@ class _ExitRuleAccount(_SharedAccount):
             if day_share_actions:
                 new_shares = shares * Decimal(str(day_share_actions[0].share_multiplier))
                 if new_shares != new_shares.to_integral_value():
-                    return None, "fractional_share_disposal_not_supported", ()
+                    return None, None, "fractional_share_disposal_not_supported", ()
                 shares = new_shares
         if shares <= 0:
-            return None, "corporate_action_produced_non_positive_quantity", ()
-        method = (
+            return (
+                None,
+                None,
+                "corporate_action_produced_non_positive_quantity",
+                (),
+            )
+        method: StopReferenceMethod = (
             "corporate_action_adjusted_entry_fill_price"
             if actions
             else "actual_entry_fill_price"
         )
-        return float(basis / shares), method, tuple(action_ids)
+        return float(basis / shares), method, None, tuple(action_ids)
 
     def _valid_close(self, symbol: str, session: date) -> float | None:
         bar = self._bar(symbol, session)
@@ -332,16 +361,20 @@ class _ExitRuleAccount(_SharedAccount):
                 continue
             close = None
             reference = None
-            reference_detail = None
+            reference_method = None
+            reference_skip_reason = None
             reference_actions: tuple[str, ...] = ()
             if self.exit_rule.kind == "close_stop":
                 close = self._valid_close(lot.signal.symbol, session)
-                reference, reference_detail, reference_actions = self._stop_reference(
-                    lot, session
-                )
+                (
+                    reference,
+                    reference_method,
+                    reference_skip_reason,
+                    reference_actions,
+                ) = self._stop_reference(lot, session)
                 if reference is None and close is not None:
-                    assert reference_detail is not None
-                    self._record_stop_skip(lot, session, reference_detail)
+                    assert reference_skip_reason is not None
+                    self._record_stop_skip(lot, session, reference_skip_reason)
             trigger = exit_trigger(
                 self.exit_rule,
                 session_index=index,
@@ -390,7 +423,7 @@ class _ExitRuleAccount(_SharedAccount):
                     close_price=trigger.close_price,
                     entry_fill_price=self.entry_fill_prices.get(lot.trade_id),
                     stop_reference_price=reference,
-                    stop_reference_method=reference_detail if reference is not None else None,
+                    stop_reference_method=reference_method,
                     stop_reference_actions=reference_actions,
                     stop_threshold=trigger.stop_threshold,
                     scheduled_for=next_session,

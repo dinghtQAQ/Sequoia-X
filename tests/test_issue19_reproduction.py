@@ -10,7 +10,7 @@ from sequoia_x.research.exit_portfolio import run_exit_portfolio
 from sequoia_x.research.exit_rules import ExitRule
 from sequoia_x.research.portfolio import run_portfolio
 from sequoia_x.research.replay import Signal
-from tests.research.conftest import protocol_data as _protocol_data_fixture
+from tests.research.conftest import make_protocol_data
 from tests.research.test_issue19_exit_rules import (
     _binding,
     _execution,
@@ -28,8 +28,8 @@ from tools.evaluate_issue19 import (
 
 
 @pytest.fixture
-def protocol_data():
-    return _protocol_data_fixture.__wrapped__()
+def protocol_data() -> dict:
+    return make_protocol_data()
 
 
 def _minimal_summary() -> dict:
