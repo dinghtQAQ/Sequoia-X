@@ -37,9 +37,11 @@ MA 和 flag 分别通过不能组合为共享资金策略。账户中存在其�
 
 ## 用户选用的 FLAG 收盘反弹
 
-`flag-rebound` 对应 `flag-rebound-close-v1`，从 2026-12-01 起观察新信号。计划保存
-`operator_selected`、选用日期、内容指纹、执行参数和工单来源。启动时可省略
-`--report`、`--report-sha256` 和 `--registry`。为该版本使用独立账户和计划存档。 [#18](https://github.com/dinghtQAQ/Sequoia-X/issues/18)
+`flag-rebound` 从 2026-12-01 起观察新信号。自 2026-12-07 收盘起，新买入使用
+`flag-rebound-close-v2`，默认按高点分位分档卖出。已有的 `flag-rebound-close-v1`
+持仓按原 60 日规则退出。计划保存 `operator_selected`、选用日期、内容指纹、
+执行参数和工单来源。启动时可省略 `--report`、`--report-sha256` 和 `--registry`。
+FLAG 使用独立账户和计划存档。 [#18](https://github.com/dinghtQAQ/Sequoia-X/issues/18) [#19](https://github.com/dinghtQAQ/Sequoia-X/issues/19)
 
 ```sh
 python main.py --study-id flag-rebound --date 2026-12-01 \
@@ -52,7 +54,8 @@ python main.py --study-id flag-rebound --date 2026-12-01 \
 手工账户的 `--observation-start` 填该账户首次观察的市场交易日。连续使用同一账户标识、
 观察起始日和计划存档，程序会接续上一日冻结的待观察信号。选用日、账户启用日前的
 行情只用于预热。行情覆盖至少最近 40 + 3 个市场交易日，另附下一市场交易日。每个
-信号需要 40 根有效指标行情，遇停牌时可能要向前多取。计算持有期时仍需覆盖实际入场日。
+信号需要 40 根有效指标行情，遇停牌时可能要向前多取。计算高点分位还需要实际买入前
+60 个市场交易日的原始日线和当时可核实的公司行动。计算持有期时仍需覆盖实际入场日。
 证券池固定沿用 FLAG `min` 原费用案例的沪主板 `SSE_MAIN`，报告核对
 `snapshot.manifest.universe_id` 与 `operator_reference.universe_id`。
 
@@ -67,7 +70,13 @@ FLAG 信号出来后，程序观察接下来的第 1 至第 3 个市场交易日
 交易日上海时间 09:15 前，增加 `--submission-account` 并提供新核实的申报规则。
 文本会显示反弹观察状态、确认日、买入价格上限、有效报单价、申报日和手数。
 预算为 10 万元起始资金、每日 5 个入场名额、同时最多 5 仓、每证券最多净值 20%，
-使用证券代码中性顺序和现有的 60 个市场交易日退出规则。
+使用证券代码中性顺序。
+
+新版持仓从实际买入后的下一交易日起尝试两档开盘限价卖出。第一档按 75% 分位和
+买入价上浮 3% 取较高值，第二档按 95% 分位和买入价上浮 6% 取较高值，两档至少相差
+一分。第 60 个市场交易日收盘后，未卖完的股数交给原退出规则。手工账户通过持仓的
+`target_exit` 提供两档目标和未成交股数。缺少可核对目标时，计划列出原因并按原 60 日
+规则处理。 [规则与历史回放](research-issue19-flag-quantile.md)
 
 在 #18 的 FLAG `min` 原费用探索案例中，基础到反弹的成交次数为 35 → 32，扣费后净值
 收益为 26.51% → 51.10%，最大回撤为 33.83% → 34.74%。收益增量的校正区间包含零，
