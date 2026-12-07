@@ -814,6 +814,10 @@ def generate_plan(
     elif (
         operator
         and previous_signal_plan
+        and (
+            previous_signal_plan.planner_fingerprint == fingerprint
+            or is_pre_target_operator_plan(previous_signal_plan)
+        )
         and previous_signal_plan.operator_reference
         and (
             previous_signal_plan.operator_reference == operator

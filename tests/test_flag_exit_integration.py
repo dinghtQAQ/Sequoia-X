@@ -7,7 +7,14 @@ from sequoia_x.paper.models import PaperAlert, PaperDay, PaperSubmission
 from sequoia_x.planning import daily
 from sequoia_x.planning.operator_selection import FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2
 from sequoia_x.research.dataset import CorporateAction
-from tests.test_flag_rebound_operation import CALENDAR, SIGNAL, SYMBOL, market_for, paper_run
+from tests.test_flag_rebound_operation import (
+    CALENDAR,
+    SIGNAL,
+    SYMBOL,
+    advance,
+    market_for,
+    paper_run,
+)
 from tests.test_planning import ZONE
 
 OTHER_SYMBOL = "600002"
@@ -97,17 +104,17 @@ def test_frozen_v1_auction_and_waiting_signal_cross_into_v2_on_the_same_account(
     )
     rules = {(OTHER_SYMBOL, ex_session): {"limit_down": 9.55}}
     account, clock, plans = paper_run(tmp_path)
-    for index in range(SIGNAL, old_close):
-        market = market_history(index, first_bars, second_bars)
-        close(account, clock, plans, market)
-        submit(account, clock, plans, market)
-    market = market_history(old_close, first_bars, second_bars)
     with monkeypatch.context() as old_installation:
         old_installation.setattr(
             daily,
             "planner_fingerprint",
             lambda: "5e8325b1576af301d00492aef739e4619eaf20ef54fa633d8d1831f91d7a4503",
         )
+        for index in range(SIGNAL, old_close):
+            market = market_history(index, first_bars, second_bars)
+            close(account, clock, plans, market)
+            submit(account, clock, plans, market)
+        market = market_history(old_close, first_bars, second_bars)
         _, v1_plan = close(account, clock, plans, market)
     assert v1_plan.operator_reference == FLAG_REBOUND_CLOSE_V1
     waiting = next(
@@ -195,6 +202,9 @@ def test_paper_rejects_an_unrecognized_legacy_planner(tmp_path, monkeypatch):
     result = account.submit(plans, None, market)
     assert isinstance(result, PaperAlert)
     assert result.code == "planner_implementation_changed"
+    _, continued = close(account, clock, plans, advance(market, close=18.02))
+    assert continued.previous_signal_plan_id is None
+    assert all(item.entry_observation is None for item in continued.items)
 
 
 def test_day_sixty_expires_targets_even_if_next_auction_is_suspended(tmp_path):
