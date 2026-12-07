@@ -135,6 +135,8 @@ def test_selection_uses_the_decision_close_not_the_observation_start():
 
 
 def test_frozen_plan_reference_wins_over_later_selection():
+    loaded_old = OperatorReference.model_validate_json(OLD_REFERENCE_JSON)
+    assert resolve_operator_reference(loaded_old, date(2026, 12, 8)) == loaded_old
     assert (
         resolve_operator_reference(FLAG_REBOUND_CLOSE_V1, date(2026, 12, 7))
         == FLAG_REBOUND_CLOSE_V1
