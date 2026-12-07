@@ -34,6 +34,7 @@ from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_plan
 from .models import (
     SELL_FEE_RULE,
     AccountOrder,
+    AccountPosition,
     AccountSnapshot,
     ConditionalOrder,
     DailyPlan,
@@ -41,6 +42,7 @@ from .models import (
     MarketSnapshot,
     PlanItem,
     PlanRequest,
+    TargetTier,
 )
 from .operator_selection import OperatorReference
 from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
@@ -49,15 +51,16 @@ from .revisions import frozen_order_conflicts, signal_input_id
 MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
+TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
+EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
+LEGACY_FLAG_REBOUND_VERSION = "flag-rebound-close-v1"
 INVALIDATION = (
     "核实申报日证券状态、原始涨跌停价格、数量单位及费用，否则不申报",
     "只在指定交易日开盘申报；买单未成交或部分成交余量当日失效，不自动延期",
     "开盘涨停不假设买入，开盘跌停不假设卖出；停牌、资金或容量不足不虚构成交",
     "持仓或订单快照变化、信号撤销或数据修订时重新冻结计划，不能覆盖历史",
 )
-SELL_FEE_INVALIDATION = (
-    "成交价、费用和成交数量在撮合前未知；" + SELL_FEE_RULE
-)
+SELL_FEE_INVALIDATION = "成交价、费用和成交数量在撮合前未知；" + SELL_FEE_RULE
 ENTRY_REJECTION = {
     "repeat_signal_while_open": "已有持仓，忽略重复信号",
     "repeat_signal_pending_entry": "已有待触发订单，忽略重复信号",
@@ -87,14 +90,27 @@ class Observation:
 def planner_fingerprint() -> str:
     root = Path(__file__).parent
     names = (
-        "models.py", "approval.py", "daily.py", "reporting.py", "store.py", "__main__.py",
-        "operator_selection.py", "rebound.py", "revisions.py",
+        "models.py",
+        "approval.py",
+        "daily.py",
+        "reporting.py",
+        "store.py",
+        "__main__.py",
+        "operator_selection.py",
+        "rebound.py",
+        "revisions.py",
     )
     research = ("entry_allocation.py", "entry_rules.py", "entry_limit_execution.py")
     paths = [root / name for name in names] + [root.parent / "research" / n for n in research]
     if (root / "limited_submission.py").exists():
         paths.append(root / "limited_submission.py")
-    return sha256(b"".join(path.read_bytes() for path in paths)).hexdigest()
+    return exit_planner_fingerprint(
+        sha256(b"".join(path.read_bytes() for path in paths)).hexdigest(), EXIT_PLANNER_VERSION
+    )
+
+
+def exit_planner_fingerprint(base: str, version: str) -> str:
+    return sha256((base + version).encode()).hexdigest()
 
 
 def _split_snapshot(snapshot: DatasetSnapshot) -> dict[str, DatasetSnapshot]:
@@ -345,7 +361,7 @@ def _next_session_rules(market: MarketSnapshot, session: date | None) -> dict[st
 
 
 def _exit_condition(
-    market: MarketSnapshot,
+    market: MarketSnapshot | None,
     execution: ExecutionPolicy,
     *,
     symbol: str,
@@ -353,19 +369,25 @@ def _exit_condition(
     quantity: int,
     fee_cash: float = 0,
     acquired_on: date | None = None,
+    target: tuple[TargetTier, float] | None = None,
+    liquidating: bool = False,
 ) -> tuple[ConditionalOrder, tuple[str, ...]]:
-    state = _next_session_rules(market, session).get(symbol)
+    state = _next_session_rules(market, session).get(symbol) if market else None
     reasons = []
     price_low = price_high = limit = None
     planned = 0
+    target_tier, target_price = target if target else (None, None)
+    submitted = quantity
+    if target and state and not liquidating:
+        submitted = quantity // state.lot_size * state.lot_size
     if state is None:
         reasons.append("待核实申报日原始价格边界与申报规则；未就绪前不申报")
-    elif quantity > 0:
+    elif submitted > 0:
         preview = quote_open_fill(
             None,
             state,
             "sell",
-            quantity,
+            submitted,
             fee_cash,
             execution,
             acquired_on=acquired_on,
@@ -373,25 +395,119 @@ def _exit_condition(
         if preview.submitted_quantity:
             price_low, price_high = state.limit_down, state.limit_up
             limit, planned = preview.limit_price, preview.submitted_quantity
+            if target_price is not None and limit is not None:
+                limit = max(limit, target_price)
+                if price_high is not None and limit > price_high:
+                    reasons.append("目标价高于申报日涨停价，不申报")
+                    limit, planned = None, 0
         else:
             reasons.append("申报条件未通过：" + preview.reason)
+    elif target:
+        reasons.append("该档可卖余量不足一手，且未达到整仓清仓条件")
     else:
         reasons.append("数量或可用资金不足，不申报")
     return ConditionalOrder(
         side="sell",
         session=session,
-        trigger=EXIT_RULE,
+        trigger=TARGET_EXIT_RULE if target else EXIT_RULE,
         valid_until=session,
         minimum_price=price_low,
         maximum_price=price_high,
         limit_price=limit,
-        rules_source=market.rules_source if state else None,
+        rules_source=market.rules_source if market and state else None,
         rules=state,
         requested_quantity=quantity,
         planned_quantity=planned,
         cash_budget=0,
         invalidation=(*INVALIDATION, SELL_FEE_INVALIDATION),
+        target_tier=target_tier,
+        target_price=target_price,
     ), tuple(reasons)
+
+
+TargetTierState = tuple[TargetTier, float, int]
+
+
+def _frozen_target_tiers(
+    position: AccountPosition, close_position: AccountPosition | None
+) -> tuple[tuple[TargetTierState, ...], tuple[str, ...]]:
+    target = position.target_exit
+    close_target = None
+    if close_position and (
+        close_position.signal_id == position.signal_id
+        and close_position.symbol == position.symbol
+        and close_position.strategy_version == position.strategy_version
+        and close_position.acquired_on == position.acquired_on
+    ):
+        close_target = close_position.target_exit
+    if target and target.fallback_reason:
+        return (), ("目标卖出回退：" + target.fallback_reason,)
+    if close_target and close_target.fallback_reason:
+        return (), ("目标卖出回退：" + close_target.fallback_reason,)
+    if not (
+        target
+        and target.lower
+        and target.upper
+        and close_target
+        and close_target.lower
+        and close_target.upper
+    ):
+        return (), ("目标卖出回退：未核实两档收盘目标及余量",)
+    close_prices = (close_target.lower.price, close_target.upper.price)
+    if (target.lower.price, target.upper.price) != close_prices:
+        return (), ("目标卖出回退：盘前目标价与收盘冻结目标不一致",)
+    return (
+        (
+            "lower",
+            target.lower.price,
+            min(target.lower.remaining_quantity, close_target.lower.remaining_quantity),
+        ),
+        (
+            "upper",
+            target.upper.price,
+            min(target.upper.remaining_quantity, close_target.upper.remaining_quantity),
+        ),
+    ), ()
+
+
+def _target_exit_conditions(
+    tiers: tuple[TargetTierState, ...],
+    position: AccountPosition,
+    pending_exits: list[AccountOrder],
+    market: MarketSnapshot | None,
+    execution: ExecutionPolicy,
+    *,
+    session: date | None,
+    fee_cash: float,
+) -> list[tuple[ConditionalOrder, tuple[str, ...]]]:
+    uncovered = max(0, position.quantity - sum(order.quantity for order in pending_exits))
+    remaining = min(uncovered, position.available_quantity) if market else uncovered
+    pending_by_tier: dict[TargetTier | None, int] = defaultdict(int)
+    for order in pending_exits:
+        pending_by_tier[order.target_tier] += order.quantity
+    if pending_by_tier[None]:
+        return []
+    orders = []
+    for tier, price, shares in tiers:
+        requested = max(0, min(remaining, shares - pending_by_tier[tier]))
+        if requested:
+            condition, reasons = _exit_condition(
+                market,
+                execution,
+                symbol=position.symbol,
+                session=session,
+                quantity=requested,
+                fee_cash=fee_cash,
+                acquired_on=position.acquired_on,
+                target=(tier, price),
+                liquidating=requested == position.quantity,
+            )
+            if condition.session != session:
+                condition = condition.model_copy(update={"planned_quantity": 0})
+                reasons = (*reasons, "申报日规则与计划交易日不一致，不申报")
+            orders.append((condition, reasons))
+            remaining -= condition.planned_quantity
+    return orders
 
 
 def _entry_conditions(
@@ -554,6 +670,7 @@ def generate_plan(
     report_file_sha256: str | None = None,
     previous_signal_plan: DailyPlan | None = None,
     closing_plan: DailyPlan | None = None,
+    target_exit_strategy_version: str | None = None,
 ) -> DailyPlan:
     """一次计算只使用显式输入；同样的输入产生相同内容和 plan_id。"""
     request = PlanRequest.model_validate_json(request.model_dump_json())
@@ -568,6 +685,12 @@ def generate_plan(
     active, approval_reasons = resolve_plan_strategy(registry, request, report)
     approved = active if isinstance(active, ApprovedStrategy) else None
     operator = active if isinstance(active, OperatorReference) else None
+    target_exit_enabled = bool(
+        operator
+        and operator.family == "flag"
+        and operator.strategy_version == target_exit_strategy_version
+    )
+    frozen_target_exit_version = target_exit_strategy_version if target_exit_enabled else None
     fingerprint = planner_fingerprint()
     on = request.signal_date
     next_session = _next_market_session(market, on)
@@ -597,18 +720,32 @@ def generate_plan(
             data_reasons.append("收盘账户与申报前账户的账户标识不一致")
     elif submission_account:
         data_reasons.append("申报前账户只用于下一交易日开盘集合竞价前的计划修订")
-    if operator and pre_open and not (
-        closing_plan
-        and closing_plan.operator_reference == operator
-        and closing_plan.planner_fingerprint == fingerprint
-        and closing_plan.request.study_id == request.study_id
-        and closing_plan.request.signal_date == on
-        and closing_plan.request.observation_start == request.observation_start
-        and closing_plan.request.data_cutoff.astimezone(MARKET_ZONE).date() == on
-        and closing_plan.next_session == next_session
-        and closing_plan.signal_input_id == closing_input_id
-        and closing_plan.account == account
-        and closing_plan.status in ("ready", "no_candidates")
+    closing_capital_reasons = _capital_reasons(account, active, on)
+    if (
+        operator
+        and pre_open
+        and not (
+            closing_plan
+            and closing_plan.operator_reference == operator
+            and closing_plan.target_exit_strategy_version == frozen_target_exit_version
+            and closing_plan.planner_fingerprint == fingerprint
+            and closing_plan.request.study_id == request.study_id
+            and closing_plan.request.signal_date == on
+            and closing_plan.request.observation_start == request.observation_start
+            and closing_plan.request.data_cutoff.astimezone(MARKET_ZONE).date() == on
+            and closing_plan.next_session == next_session
+            and closing_plan.signal_input_id == closing_input_id
+            and closing_plan.account == account
+            and (
+                closing_plan.status in ("ready", "no_candidates")
+                or (
+                    target_exit_enabled
+                    and closing_capital_reasons
+                    and closing_plan.status == "data_unavailable"
+                    and set(closing_plan.reasons) == set(closing_capital_reasons)
+                )
+            )
+        )
     ):
         data_reasons.append("盘前须使用收盘冻结的同一信号快照、账户与策略")
         closing_plan = None
@@ -633,7 +770,7 @@ def generate_plan(
                 prior_by_symbol[entry.signal.symbol].append(entry.signal)
     current_account = submission_account or account
     capital_reasons = (
-        *_capital_reasons(account, active, on),
+        *closing_capital_reasons,
         *_capital_reasons(submission_account, active, on),
     )
     version = active.strategy_version if active else None
@@ -651,7 +788,8 @@ def generate_plan(
     frozen_screens: dict[str, tuple[str, ...]] = {}
     observation_start = (
         max(operator.effective_from, request.observation_start or operator.effective_from)
-        if operator else None
+        if operator
+        else None
     )
     if observation_start and observation_start > on:
         data_reasons.append("FLAG 观察开始日晚于计划日期")
@@ -731,9 +869,7 @@ def generate_plan(
         if buy_limits is not None and entry.signal.signal_id not in buy_limits
     )
     has_signal = {symbol for symbol, _ in candidates}
-    candidates.extend(
-        (symbol, None) for symbol in sorted(observations.keys() - has_signal)
-    )
+    candidates.extend((symbol, None) for symbol in sorted(observations.keys() - has_signal))
     entry_conditions = (
         _entry_conditions(
             signals,
@@ -767,6 +903,7 @@ def generate_plan(
 
     def item(*, symbol: str, signal_date: date = on, **values) -> PlanItem:
         bar = bars.get(symbol)
+        values.setdefault("exit_rule", EXIT_RULE if active else None)
         values.setdefault(
             "max_position_fraction", trading.max_position_fraction if trading else None
         )
@@ -785,11 +922,13 @@ def generate_plan(
             raw_close=bar.close if bar else None,
             raw_close_date=bar.date if bar else None,
             market_state=parts[symbol].state_at(symbol, on) if symbol in parts else None,
-            exit_rule=EXIT_RULE if active else None,
             **values,
         )
 
     positions = current_account.positions if current_account else ()
+    closing_positions = {
+        position.position_id: position for position in (account.positions if account else ())
+    }
     orders = current_account.orders if current_account else ()
     pending = [order for order in orders if order.status == "pending" and order.valid_on > on]
     for order in sorted(orders, key=lambda order: order.order_id):
@@ -816,13 +955,14 @@ def generate_plan(
         future = tuple(day for day in sessions if day >= position.acquired_on)
         exit_on = future[60] if len(future) > 60 else None
         due = held >= 60
-        pending_exit_quantity = sum(
-            order.quantity
+        pending_exits = [
+            order
             for order in pending
             if order.side == "sell"
             and order.symbol == position.symbol
             and order.signal_id == position.signal_id
-        )
+        ]
+        pending_exit_quantity = sum(order.quantity for order in pending_exits)
         existing_exit = pending_exit_quantity > 0
         remaining = max(
             0, min(position.available_quantity, position.quantity - pending_exit_quantity)
@@ -830,7 +970,12 @@ def generate_plan(
         condition = None
         exit_contract = None
         contract_reasons: tuple[str, ...] = ()
-        selected_exit = operator if operator and position.strategy_version == version else None
+        original_operator_position = (
+            target_exit_enabled and position.strategy_version == LEGACY_FLAG_REBOUND_VERSION
+        )
+        selected_exit = (
+            operator if position.strategy_version == version or original_operator_position else None
+        )
         if approved and position.strategy_version == version:
             exit_contract = ApprovedExit(
                 approved.frozen,
@@ -843,11 +988,29 @@ def generate_plan(
                 registry, request, position.strategy_version
             )
         execution = (
-            exit_contract.execution if exit_contract
-            else selected_exit.execution if selected_exit else None
+            exit_contract.execution
+            if exit_contract
+            else selected_exit.execution
+            if selected_exit
+            else None
         )
         # 混合版本禁止新入场，但有原通过契约的存量持仓仍按原规则退出。
         reasons = (*data_reasons, *approval_reasons, *contract_reasons)
+        target_orders = []
+        target_reasons: tuple[str, ...] = ()
+        if target_exit_enabled and position.strategy_version == version:
+            prior_position = closing_positions.get(position.position_id) if pre_open else position
+            tiers, target_reasons = _frozen_target_tiers(position, prior_position)
+            if not due and not reasons and execution and tiers:
+                target_orders = _target_exit_conditions(
+                    tiers,
+                    position,
+                    pending_exits,
+                    market if pre_open else None,
+                    execution,
+                    session=next_session,
+                    fee_cash=float(sell_fee_deficit_cash),
+                )
         if not reasons and execution and market and due and remaining > 0:
             condition, reasons = _exit_condition(
                 market,
@@ -860,28 +1023,48 @@ def generate_plan(
             )
         if existing_exit:
             reasons = (*reasons, "已有该信号的退出挂单，只计划未覆盖的可卖余量")
+        reasons = (*reasons, *target_reasons)
+        position_fields = {
+            "kind": "position",
+            "symbol": position.symbol,
+            "signal_date": position.signal_date,
+            "signal_id": position.signal_id,
+            "strategy_version": position.strategy_version,
+            "holding_sessions": held,
+            "protocol_id": exit_contract.frozen.protocol_id if exit_contract else None,
+            "experiment_id": exit_contract.experiment_id if exit_contract else None,
+            "report_id": exit_contract.report_id if exit_contract else None,
+            "execution_policy_id": execution.policy_id if execution else None,
+            "max_position_fraction": (
+                exit_contract.frozen.protocol.trading.max_position_fraction
+                if exit_contract
+                else selected_exit.trading.max_position_fraction
+                if selected_exit
+                else None
+            ),
+        }
+        if target_orders:
+            for target_order, target_order_reasons in target_orders:
+                items.append(
+                    item(
+                        item_id=f"position-target:{target_order.target_tier}:{position.position_id}",
+                        state="pending_exit",
+                        reasons=(*reasons, *target_order_reasons),
+                        order=target_order,
+                        exit_rule=TARGET_EXIT_RULE,
+                        exit_not_before=next_session,
+                        **position_fields,
+                    )
+                )
+            continue
         items.append(
             item(
                 item_id="position:" + position.position_id,
-                kind="position",
-                symbol=position.symbol,
-                signal_date=position.signal_date,
-                signal_id=position.signal_id,
-                strategy_version=position.strategy_version,
                 state="pending_exit" if due or existing_exit else "holding",
                 reasons=reasons,
-                holding_sessions=held,
-                exit_not_before=exit_on,
                 order=condition,
-                protocol_id=exit_contract.frozen.protocol_id if exit_contract else None,
-                experiment_id=exit_contract.experiment_id if exit_contract else None,
-                report_id=exit_contract.report_id if exit_contract else None,
-                execution_policy_id=execution.policy_id if execution else None,
-                max_position_fraction=(
-                    exit_contract.frozen.protocol.trading.max_position_fraction
-                    if exit_contract
-                    else selected_exit.trading.max_position_fraction if selected_exit else None
-                ),
+                exit_not_before=exit_on,
+                **position_fields,
             )
         )
     signals_found = 0
@@ -941,9 +1124,9 @@ def generate_plan(
         if approved
         else None,
         report_file_sha256=report_file_sha256 if approved else None,
-        evidence_kind=approved.report.decision.evidence_kind if approved else (
-            operator.evidence_kind if operator else None
-        ),
+        evidence_kind=approved.report.decision.evidence_kind
+        if approved
+        else (operator.evidence_kind if operator else None),
         research_fingerprint=approved.report.implementation_fingerprint if approved else None,
         execution_policy_id=active.execution.policy_id if active else None,
         selection_policy_id=selection.policy_id if selection else None,
@@ -962,13 +1145,19 @@ def generate_plan(
         operator_reference=operator,
         signal_input_id=closing_input_id,
         previous_signal_plan_id=previous_plan_id,
+        target_exit_strategy_version=frozen_target_exit_version,
         shared_sell_fee_deficit_cash=(
             float(sell_fee_deficit_cash)
             if any(item.order and item.order.side == "sell" for item in items)
             else None
         ),
     )
-    if operator and pre_open and closing_plan and not blocked:
+    if (
+        operator
+        and pre_open
+        and closing_plan
+        and (not blocked or (target_exit_enabled and not data_reasons))
+    ):
         conflicts = frozen_order_conflicts(closing_plan, plan)
         if conflicts:
             reason = "盘前申报条件与收盘已核实条件冲突：" + "、".join(conflicts)
@@ -984,7 +1173,8 @@ def generate_plan(
                                 "reasons": (*item.reasons, reason),
                             }
                         )
-                        if item.order else item
+                        if item.order
+                        else item
                         for item in plan.items
                     ),
                     "shared_sell_fee_deficit_cash": None,

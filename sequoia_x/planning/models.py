@@ -21,6 +21,7 @@ from .operator_selection import OperatorReference
 SELL_FEE_RULE = (
     "单笔卖出所得不足以支付费用时，差额由冻结买单后本批共用的现金按撮合顺序支付"
 )
+TargetTier = Literal["lower", "upper"]
 
 
 class PlanRequest(FrozenModel):
@@ -88,6 +89,33 @@ class MarketSnapshot(FrozenModel):
         return "sha256:" + sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
+class TargetExitTier(FrozenModel):
+    price: float = Field(gt=0, allow_inf_nan=False)
+    remaining_quantity: int = Field(ge=0)
+
+    @field_validator("price")
+    @classmethod
+    def valid_tick(cls, value: float) -> float:
+        if value != round(value, 2):
+            raise ValueError("目标卖价必须精确到分")
+        return value
+
+
+class TargetExitProjection(FrozenModel):
+    lower: TargetExitTier | None = None
+    upper: TargetExitTier | None = None
+    fallback_reason: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def complete(self) -> "TargetExitProjection":
+        if self.fallback_reason:
+            if self.lower is not None or self.upper is not None:
+                raise ValueError("回退的持仓不能同时提供目标档位")
+        elif self.lower is None or self.upper is None or self.lower.price > self.upper.price:
+            raise ValueError("须提供按目标价升序的两档卖出状态")
+        return self
+
+
 class AccountPosition(FrozenModel):
     position_id: str
     symbol: str
@@ -97,11 +125,24 @@ class AccountPosition(FrozenModel):
     acquired_on: date
     quantity: int = Field(gt=0)
     available_quantity: int = Field(ge=0)
+    target_exit: TargetExitProjection | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.target_exit is None:
+            payload.pop("target_exit", None)
+        return payload
 
     @model_validator(mode="after")
     def consistent(self) -> "AccountPosition":
         if self.available_quantity > self.quantity or self.signal_date >= self.acquired_on:
             raise ValueError("持仓可卖数量或信号/入场日期不一致")
+        target = self.target_exit
+        if target and target.lower and target.upper and (
+            target.lower.remaining_quantity + target.upper.remaining_quantity > self.quantity
+        ):
+            raise ValueError("目标卖出档位余量超过持仓")
         return self
 
 
@@ -116,11 +157,21 @@ class AccountOrder(FrozenModel):
     quantity: int = Field(gt=0)
     cash_budget: float | None = Field(default=None, ge=0)
     status: Literal["pending", "cancelled", "filled", "expired"]
+    target_tier: TargetTier | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.target_tier is None:
+            payload.pop("target_tier", None)
+        return payload
 
     @model_validator(mode="after")
     def dates(self) -> "AccountOrder":
         if self.signal_date >= self.valid_on:
             raise ValueError("订单有效日必须晚于收盘信号日")
+        if self.target_tier is not None and self.side != "sell":
+            raise ValueError("目标档位只适用于卖单")
         return self
 
 
@@ -184,12 +235,17 @@ class ConditionalOrder(FrozenModel):
     invalidation: tuple[str, ...]
     close_reserved_cash: float | None = Field(default=None, ge=0)
     submission_reserved_cash: float | None = Field(default=None, ge=0)
+    target_tier: TargetTier | None = None
+    target_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
         # 从旧档案读取时保留原先参与内容哈希的字段集合。
-        for name in ("strategy_buy_limit", "close_reserved_cash", "submission_reserved_cash"):
+        for name in (
+            "strategy_buy_limit", "close_reserved_cash", "submission_reserved_cash",
+            "target_tier", "target_price",
+        ):
             if payload.get(name) is None:
                 payload.pop(name, None)
         return payload
@@ -198,6 +254,10 @@ class ConditionalOrder(FrozenModel):
     def buy_limit_only_for_buys(self) -> "ConditionalOrder":
         if self.strategy_buy_limit is not None and self.side != "buy":
             raise ValueError("策略买入上限只适用于买单")
+        if (self.target_tier is None) != (self.target_price is None) or (
+            self.target_tier is not None and self.side != "sell"
+        ):
+            raise ValueError("目标卖单须同时提供目标档位和价格")
         return self
 
 
@@ -284,6 +344,7 @@ class DailyPlan(FrozenModel):
     operator_reference: OperatorReference | None = None
     signal_input_id: str | None = None
     previous_signal_plan_id: str | None = None
+    target_exit_strategy_version: str | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
@@ -295,6 +356,7 @@ class DailyPlan(FrozenModel):
             "operator_reference",
             "signal_input_id",
             "previous_signal_plan_id",
+            "target_exit_strategy_version",
         ):
             if payload.get(name) is None:
                 payload.pop(name, None)
