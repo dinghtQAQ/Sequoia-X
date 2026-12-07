@@ -121,6 +121,17 @@ def test_projected_position_enables_targets_without_a_second_version_switch():
     ]
 
 
+def test_pre_open_keeps_targets_when_account_snapshot_drops_the_projection():
+    position = position_for()
+    _, revised = plans_for(
+        position,
+        version=None,
+        submission_position=position_for(target_exit=None),
+    )
+    assert revised.target_exit_strategy_version == FLAG_REBOUND.strategy_version
+    assert all(order.planned_quantity == 0 for _, order in exits(revised))
+
+
 @pytest.mark.parametrize(
     ("rule_changes", "quantities", "diagnostic"),
     [

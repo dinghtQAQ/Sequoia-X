@@ -691,7 +691,9 @@ def generate_plan(
             position.target_exit for position in (account.positions if account else ())
         )
         target_exit_enabled = (
-            operator.strategy_version == target_exit_strategy_version or projected
+            operator.strategy_version == target_exit_strategy_version
+            or projected
+            or bool(closing_plan and closing_plan.target_exit_strategy_version)
         )
         if target_exit_enabled:
             frozen_target_exit_version = operator.strategy_version
