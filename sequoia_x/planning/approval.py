@@ -15,7 +15,12 @@ from sequoia_x.research.statistics import (
 )
 
 from .models import PlanRequest
-from .operator_selection import FLAG_REBOUND, FLAG_REBOUND_STUDY, OperatorReference
+from .operator_selection import (
+    FLAG_REBOUND,
+    FLAG_REBOUND_STUDY,
+    OperatorReference,
+    select_operator_reference,
+)
 
 
 @dataclass(frozen=True)
@@ -187,9 +192,10 @@ def resolve_plan_strategy(
     report: BaselineReport | None,
 ) -> tuple[ApprovedStrategy | OperatorReference | None, tuple[str, ...]]:
     if request.study_id == FLAG_REBOUND_STUDY:
-        if request.signal_date < FLAG_REBOUND.effective_from:
+        operator = select_operator_reference(request.signal_date)
+        if operator is None:
             return None, (f"FLAG 收盘反弹自 {FLAG_REBOUND.effective_from} 起观察新信号",)
-        return FLAG_REBOUND, ()
+        return operator, ()
     if registry is None:
         return None, ("无通过策略", "缺少研究登记簿")
     return resolve_strategy(registry, request, report)

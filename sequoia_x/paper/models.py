@@ -160,21 +160,27 @@ class PaperLot(FrozenModel):
     unavailable_to_exit: int = 0
     exit_preview_reason: str | None = None
     exit_targets: PaperExitTargets | None = None
+    exit_target_fallback_reason: str | None = Field(default=None, min_length=1)
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
         if self.exit_targets is None:
             payload.pop("exit_targets", None)
+        if self.exit_target_fallback_reason is None:
+            payload.pop("exit_target_fallback_reason", None)
         return payload
 
     @model_validator(mode="after")
     def target_quantity_matches_position(self) -> "PaperLot":
         if (
             self.exit_targets is not None
-            and self.exit_targets.remaining_quantity != self.quantity
+            and (
+                self.exit_targets.remaining_quantity != self.quantity
+                or self.exit_target_fallback_reason is not None
+            )
         ):
-            raise ValueError("两档止盈余量合计须等于持仓数量")
+            raise ValueError("两档止盈余量合计须等于持仓数量，且不能同时登记回退")
         return self
 
     @property

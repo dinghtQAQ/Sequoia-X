@@ -9,7 +9,12 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from sequoia_x.planning.models import AccountOrder, AccountPosition, AccountSnapshot
+from sequoia_x.planning.models import (
+    AccountOrder,
+    AccountPosition,
+    AccountSnapshot,
+    TargetExitProjection,
+)
 from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, SecurityState
 from sequoia_x.research.entry_allocation import cash_amount
 from sequoia_x.research.entry_limit_execution import (
@@ -41,11 +46,12 @@ PAPER_SOURCE = "sequoia-x-paper"
 ZERO = Decimal("0.00")
 TARGET_ABOVE_LIMIT_UP = "sell_target_above_session_limit_up_not_submitted"
 OPENING_BELOW_TARGET = "opening_below_target_limit"
+ExitTargetUpdate = PaperExitTargets | str | None
 InitializeExitTargets = Callable[
-    [PaperLot, PaperOrder, FillAttempt, DatasetSnapshot], PaperExitTargets | None
+    [PaperLot, PaperOrder, FillAttempt, DatasetSnapshot], ExitTargetUpdate
 ]
 AdjustExitTargets = Callable[
-    [PaperLot, ActionAdjustment, DatasetSnapshot, date], PaperExitTargets | None
+    [PaperLot, ActionAdjustment, DatasetSnapshot, date], ExitTargetUpdate
 ]
 ProjectExitTargets = Callable[[AccountPosition, PaperExitTargets], AccountPosition]
 
@@ -123,6 +129,9 @@ def account_snapshot(
         )
         if project_exit_targets is not None and lot.exit_targets is not None:
             position = project_exit_targets(position, lot.exit_targets)
+        elif project_exit_targets is not None and lot.exit_target_fallback_reason:
+            fallback = TargetExitProjection(fallback_reason=lot.exit_target_fallback_reason)
+            position = position.model_copy(update={"target_exit": fallback})
         positions.append(position)
     return AccountSnapshot(
         account_id=config.account_id,
@@ -161,6 +170,7 @@ def account_orders(
                 quantity=terms.planned_quantity,
                 cash_budget=terms.cash_budget if terms.side == "buy" else None,
                 status=status,
+                target_tier=order.exit_target_tier,
             )
         )
     return tuple(orders)
@@ -202,15 +212,17 @@ def adjust_lots(
         if change.reasons:
             raise ReconciliationError(f"{lot.symbol}: " + "、".join(change.reasons))
         targets = _validated_targets(lot, lot.exit_targets, before)
+        fallback = lot.exit_target_fallback_reason
         if targets is not None and before:
             ex_date = any(event.startswith("corporate_action:") for event in change.events)
             if adjust_exit_targets is None:
                 if ex_date:
                     raise ReconciliationError(f"{lot.symbol}: 公司行动缺少止盈目标调整")
             else:
-                adjusted = _validated_targets(
-                    lot, adjust_exit_targets(lot, change, market, session), change.quantity
-                )
+                update = adjust_exit_targets(lot, change, market, session)
+                if isinstance(update, str):
+                    fallback, update = update, None
+                adjusted = _validated_targets(lot, update, change.quantity)
                 if adjusted is not None:
                     if adjusted != targets and not ex_date:
                         raise ReconciliationError(f"{lot.symbol}: 无公司行动不能修改止盈档位")
@@ -236,6 +248,7 @@ def adjust_lots(
                     "costs": lot.costs + withholding,
                     "market_value": cash_amount(change.carry_market_value(lot.market_value)),
                     "exit_targets": targets,
+                    "exit_target_fallback_reason": fallback,
                 }
             )
         )
@@ -477,7 +490,11 @@ def _match(
     elif order.exit_target_tier is not None:
         assert lot is not None and lot.exit_targets is not None
         target = lot.exit_targets.tier(order.exit_target_tier).limit_price
-        if terms.limit_price is not None and Decimal(str(terms.limit_price)) != target:
+        expected_limit = max(target, Decimal(str(frozen_state.limit_down or 0)))
+        if (
+            terms.limit_price != float(expected_limit)
+            or (terms.target_price is not None and Decimal(str(terms.target_price)) != target)
+        ):
             raise ReconciliationError(f"{order.symbol}: 止盈订单限价与冻结档位不一致")
         fill = quote_target_sell(
             bar,
@@ -701,10 +718,13 @@ def settle(
                 market_value=cash_amount(Decimal(str(fill.market_price)) * fill.quantity),
             )
             if initialize_exit_targets is not None:
-                targets = initialize_exit_targets(bought, order, fill, market)
+                update = initialize_exit_targets(bought, order, fill, market)
+                fallback = update if isinstance(update, str) else None
+                targets = update if isinstance(update, PaperExitTargets) else None
                 bought = bought.model_copy(
                     update={
                         "exit_targets": _validated_targets(bought, targets, bought.quantity),
+                        "exit_target_fallback_reason": fallback,
                     }
                 )
             lots[signal_id] = bought

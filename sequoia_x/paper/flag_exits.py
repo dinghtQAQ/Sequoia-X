@@ -1,0 +1,125 @@
+"""把 FLAG 卖出公式产生的档位接到账本和计划。"""
+
+from bisect import bisect_left, bisect_right
+from datetime import date
+from decimal import Decimal
+from typing import Literal
+
+from sequoia_x.planning.exit_targets import (
+    KNOWN_UNSUPPORTED_ACTIONS,
+    FlagExitTarget,
+    adjust_flag_exit_target,
+    compute_flag_exit_target,
+)
+from sequoia_x.planning.models import AccountPosition, TargetExitProjection, TargetExitTier
+from sequoia_x.planning.operator_selection import FLAG_OPERATOR_REFERENCES, ResistanceSellRule
+from sequoia_x.research.dataset import DatasetSnapshot
+from sequoia_x.research.replay import ActionAdjustment, FillAttempt
+
+from .models import PaperExitTarget, PaperExitTargets, PaperLot, PaperOrder
+from .settlement import ExitTargetUpdate
+
+
+def _sell_rule(version: str) -> ResistanceSellRule | None:
+    return next(
+        (ref.sell_rule for ref in FLAG_OPERATOR_REFERENCES if ref.strategy_version == version),
+        None,
+    )
+
+
+def _paper_targets(target: FlagExitTarget) -> PaperExitTargets | str:
+    if target.reason:
+        return target.reason
+    assert target.reference_price is not None
+    assert target.lower_price is not None and target.upper_price is not None
+    return PaperExitTargets(
+        reference_price=Decimal(str(target.reference_price)),
+        lower=PaperExitTarget(
+            limit_price=Decimal(str(target.lower_price)), remaining_quantity=target.lower_quantity
+        ),
+        upper=PaperExitTarget(
+            limit_price=Decimal(str(target.upper_price)), remaining_quantity=target.upper_quantity
+        ),
+    )
+
+
+def initialize_exit_targets(
+    lot: PaperLot, order: PaperOrder, fill: FillAttempt, market: DatasetSnapshot
+) -> ExitTargetUpdate:
+    if _sell_rule(order.strategy_version) is None:
+        return None
+    assert fill.price is not None and order.terms.rules is not None
+    target = compute_flag_exit_target(
+        market,
+        symbol=lot.symbol,
+        acquired_on=lot.acquired_on,
+        entry_price=fill.price,
+        quantity=fill.quantity,
+        lot_size=order.terms.rules.lot_size,
+    )
+    return _paper_targets(target)
+
+
+def adjust_exit_targets(
+    lot: PaperLot, change: ActionAdjustment, market: DatasetSnapshot, session: date
+) -> ExitTargetUpdate:
+    targets = lot.exit_targets
+    assert targets is not None
+    sell_rule = _sell_rule(lot.strategy_version)
+    assert sell_rule is not None
+    acquired = bisect_left(market.calendar, lot.acquired_on)
+    if bisect_left(market.calendar, session) - acquired >= sell_rule.backstop_sessions:
+        return None
+    if not (
+        (lot.symbol, session) in KNOWN_UNSUPPORTED_ACTIONS
+        or any(event.startswith("corporate_action:") for event in change.events)
+    ):
+        return targets
+    state = market.state_at(lot.symbol, lot.acquired_on)
+    adjusted = adjust_flag_exit_target(
+        market,
+        symbol=lot.symbol,
+        session=session,
+        target=FlagExitTarget(
+            reference_price=float(targets.reference_price),
+            lower_price=float(targets.lower.limit_price),
+            upper_price=float(targets.upper.limit_price),
+            lower_quantity=targets.lower.remaining_quantity,
+            upper_quantity=targets.upper.remaining_quantity,
+        ),
+        lower_remaining_quantity=targets.lower.remaining_quantity,
+        upper_remaining_quantity=targets.upper.remaining_quantity,
+        quantity=change.quantity,
+        lot_size=state.lot_size if state else 0,
+    )
+    return _paper_targets(adjusted)
+
+
+def expire_exit_targets(
+    lots: tuple[PaperLot, ...], market: DatasetSnapshot, session: date
+) -> tuple[PaperLot, ...]:
+    closing = bisect_right(market.calendar, session)
+    updated = []
+    for lot in lots:
+        sell_rule = _sell_rule(lot.strategy_version)
+        if lot.exit_targets is not None and sell_rule is not None:
+            acquired = bisect_left(market.calendar, lot.acquired_on)
+            if closing - acquired >= sell_rule.backstop_sessions:
+                lot = lot.model_copy(update={"exit_targets": None})
+        updated.append(lot)
+    return tuple(updated)
+
+
+def project_exit_targets(position: AccountPosition, targets: PaperExitTargets) -> AccountPosition:
+    def project(name: Literal["lower", "upper"]) -> TargetExitTier:
+        tier = targets.tier(name)
+        return TargetExitTier(
+            price=float(tier.limit_price), remaining_quantity=tier.remaining_quantity
+        )
+
+    target = TargetExitProjection(
+        reference_price=float(targets.reference_price),
+        lower=project("lower"),
+        upper=project("upper"),
+    )
+    return position.model_copy(update={"target_exit": target})

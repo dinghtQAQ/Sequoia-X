@@ -105,14 +105,24 @@ class TargetExitProjection(FrozenModel):
     lower: TargetExitTier | None = None
     upper: TargetExitTier | None = None
     fallback_reason: str | None = Field(default=None, min_length=1)
+    reference_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.reference_price is None:
+            payload.pop("reference_price", None)
+        return payload
 
     @model_validator(mode="after")
     def complete(self) -> "TargetExitProjection":
         if self.fallback_reason:
-            if self.lower is not None or self.upper is not None:
+            if self.lower is not None or self.upper is not None or self.reference_price is not None:
                 raise ValueError("回退的持仓不能同时提供目标档位")
         elif self.lower is None or self.upper is None or self.lower.price > self.upper.price:
             raise ValueError("须提供按目标价升序的两档卖出状态")
+        elif self.reference_price is not None and self.reference_price >= self.lower.price:
+            raise ValueError("目标卖价须高于买入参考价")
         return self
 
 

@@ -188,6 +188,11 @@ def operator_migration(reference: OperatorReference) -> OperatorMigration | None
     )
 
 
+def operator_transition_allowed(previous: OperatorReference, current: OperatorReference) -> bool:
+    migration = operator_migration(previous)
+    return migration is not None and current == migration.to_reference
+
+
 __all__ = [
     "FLAG_OPERATOR_REFERENCES",
     "FLAG_REBOUND",
@@ -204,6 +209,7 @@ __all__ = [
     "OperatorReference",
     "ResistanceSellRule",
     "operator_migration",
+    "operator_transition_allowed",
     "resolve_operator_reference",
     "select_operator_reference",
 ]

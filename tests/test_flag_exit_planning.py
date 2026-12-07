@@ -322,6 +322,7 @@ def test_target_is_opt_in_and_prices_cannot_change_after_close():
 
 def test_legacy_positions_orders_and_plans_omit_new_fields():
     position = position_for(target_exit=None)
+    v1_closing, v1_revised = plans_for(position, version=None)
     closing, revised = plans_for(position, index=SIGNAL + 60, version=None)
     order = AccountOrder(
         order_id="legacy",
@@ -336,8 +337,9 @@ def test_legacy_positions_orders_and_plans_omit_new_fields():
     )
     assert "target_exit" not in position.model_dump()
     assert "target_tier" not in order.model_dump()
-    for plan in (closing, revised):
+    for plan in (v1_closing, v1_revised):
         assert "target_exit_strategy_version" not in plan.model_dump()
+    for plan in (closing, revised):
         order_json = exits(plan)[0][1].model_dump()
         assert not {"target_price", "target_tier"} & order_json.keys()
 
