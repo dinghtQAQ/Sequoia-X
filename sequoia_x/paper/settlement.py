@@ -1,12 +1,20 @@
 """按已提交的 DAY 单使用研究原语撮合、记账和对账。"""
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from sequoia_x.planning.models import AccountOrder, AccountPosition, AccountSnapshot
+from pydantic import ValidationError
+
+from sequoia_x.planning.models import (
+    AccountOrder,
+    AccountPosition,
+    AccountSnapshot,
+    TargetExitProjection,
+)
 from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, SecurityState
 from sequoia_x.research.entry_allocation import cash_amount
 from sequoia_x.research.entry_limit_execution import (
@@ -16,16 +24,36 @@ from sequoia_x.research.entry_limit_execution import (
     prepare_limited_buy,
 )
 from sequoia_x.research.replay import (
+    ActionAdjustment,
     ExecutionPolicy,
+    FillAttempt,
     apply_corporate_actions,
     mark_position,
     quote_open_fill,
 )
 
-from .models import PaperAction, PaperConfig, PaperLot, PaperOrder, PaperOrderResult
+from .models import (
+    ExitTargetTier,
+    PaperAction,
+    PaperConfig,
+    PaperExitTargets,
+    PaperLot,
+    PaperOrder,
+    PaperOrderResult,
+)
 
 PAPER_SOURCE = "sequoia-x-paper"
 ZERO = Decimal("0.00")
+TARGET_ABOVE_LIMIT_UP = "sell_target_above_session_limit_up_not_submitted"
+OPENING_BELOW_TARGET = "opening_below_target_limit"
+ExitTargetUpdate = PaperExitTargets | str | None
+InitializeExitTargets = Callable[
+    [PaperLot, PaperOrder, FillAttempt, DatasetSnapshot], ExitTargetUpdate
+]
+AdjustExitTargets = Callable[
+    [PaperLot, ActionAdjustment, DatasetSnapshot, date], ExitTargetUpdate
+]
+ProjectExitTargets = Callable[[AccountPosition, PaperExitTargets], AccountPosition]
 
 # Normal limits in the research model also count as covered observations.
 _COVERED_EXECUTION = {
@@ -39,6 +67,8 @@ _COVERED_EXECUTION = {
     "slipped_price_outside_price_limits",
     "insufficient_capacity_or_lot",
     "insufficient_cash_for_execution_costs",
+    TARGET_ABOVE_LIMIT_UP,
+    OPENING_BELOW_TARGET,
 } | set(MODELED_LIMIT_REJECTIONS) | {BELOW_SESSION_LIMIT_DOWN}
 
 
@@ -80,7 +110,29 @@ def account_snapshot(
     orders: tuple[AccountOrder, ...],
     cash: Decimal,
     nav: Decimal,
+    *,
+    project_exit_targets: ProjectExitTargets | None = None,
 ) -> AccountSnapshot:
+    positions = []
+    for lot in lots:
+        if not lot.quantity:
+            continue
+        position = AccountPosition(
+            position_id=lot.position_id,
+            signal_id=lot.signal_id,
+            symbol=lot.symbol,
+            strategy_version=lot.strategy_version,
+            signal_date=lot.signal_date,
+            acquired_on=lot.acquired_on,
+            quantity=lot.quantity,
+            available_quantity=lot.quantity if lot.acquired_on < at.date() else 0,
+        )
+        if project_exit_targets is not None and lot.exit_targets is not None:
+            position = project_exit_targets(position, lot.exit_targets)
+        elif project_exit_targets is not None and lot.exit_target_fallback_reason:
+            fallback = TargetExitProjection(fallback_reason=lot.exit_target_fallback_reason)
+            position = position.model_copy(update={"target_exit": fallback})
+        positions.append(position)
     return AccountSnapshot(
         account_id=config.account_id,
         source=PAPER_SOURCE,
@@ -89,20 +141,7 @@ def account_snapshot(
         complete=True,
         available_cash=float(cash),
         nav=float(nav),
-        positions=tuple(
-            AccountPosition(
-                position_id=lot.position_id,
-                signal_id=lot.signal_id,
-                symbol=lot.symbol,
-                strategy_version=lot.strategy_version,
-                signal_date=lot.signal_date,
-                acquired_on=lot.acquired_on,
-                quantity=lot.quantity,
-                available_quantity=lot.quantity if lot.acquired_on < at.date() else 0,
-            )
-            for lot in lots
-            if lot.quantity
-        ),
+        positions=tuple(positions),
         orders=orders,
     )
 
@@ -131,6 +170,7 @@ def account_orders(
                 quantity=terms.planned_quantity,
                 cash_budget=terms.cash_budget if terms.side == "buy" else None,
                 status=status,
+                target_tier=order.exit_target_tier,
             )
         )
     return tuple(orders)
@@ -140,9 +180,30 @@ def outstanding(lots: tuple[PaperLot, ...]) -> tuple[PaperLot, ...]:
     return tuple(lot for lot in lots if lot.quantity or lot.receivables)
 
 
+def _validated_targets(
+    lot: PaperLot,
+    targets: PaperExitTargets | None,
+    quantity: int,
+) -> PaperExitTargets | None:
+    if targets is None:
+        return None
+    try:
+        targets = PaperExitTargets.model_validate(targets.model_dump())
+    except ValidationError as error:
+        raise ReconciliationError(f"{lot.symbol}: 止盈档位状态无效") from error
+    if targets.remaining_quantity != quantity:
+        raise ReconciliationError(f"{lot.symbol}: 两档止盈余量合计与持仓不一致")
+    return targets
+
+
 def adjust_lots(
-    lots: tuple[PaperLot, ...], market: DatasetSnapshot, session: date
+    lots: tuple[PaperLot, ...],
+    market: DatasetSnapshot,
+    session: date,
+    *,
+    adjust_exit_targets: AdjustExitTargets | None = None,
 ) -> tuple[tuple[PaperLot, ...], tuple[PaperAction, ...]]:
+    """对已启用的档位传入调整前批次与公司行动结果，回调可返回 None 结束档位。"""
     updated = []
     actions = []
     for lot in lots:
@@ -150,6 +211,32 @@ def adjust_lots(
         change = apply_corporate_actions(market, lot.symbol, session, before, lot.receivables)
         if change.reasons:
             raise ReconciliationError(f"{lot.symbol}: " + "、".join(change.reasons))
+        targets = _validated_targets(lot, lot.exit_targets, before)
+        fallback = lot.exit_target_fallback_reason
+        if targets is not None and before:
+            ex_date = any(event.startswith("corporate_action:") for event in change.events)
+            if adjust_exit_targets is None:
+                if ex_date:
+                    raise ReconciliationError(f"{lot.symbol}: 公司行动缺少止盈目标调整")
+            else:
+                update = adjust_exit_targets(lot, change, market, session)
+                if isinstance(update, str):
+                    fallback, update = update, None
+                adjusted = _validated_targets(lot, update, change.quantity)
+                if adjusted is not None:
+                    if adjusted != targets and not ex_date:
+                        raise ReconciliationError(f"{lot.symbol}: 无公司行动不能修改止盈档位")
+                    if any(
+                        not before_tier.remaining_quantity and after_tier.remaining_quantity
+                        for before_tier, after_tier in (
+                            (targets.lower, adjusted.lower),
+                            (targets.upper, adjusted.upper),
+                        )
+                    ):
+                        raise ReconciliationError(
+                            f"{lot.symbol}: 已成交完毕的止盈档位不能恢复余量"
+                        )
+                targets = adjusted
         distribution = cash_amount(change.distribution_accrual)
         withholding = cash_amount(change.withholding_tax)
         updated.append(
@@ -160,6 +247,8 @@ def adjust_lots(
                     "distributions": lot.distributions + distribution,
                     "costs": lot.costs + withholding,
                     "market_value": cash_amount(change.carry_market_value(lot.market_value)),
+                    "exit_targets": targets,
+                    "exit_target_fallback_reason": fallback,
                 }
             )
         )
@@ -179,12 +268,95 @@ def adjust_lots(
     return tuple(updated), tuple(actions)
 
 
+def quote_target_sell(
+    bar: DailyBar | None,
+    state: SecurityState | None,
+    quantity: int,
+    target_price: Decimal,
+    execution: ExecutionPolicy,
+    *,
+    acquired_on: date | None,
+    requested_quantity: int | None = None,
+    used_volume: int = 0,
+    fee_cash: Decimal = ZERO,
+) -> FillAttempt:
+    """沿用卖单约束，以滑点后的开盘成交价核对止盈限价。
+
+    ``quantity`` 是实际申报量；``requested_quantity`` 仅用于保留请求与未报数量。
+    只有 bounded 且双限完整时才核对目标与跌停/涨停边界。
+    """
+    if (
+        not target_price.is_finite()
+        or target_price <= ZERO
+        or cash_amount(target_price) != target_price
+    ):
+        raise ValueError("止盈限价须为正数且按分报价")
+    requested = quantity if requested_quantity is None else requested_quantity
+    if requested < quantity:
+        raise ValueError("止盈卖单实报数量不能超过请求数量")
+    fill = quote_open_fill(
+        bar,
+        state,
+        "sell",
+        quantity,
+        float(fee_cash),
+        execution,
+        acquired_on=acquired_on,
+        used_volume=used_volume,
+    )
+    fill = fill.model_copy(
+        update={
+            "requested_quantity": requested,
+            "unsubmitted_quantity": requested - fill.submitted_quantity,
+        }
+    )
+    if (
+        state is None
+        or state.limit_rule != "bounded"
+        or state.limit_up is None
+        or state.limit_down is None
+        or not fill.submitted_quantity
+    ):
+        return fill.model_copy(update={"limit_price": float(target_price)})
+    limit_up = Decimal(str(state.limit_up))
+    limit_down = Decimal(str(state.limit_down))
+    if target_price > limit_up:
+        return FillAttempt(
+            session=fill.session,
+            symbol=fill.symbol,
+            side="sell",
+            requested_quantity=requested,
+            unsubmitted_quantity=requested,
+            limit_price=float(target_price),
+            reason=TARGET_ABOVE_LIMIT_UP,
+        )
+    limit = max(target_price, limit_down)
+    fill = fill.model_copy(update={"limit_price": float(limit)})
+    if fill.submitted_quantity != quantity:
+        raise ReconciliationError(f"{fill.symbol}: 止盈卖单申报数量不能改变")
+    if fill.price is not None and Decimal(str(fill.price)) < limit:
+        return FillAttempt(
+            session=fill.session,
+            symbol=fill.symbol,
+            side="sell",
+            requested_quantity=requested,
+            submitted_quantity=fill.submitted_quantity,
+            unsubmitted_quantity=requested - fill.submitted_quantity,
+            reserved_quantity=fill.reserved_quantity,
+            released_quantity=fill.submitted_quantity,
+            market_price=fill.market_price,
+            limit_price=float(limit),
+            reason=OPENING_BELOW_TARGET,
+        )
+    return fill
+
+
 def submission_gaps(
     orders: tuple[PaperOrder, ...],
     lots: tuple[PaperLot, ...],
     execution: ExecutionPolicy,
 ) -> tuple[str, ...]:
-    acquired = {lot.signal_id: lot.acquired_on for lot in lots}
+    positions = {lot.signal_id: lot for lot in lots}
     gaps = []
     for order in orders:
         terms = order.terms
@@ -193,6 +365,11 @@ def submission_gaps(
         if terms.rules is None:
             gaps.append(f"{order.symbol}:{terms.side}:missing_submission_rules")
             continue
+        if (terms.rules.symbol, terms.rules.effective_date) != (order.symbol, terms.session):
+            gaps.append(f"{order.symbol}:{terms.side}:state_date_or_symbol_mismatch")
+            continue
+        lot = positions.get(order.signal_id)
+        acquired_on = lot.acquired_on if lot is not None else None
         if terms.side == "buy" and terms.strategy_buy_limit is not None:
             _, checked = prepare_limited_buy(
                 terms.rules,
@@ -200,6 +377,18 @@ def submission_gaps(
                 cash_amount(terms.cash_budget),
                 Decimal(str(terms.strategy_buy_limit)),
                 execution,
+            )
+        elif order.exit_target_tier is not None:
+            if lot is None or lot.exit_targets is None:
+                gaps.append(f"{order.symbol}:sell:missing_exit_target")
+                continue
+            checked = quote_target_sell(
+                None,
+                terms.rules,
+                terms.requested_quantity,
+                lot.exit_targets.tier(order.exit_target_tier).limit_price,
+                execution,
+                acquired_on=acquired_on,
             )
         else:
             checked = quote_open_fill(
@@ -209,11 +398,73 @@ def submission_gaps(
                 terms.requested_quantity,
                 terms.cash_budget,
                 execution,
-                acquired_on=acquired.get(order.signal_id),
+                acquired_on=acquired_on,
             )
         if not checked.submitted_quantity and uncovered_reason(checked.reason):
             gaps.append(f"{order.symbol}:{terms.side}:{checked.reason}")
     return tuple(dict.fromkeys(gaps))
+
+
+def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperLot]) -> None:
+    quantities: dict[str, int] = defaultdict(int)
+    seen_tiers: set[tuple[str, ExitTargetTier]] = set()
+    for order in orders:
+        terms = order.terms
+        if terms.side != "sell" or not (terms.requested_quantity or terms.planned_quantity):
+            continue
+        lot = lots.get(order.signal_id)
+        tier = order.exit_target_tier
+        if tier is not None:
+            if lot is None or lot.exit_targets is None:
+                raise ReconciliationError(f"{order.symbol}: 止盈订单缺少对应持仓档位")
+            if (lot.symbol, lot.strategy_version, lot.signal_date) != (
+                order.symbol, order.strategy_version, order.signal_date
+            ):
+                raise ReconciliationError(f"{order.symbol}: 止盈订单与持仓信号不一致")
+            key = (order.signal_id, tier)
+            remaining = lot.exit_targets.tier(tier).remaining_quantity
+            if (
+                key in seen_tiers
+                or terms.planned_quantity > terms.requested_quantity
+                or terms.planned_quantity > remaining
+                or terms.planned_quantity % 100
+            ):
+                raise ReconciliationError(f"{order.symbol}: 止盈订单重复或数量与档位余量不符")
+            seen_tiers.add(key)
+        elif lot is not None and lot.exit_targets is not None and terms.planned_quantity:
+            raise ReconciliationError(f"{order.symbol}: 原期限卖单须先结束止盈档位")
+        quantities[order.signal_id] += terms.planned_quantity
+        if terms.planned_quantity and (
+            lot is None or quantities[order.signal_id] > lot.quantity
+        ):
+            raise ReconciliationError(f"{order.symbol}: 申报卖出数量超过该信号批次")
+
+
+def _opening_order_priority(order: PaperOrder) -> tuple[int, str, int]:
+    if order.terms.side == "buy":
+        return (2, "", 0)
+    if order.exit_target_tier is None:
+        return (1, "", 0)
+    return (0, order.signal_id, int(order.exit_target_tier == "upper"))
+
+
+def _suspended_fill(order: PaperOrder, state: SecurityState) -> FillAttempt:
+    terms = order.terms
+    reserved_cash = cash_amount(terms.submission_reserved_cash or 0)
+    return FillAttempt(
+        session=state.effective_date,
+        symbol=order.symbol,
+        side=terms.side,
+        requested_quantity=terms.requested_quantity,
+        submitted_quantity=terms.planned_quantity,
+        unsubmitted_quantity=terms.requested_quantity - terms.planned_quantity,
+        limit_price=terms.limit_price,
+        reserved_cash=float(reserved_cash) if terms.side == "buy" else 0,
+        released_cash=float(reserved_cash) if terms.side == "buy" else 0,
+        reserved_quantity=terms.planned_quantity if terms.side == "sell" else 0,
+        released_quantity=terms.planned_quantity if terms.side == "sell" else 0,
+        reason="not_tradable",
+    )
 
 
 def _match(
@@ -237,15 +488,34 @@ def _match(
     frozen_state = terms.rules
     if frozen_state is None or state is None:
         raise ReconciliationError(f"{order.symbol}: 已申报订单缺少与行情可核对的申报规则")
-    # 停牌可以在申报后才发生。限价、板块和数量单位等口径须与事前规则一致。
+    if (
+        (state.symbol, state.effective_date) != (order.symbol, terms.session)
+        or (frozen_state.symbol, frozen_state.effective_date) != (order.symbol, terms.session)
+        or state.available_on > state.effective_date
+    ):
+        raise ReconciliationError(f"{order.symbol}: 实际市场规则与事前申报不一致")
+    if terms.side == "buy" and lot is not None:
+        raise ReconciliationError(f"{order.symbol}: 同一信号不能重复入账")
+    if state.suspended:
+        fill = _suspended_fill(order, state)
+        reasons = [fill.reason]
+        if fill.quantity < fill.submitted_quantity:
+            reasons.append(
+                "entry_remainder_expired" if terms.side == "buy" else "exit_remainder"
+            )
+        return PaperOrderResult(
+            order=order,
+            status="unfilled",
+            reasons=tuple(reasons),
+            fill=fill,
+            market_bar=bar,
+            market_state=state,
+            released_cash=cash_amount(fill.released_cash),
+        )
     if frozen_state.model_dump(exclude={"available_on", "suspended"}) != state.model_dump(
         exclude={"available_on", "suspended"}
     ):
         raise ReconciliationError(f"{order.symbol}: 实际市场规则与事前申报不一致")
-    if terms.side == "sell" and (lot is None or terms.planned_quantity > lot.quantity):
-        raise ReconciliationError(f"{order.symbol}: 申报卖出数量超过该信号批次")
-    if terms.side == "buy" and lot is not None:
-        raise ReconciliationError(f"{order.symbol}: 同一信号不能重复入账")
     budget = cash_amount(terms.submission_reserved_cash or 0) if terms.side == "buy" else fee_cash
     if terms.side == "buy" and terms.strategy_buy_limit is not None:
         try:
@@ -272,6 +542,36 @@ def _match(
             )
         except ArithmeticError as error:
             raise ReconciliationError(f"{order.symbol}: {error}") from error
+    elif order.exit_target_tier is not None:
+        assert lot is not None and lot.exit_targets is not None
+        target = lot.exit_targets.tier(order.exit_target_tier).limit_price
+        if terms.target_price is None or Decimal(str(terms.target_price)) != target:
+            raise ReconciliationError(f"{order.symbol}: 止盈订单目标价与冻结档位不一致")
+        if (
+            frozen_state.limit_rule == "bounded"
+            and frozen_state.limit_up is not None
+            and frozen_state.limit_down is not None
+            and target <= Decimal(str(frozen_state.limit_up))
+        ):
+            submitted_limit = max(target, Decimal(str(frozen_state.limit_down)))
+            if (
+                terms.limit_price is None
+                or Decimal(str(terms.limit_price)) != submitted_limit
+            ):
+                raise ReconciliationError(
+                    f"{order.symbol}: 止盈订单实报限价与冻结目标/跌停不一致"
+                )
+        fill = quote_target_sell(
+            bar,
+            frozen_state,
+            terms.planned_quantity,
+            target,
+            execution,
+            acquired_on=lot.acquired_on,
+            requested_quantity=terms.requested_quantity,
+            used_volume=used_volume,
+            fee_cash=fee_cash,
+        )
     else:
         fill = quote_open_fill(
             bar,
@@ -283,8 +583,16 @@ def _match(
             acquired_on=lot.acquired_on if lot else None,
             used_volume=used_volume,
         )
-    if state.suspended and bar is None:
-        fill = fill.model_copy(update={"reason": "not_tradable"})
+    if order.exit_target_tier is not None and not fill.submitted_quantity:
+        return PaperOrderResult(
+            order=order,
+            status="rejected",
+            reasons=(fill.reason,),
+            fill=fill,
+            market_bar=bar,
+            market_state=state,
+            released_cash=cash_amount(fill.released_cash),
+        )
     if (
         fill.submitted_quantity != terms.planned_quantity
         or fill.limit_price != terms.limit_price
@@ -359,10 +667,20 @@ def settle(
     *,
     cancellations: set[str],
     excluded: bool,
+    initialize_exit_targets: InitializeExitTargets | None = None,
+    adjust_exit_targets: AdjustExitTargets | None = None,
 ) -> Settlement:
-    """相同事前订单、可知市场输入和前一结算状态产生相同分账。"""
-    opening, actions = adjust_lots(prior_lots, market, session)
+    """按冻结订单结算，实际买入成交后可初始化该批次的止盈档位。"""
+    if len({order.order_id for order in orders}) != len(orders):
+        raise ReconciliationError("申报批次的订单编号不能重复")
+    opening, actions = adjust_lots(
+        prior_lots, market, session, adjust_exit_targets=adjust_exit_targets
+    )
     lots = {lot.signal_id: lot for lot in opening}
+    if not excluded:
+        _validate_sell_orders(
+            tuple(order for order in orders if order.order_id not in cancellations), lots
+        )
     cash = previous_cash + sum((action.cash_delta for action in actions), ZERO)
     costs = sum((action.withholding_tax for action in actions), ZERO)
     fee_cash = previous_cash - sum(
@@ -378,7 +696,7 @@ def settle(
     bars = {bar.symbol: bar for bar in market.bars_as_of(session) if bar.date == session}
     used_volume: dict[str, int] = defaultdict(int)
     results = []
-    for order in sorted(orders, key=lambda entry: entry.terms.side == "buy"):
+    for order in sorted(orders, key=_opening_order_priority):
         assert execution is not None
         symbol, signal_id = order.symbol, order.signal_id
         lot = lots.get(signal_id)
@@ -438,7 +756,7 @@ def settle(
         used_volume[symbol] += fill.quantity
         if order.terms.side == "buy":
             assert fill.market_price is not None
-            lots[signal_id] = PaperLot(
+            bought = PaperLot(
                 signal_id=signal_id,
                 symbol=symbol,
                 strategy_version=order.strategy_version,
@@ -449,9 +767,31 @@ def settle(
                 costs=cost,
                 market_value=cash_amount(Decimal(str(fill.market_price)) * fill.quantity),
             )
+            if initialize_exit_targets is not None:
+                update = initialize_exit_targets(bought, order, fill, market)
+                fallback = update if isinstance(update, str) else None
+                targets = update if isinstance(update, PaperExitTargets) else None
+                bought = bought.model_copy(
+                    update={
+                        "exit_targets": _validated_targets(bought, targets, bought.quantity),
+                        "exit_target_fallback_reason": fallback,
+                    }
+                )
+            lots[signal_id] = bought
         else:
             assert lot is not None and lot.quantity
             remaining = lot.quantity - fill.quantity
+            targets = lot.exit_targets
+            tier = order.exit_target_tier
+            if tier is not None:
+                assert targets is not None
+                matched = targets.tier(tier)
+                unmatched_quantity = matched.remaining_quantity - fill.quantity
+                targets = targets.model_copy(
+                    update={
+                        tier: matched.model_copy(update={"remaining_quantity": unmatched_quantity})
+                    }
+                )
             fee_cash += min(ZERO, delta)
             lots[signal_id] = lot.model_copy(
                 update={
@@ -462,6 +802,7 @@ def settle(
                     "market_value": cash_amount(lot.market_value * remaining / lot.quantity),
                     "unavailable_to_exit": 0,
                     "exit_preview_reason": None,
+                    "exit_targets": targets,
                 }
             )
     marked = _mark(lots, market, session, bars, execution, fee_cash, used_volume)

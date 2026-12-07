@@ -14,6 +14,7 @@ from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillA
 from sequoia_x.research.statistics import AccountStatistics
 
 Money = Annotated[Decimal, Field(decimal_places=2)]
+ExitTargetTier = Literal["lower", "upper"]
 CoverageEvent = Literal[
     "mature_trade",
     "partial_fill",
@@ -80,6 +81,20 @@ class PaperOrder(FrozenModel):
     strategy_version: str
     terms: ConditionalOrder
     reasons: tuple[str, ...]
+    exit_target_tier: ExitTargetTier | None = None
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.exit_target_tier is None:
+            payload.pop("exit_target_tier", None)
+        return payload
+
+    @model_validator(mode="after")
+    def target_tier_only_for_sells(self) -> "PaperOrder":
+        if self.exit_target_tier is not None and self.terms.side != "sell":
+            raise ValueError("止盈档位只适用于卖单")
+        return self
 
 
 class PaperOrderResult(FrozenModel):
@@ -90,6 +105,39 @@ class PaperOrderResult(FrozenModel):
     market_state: SecurityState | None
     fill: FillAttempt | None = None
     released_cash: Money = Decimal(0)
+
+
+class PaperExitTarget(FrozenModel):
+    limit_price: Money = Field(gt=0)
+    remaining_quantity: int = Field(ge=0, multiple_of=100)
+    unrounded_price: Decimal | None = Field(default=None, gt=0)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.unrounded_price is None:
+            payload.pop("unrounded_price", None)
+        return payload
+
+
+class PaperExitTargets(FrozenModel):
+    method: Literal["resistance_60_75_95"] = "resistance_60_75_95"
+    reference_price: Decimal = Field(gt=0)
+    lower: PaperExitTarget
+    upper: PaperExitTarget
+
+    @property
+    def remaining_quantity(self) -> int:
+        return self.lower.remaining_quantity + self.upper.remaining_quantity
+
+    def tier(self, name: ExitTargetTier) -> PaperExitTarget:
+        return self.lower if name == "lower" else self.upper
+
+    @model_validator(mode="after")
+    def ordered_prices(self) -> "PaperExitTargets":
+        if not self.reference_price < self.lower.limit_price < self.upper.limit_price:
+            raise ValueError("止盈参考价、下档限价和上档限价须严格递增")
+        return self
 
 
 class PaperLot(FrozenModel):
@@ -111,6 +159,29 @@ class PaperLot(FrozenModel):
     closed_on: date | None = None
     unavailable_to_exit: int = 0
     exit_preview_reason: str | None = None
+    exit_targets: PaperExitTargets | None = None
+    exit_target_fallback_reason: str | None = Field(default=None, min_length=1)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.exit_targets is None:
+            payload.pop("exit_targets", None)
+        if self.exit_target_fallback_reason is None:
+            payload.pop("exit_target_fallback_reason", None)
+        return payload
+
+    @model_validator(mode="after")
+    def target_quantity_matches_position(self) -> "PaperLot":
+        if (
+            self.exit_targets is not None
+            and (
+                self.exit_targets.remaining_quantity != self.quantity
+                or self.exit_target_fallback_reason is not None
+            )
+        ):
+            raise ValueError("两档止盈余量合计须等于持仓数量，且不能同时登记回退")
+        return self
 
     @property
     def position_id(self) -> str:

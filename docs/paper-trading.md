@@ -73,10 +73,11 @@ python -m sequoia_x.paper submit --market /path/to/pre-open-market.json \
 
 ## FLAG 收盘反弹的独立账户
 
-为 #18 的用户选用版本创建新的账户配置。将示例中的 `account_id` 改为独立标识，
+为 FLAG 用户选用版本使用独立账户配置。将示例中的 `account_id` 改为独立标识，
 `study_id` 填 `flag-rebound`，`initial_cash` 填 `100000.00`，`first_session` 填实际准备
 开始观察的市场交易日，最早为 2026-12-01。复核日期须晚于首日。历史行情保留至少
-40 + 3 个市场交易日和下一市场交易日，供应与每日计划相同的沪主板证券池及核实状态。
+40 + 3 个市场交易日和下一市场交易日。新版目标计算还需要实际买入前 60 个市场
+交易日的原始日线和当时可核实的公司行动。供应与每日计划相同的沪主板证券池及核实状态。
 首次收盘和日后续跑均使用该账户的实际观察起点。 [FLAG 每日计划](daily-plan.md#用户选用的-flag-收盘反弹)
 
 ```sh
@@ -95,6 +96,12 @@ python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite repor
 时记下告警或执行覆盖缺口。`PaperDay` 和纸面报告保存 `operator_reference`，申报历史用
 `operator_reference_id` 对应其中的策略指纹。历史报告对照和偏差只用于有有效历史报告的
 账户，FLAG 用户选用账户的 `historical_reference` 和 `deviation` 均为空。
+
+自 2026-12-07 收盘起，新买单使用高点分位退出的 `flag-rebound-close-v2`。纸面账户
+按实际模拟买价和成交股数冻结两档，从下一市场交易日开盘尝试卖出。模拟用开盘价扣除
+滑点核对限价，两档共享同一证券的成交量上限。未成交余量下一交易日重新核对申报。
+第 60 个市场交易日收盘后，剩余股数按原规则退出。已有 v1 持仓沿用原退出，原账本和
+计划存档可继续使用。 [规则与历史回放](research-issue19-flag-quantile.md)
 
 ## 暂停、重跑与人工干预
 

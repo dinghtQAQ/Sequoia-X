@@ -112,6 +112,9 @@ def render_plan(frozen: FrozenPlan) -> str:
             )
         if item.order:
             order = item.order
+            if order.target_tier and order.target_price is not None:
+                tier = "下档" if order.target_tier == "lower" else "上档"
+                lines.append(f"{tier}目标价：{order.target_price:.2f} 元")
             budget_label = "资金预算" if order.close_reserved_cash is None else "资金预算上限"
             budget_detail = (
                 f" | {budget_label}：{order.cash_budget:.2f}"
