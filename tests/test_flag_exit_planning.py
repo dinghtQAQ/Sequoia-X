@@ -363,7 +363,7 @@ def test_exit_only_pre_open_can_resume_a_mixed_version_close(monkeypatch):
     assert not any(item.order and item.order.side == "buy" for item in revised.items)
 
 
-def test_planner_fingerprint_names_this_two_tier_exit_implementation():
+def test_exit_planner_fingerprint_is_versioned_and_stable():
     base = "0" * 64
     assert exit_planner_fingerprint(base, "flag-two-tier-exit-v1") != base
     assert exit_planner_fingerprint(base, "flag-two-tier-exit-v1") != exit_planner_fingerprint(
