@@ -17,10 +17,12 @@ from sequoia_x.paper.models import (
 )
 from sequoia_x.paper.settlement import (
     ReconciliationError,
+    account_orders,
     account_snapshot,
     adjust_lots,
     quote_target_sell,
     settle,
+    submission_gaps,
     uncovered_reason,
 )
 from sequoia_x.planning.models import ConditionalOrder
@@ -46,18 +48,33 @@ EXECUTION = ExecutionPolicy(
 )
 
 
-def opening_market(*, open_price=16.0, volume=30000):
+def opening_market(*, open_price=16.0, volume=30000, high=None, low=None):
     market = market_for(symbols=(SYMBOL,)).snapshot
+    changes = {
+        "open": open_price,
+        "low": open_price - 0.1 if low is None else low,
+        "volume": volume,
+    }
+    if high is not None:
+        changes["high"] = high
     return market.model_copy(
         update={
             "bars": (
                 *market.bars[:-1],
                 market.bars[-1].model_copy(
-                    update={"open": open_price, "low": open_price - 0.1, "volume": volume}
+                    update=changes
                 ),
             ),
         }
     )
+
+
+def opening_market_with_state(**changes):
+    market = opening_market()
+    state = market.state_at(SYMBOL, ON)
+    assert state is not None
+    state = state.model_copy(update=changes)
+    return market.model_copy(update={"states": (*market.states[:-1], state)})
 
 
 def position():
@@ -77,14 +94,31 @@ def position():
     )
 
 
-def sell_order(lot, market, tier: ExitTargetTier | None = None, *, quantity=None, limit=None):
+def sell_order(
+    lot,
+    market,
+    tier: ExitTargetTier | None = None,
+    *,
+    quantity=None,
+    planned=None,
+    limit=None,
+):
     targets = lot.exit_targets
     target = targets.tier(tier) if targets is not None and tier is not None else None
     quantity = quantity if quantity is not None else (
         target.remaining_quantity if target is not None else lot.quantity
     )
+    planned = quantity if planned is None else planned
     state = market.state_at(lot.symbol, ON)
     assert state is not None
+    effective_limit = limit
+    if effective_limit is None:
+        if target is not None:
+            effective_limit = target.limit_price
+            if state.limit_down is not None:
+                effective_limit = max(effective_limit, Decimal(str(state.limit_down)))
+        elif state.limit_down is not None:
+            effective_limit = state.limit_down
     return PaperOrder(
         order_id=f"{lot.signal_id}:{tier}",
         item_id=f"item:{lot.signal_id}:{tier}",
@@ -99,12 +133,12 @@ def sell_order(lot, market, tier: ExitTargetTier | None = None, *, quantity=None
             session=ON,
             trigger="opening",
             valid_until=ON,
-            limit_price=limit if limit is not None else (
-                float(target.limit_price) if target is not None else state.limit_down
-            ),
+            limit_price=float(effective_limit) if effective_limit is not None else None,
             rules=state,
             requested_quantity=quantity,
-            planned_quantity=quantity,
+            planned_quantity=planned,
+            target_tier=tier,
+            target_price=float(target.limit_price) if target is not None else None,
             invalidation=(),
         ),
     )
@@ -155,7 +189,7 @@ def test_only_slipped_open_can_fill_the_frozen_target_limit():
     assert settled.cash == 10000 and settled.lots[0].exit_targets == lot.exit_targets
 
     wrong_limit = sell_order(lot, market, "upper", limit=14)
-    with pytest.raises(ReconciliationError, match="冻结档位"):
+    with pytest.raises(ReconciliationError, match="实报限价"):
         settle(
             Decimal(10000), (lot,), (wrong_limit,), market, ON, EXECUTION,
             cancellations=set(), excluded=False,
@@ -168,6 +202,45 @@ def test_only_slipped_open_can_fill_the_frozen_target_limit():
     )
     assert rejected.reason == "sell_target_above_session_limit_up_not_submitted"
     assert rejected.quantity == 0 and rejected.limit_price == 20.5
+
+
+def test_frozen_target_and_effective_limit_are_checked_separately():
+    market = opening_market(open_price=16.2, high=16.3, low=16.0)
+    state = market.state_at(SYMBOL, ON)
+    assert state is not None
+    state = state.model_copy(update={"limit_down": 16, "limit_up": 20})
+    market = market.model_copy(update={"states": (*market.states[:-1], state)})
+    lot = position()
+    order = sell_order(lot, market, "upper")
+    assert order.terms.target_price == 15.5
+    assert order.terms.limit_price == 16
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "filled"
+    assert result.fill and result.fill.price == 16.18
+    assert result.fill.limit_price == 16 and result.fill.quantity == 200
+
+    wrong_limit = order.model_copy(
+        update={"terms": order.terms.model_copy(update={"limit_price": 15.5})}
+    )
+    with pytest.raises(ReconciliationError, match="实报限价"):
+        settle(
+            Decimal(10000), (lot,), (wrong_limit,), market, ON, EXECUTION,
+            cancellations=set(), excluded=False,
+        )
+
+    wrong_target = order.model_copy(
+        update={"terms": order.terms.model_copy(update={"target_price": 16})}
+    )
+    with pytest.raises(ReconciliationError, match="目标价"):
+        settle(
+            Decimal(10000), (lot,), (wrong_target,), market, ON, EXECUTION,
+            cancellations=set(), excluded=False,
+        )
 
 
 def test_target_order_rejects_duplicate_or_exhausted_tiers_before_matching():
@@ -213,6 +286,33 @@ def test_target_order_rejects_duplicate_or_exhausted_tiers_before_matching():
         )
 
 
+def test_target_matching_uses_submitted_quantity_and_keeps_the_request_gap():
+    market = opening_market()
+    lot = position()
+    order = sell_order(lot, market, "lower", quantity=250, planned=200)
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "filled"
+    assert result.fill
+    assert result.fill.submitted_quantity == result.fill.quantity == 200
+    assert result.fill.requested_quantity == 250
+    assert result.fill.unsubmitted_quantity == 50
+    assert settled.lots[0].quantity == 200
+    targets = settled.lots[0].exit_targets
+    assert targets is not None and targets.lower.remaining_quantity == 0
+
+    non_lot_submission = sell_order(lot, market, "lower", quantity=250, planned=150)
+    with pytest.raises(ReconciliationError, match="档位余量"):
+        settle(
+            Decimal(10000), (lot,), (non_lot_submission,), market, ON, EXECUTION,
+            cancellations=set(), excluded=False,
+        )
+
+
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
@@ -243,6 +343,103 @@ def test_target_quote_obeys_market_constraints(case, reason):
     assert fill.quantity == 0
     assert fill.reason == reason
     assert not uncovered_reason(reason)
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"limit_rule": "unknown", "limit_up": None, "limit_down": None},
+            "unknown_price_limit_rule",
+        ),
+        (
+            {"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
+            "unsupported_unbounded_price_limit",
+        ),
+        (
+            {"limit_rule": "bounded", "limit_up": None, "limit_down": None},
+            "missing_price_limits",
+        ),
+    ],
+)
+def test_target_quote_clearly_rejects_unverified_limits_without_asserting(changes, reason):
+    market = opening_market_with_state(**changes)
+    state = market.state_at(SYMBOL, ON)
+    assert state is not None
+
+    fill = quote_target_sell(
+        market.bars[-1], state, 200, Decimal("15.50"), EXECUTION,
+        acquired_on=ON - timedelta(days=1),
+    )
+    assert fill.reason == reason
+    assert fill.submitted_quantity == 0 and fill.limit_price == 15.50
+    assert fill.requested_quantity == 200 and fill.unsubmitted_quantity == 200
+    assert uncovered_reason(reason)
+
+    lot = position()
+    order = sell_order(lot, market, "upper")
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "rejected" and result.reasons == (reason,)
+    assert result.fill and result.fill.submitted_quantity == 0
+    assert settled.cash == 10000 and settled.lots[0].exit_targets == lot.exit_targets
+
+
+def test_target_above_limit_up_reports_zero_submission_and_release():
+    market = opening_market()
+    lot = position()
+    targets = lot.exit_targets
+    assert targets is not None
+    lot = lot.model_copy(
+        update={
+            "exit_targets": targets.model_copy(
+                update={
+                    "upper": PaperExitTarget(
+                        limit_price=Decimal("20.50"), remaining_quantity=200
+                    )
+                }
+            )
+        }
+    )
+    order = sell_order(lot, market, "upper")
+    assert order.terms.target_price == 20.5
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "rejected"
+    assert result.reasons == ("sell_target_above_session_limit_up_not_submitted",)
+    assert result.fill
+    assert result.fill.submitted_quantity == result.fill.released_quantity == 0
+    assert result.fill.requested_quantity == 200
+    assert result.fill.unsubmitted_quantity == 200
+    assert result.fill.limit_price == 20.5
+    assert settled.cash == 10000 and settled.lots[0].exit_targets == lot.exit_targets
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"limit_rule": "unknown", "limit_up": None, "limit_down": None},
+            "unknown_price_limit_rule",
+        ),
+        (
+            {"limit_rule": "unbounded", "limit_up": None, "limit_down": None},
+            "unsupported_unbounded_price_limit",
+        ),
+    ],
+)
+def test_submission_gap_for_unverified_target_limits_is_clear(changes, reason):
+    market = opening_market_with_state(**changes)
+    lot = position()
+    order = sell_order(lot, market, "upper", planned=0)
+    assert submission_gaps((order,), (lot,), EXECUTION) == (f"{SYMBOL}:sell:{reason}",)
 
 
 def test_suspended_target_still_passes_limit_up_preflight():
@@ -320,6 +517,129 @@ def test_post_submission_suspension_does_not_require_a_stale_execution_bar():
     assert result.fill.quantity == 0 and result.fill.limit_price == 15.50
     assert result.fill.reserved_quantity == result.fill.released_quantity == 200
     assert settled.lots[0].exit_targets == lot.exit_targets
+
+
+def test_actual_suspension_zero_fills_before_a_flawed_bar_is_matched():
+    market = opening_market()
+    lot = position()
+    order = sell_order(lot, market, "upper")
+    current = market.state_at(SYMBOL, ON)
+    assert current is not None
+    suspended = current.model_copy(update={"suspended": True})
+    market = market.model_copy(
+        update={
+            "states": (*market.states[:-1], suspended),
+            "bars": (
+                *market.bars[:-1],
+                market.bars[-1].model_copy(
+                    update={"open": 16.0, "high": 15.0, "low": 16.5}
+                ),
+            ),
+        }
+    )
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "unfilled"
+    assert result.reasons == ("not_tradable", "exit_remainder")
+    assert result.fill
+    assert result.fill.quantity == 0
+    assert result.fill.submitted_quantity == result.fill.released_quantity == 200
+    assert settled.lots[0].exit_targets == lot.exit_targets
+
+
+def test_target_sells_follow_per_signal_order_and_share_symbol_capacity():
+    market = opening_market()
+    lot_a = position().model_copy(update={"signal_id": "a-signal"})
+    lot_b = position().model_copy(update={"signal_id": "b-signal"})
+    orders = (
+        sell_order(lot_b, market, "upper"),
+        sell_order(lot_b, market, "lower"),
+        sell_order(lot_a, market, "upper"),
+        sell_order(lot_a, market, "lower"),
+    )
+
+    settled = settle(
+        Decimal(10000), (lot_a, lot_b), orders, market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    assert [
+        (
+            result.order.signal_id,
+            result.order.exit_target_tier,
+            result.status,
+            result.fill.quantity if result.fill is not None else None,
+        )
+        for result in settled.orders
+    ] == [
+        ("a-signal", "lower", "filled", 200),
+        ("a-signal", "upper", "partial", 100),
+        ("b-signal", "lower", "unfilled", 0),
+        ("b-signal", "upper", "unfilled", 0),
+    ]
+
+
+def test_target_fee_cash_is_shared_without_using_same_batch_proceeds():
+    tiny = "600002"
+    market = market_for(symbols=(SYMBOL, tiny)).snapshot
+    market = market.model_copy(
+        update={
+            "bars": tuple(
+                bar.model_copy(
+                    update={
+                        "open": 0.02,
+                        "high": 0.02,
+                        "low": 0.02,
+                        "close": 0.02,
+                        "volume": 30000,
+                    }
+                )
+                if bar.symbol == tiny and bar.date == ON
+                else bar.model_copy(update={"low": 15.9})
+                if bar.symbol == SYMBOL and bar.date == ON
+                else bar
+                for bar in market.bars
+            ),
+            "states": tuple(
+                state.model_copy(update={"limit_down": 0.01, "limit_up": 0.03})
+                if state.symbol == tiny and state.effective_date == ON
+                else state
+                for state in market.states
+            ),
+        }
+    )
+    lot_a = position().model_copy(update={"signal_id": "a-signal"})
+    lot_b = PaperLot(
+        signal_id="b-signal",
+        symbol=tiny,
+        strategy_version="flag-rebound-close-v1",
+        signal_date=ON - timedelta(days=2),
+        acquired_on=ON - timedelta(days=1),
+        quantity=100,
+        entry_cash=Decimal("10"),
+        exit_targets=PaperExitTargets(
+            reference_price=Decimal("0.001"),
+            lower=PaperExitTarget(limit_price=Decimal("0.01"), remaining_quantity=100),
+            upper=PaperExitTarget(limit_price=Decimal("0.02"), remaining_quantity=0),
+        ),
+    )
+    profitable = sell_order(lot_a, market, "lower")
+    fee_heavy = sell_order(lot_b, market, "lower")
+
+    settled = settle(
+        Decimal(0), (lot_a, lot_b), (fee_heavy, profitable), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    assert [
+        (result.order.signal_id, result.status, result.fill.reason if result.fill else None)
+        for result in settled.orders
+    ] == [
+        ("a-signal", "filled", "daily_volume_is_simulation_upper_bound"),
+        ("b-signal", "unfilled", "insufficient_cash_for_execution_costs"),
+    ]
 
 
 def test_entry_initializer_receives_actual_fill_and_portfolio_projection():
@@ -453,6 +773,24 @@ def test_failed_target_submission_keeps_prior_cash_and_tier_state():
     assert result.status == "rejected" and result.reasons == ("unsubmitted",)
     assert result.fill is None
     assert settled.cash == 10000 and settled.lots[0].exit_targets == lot.exit_targets
+
+
+def test_expired_target_projection_keeps_the_frozen_target_tier():
+    market = opening_market(open_price=15.0)
+    lot = position()
+    order = sell_order(lot, market, "upper")
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    result = settled.orders[0]
+    assert result.status == "unfilled"
+    assert result.fill and result.fill.reason == "opening_below_target_limit"
+
+    (projected,) = account_orders(settled.orders, ON)
+    assert projected.status == "expired"
+    assert projected.target_tier == "upper"
+    assert projected.quantity == 200
 
 
 def paper_config():
