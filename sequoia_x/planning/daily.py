@@ -44,7 +44,7 @@ from .models import (
     PlanRequest,
     TargetTier,
 )
-from .operator_selection import OperatorReference
+from .operator_selection import FLAG_REBOUND, OperatorReference
 from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
 from .revisions import frozen_order_conflicts, signal_input_id
 
@@ -53,6 +53,7 @@ OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合�
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
+OPERATOR_EXIT_VERSIONS = frozenset({FLAG_REBOUND.strategy_version})
 INVALIDATION = (
     "核实申报日证券状态、原始涨跌停价格、数量单位及费用，否则不申报",
     "只在指定交易日开盘申报；买单未成交或部分成交余量当日失效，不自动延期",
@@ -976,7 +977,9 @@ def generate_plan(
         condition = None
         exit_contract = None
         contract_reasons: tuple[str, ...] = ()
-        original_operator_position = target_exit_enabled and position.strategy_version != version
+        original_operator_position = (
+            target_exit_enabled and position.strategy_version in OPERATOR_EXIT_VERSIONS
+        )
         selected_exit = (
             operator if position.strategy_version == version or original_operator_position else None
         )

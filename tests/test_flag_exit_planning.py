@@ -274,6 +274,27 @@ def test_old_operator_position_still_exits_at_day_sixty_after_version_change(mon
         assert not any(item.order and item.order.side == "buy" for item in plan.items)
 
 
+def test_operator_exit_is_not_opened_to_a_research_version(monkeypatch):
+    policy = OperatorPolicy.model_validate(
+        {
+            **FLAG_REBOUND.model_dump(exclude={"strategy_fingerprint"}),
+            "strategy_version": "flag-rebound-target-v2",
+        }
+    )
+    active = OperatorReference(
+        **policy.model_dump(),
+        strategy_fingerprint="sha256:" + sha256(policy.model_dump_json().encode()).hexdigest(),
+    )
+    monkeypatch.setattr(daily, "resolve_plan_strategy", lambda *args: (active, ()))
+    closing, revised = plans_for(
+        position_for(strategy_version="research-flag-v9", acquired_on=CALENDAR[SIGNAL - 59]),
+        index=SIGNAL + 60,
+        version=active.strategy_version,
+    )
+    for plan in (closing, revised):
+        assert all(not item.order or item.order.side != "sell" for item in plan.items)
+
+
 def test_target_is_opt_in_and_prices_cannot_change_after_close():
     position = position_for()
     _, inactive = plans_for(position_for(target_exit=None), version=None)
