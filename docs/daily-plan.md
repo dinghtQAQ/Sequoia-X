@@ -157,10 +157,16 @@ FLAG 收盘反弹服从其报单上限，卖出限价用申报日跌停价。
 ```
 
 持仓字段：`position_id/symbol/strategy_version/signal_id/signal_date/acquired_on/quantity/available_quantity`。
+选用 FLAG 目标退出时可附 `target_exit`：`lower`/`upper` 两档各含目标价和剩余股数，
+无法计算时只写 `fallback_reason`。日报据此为每档生成稳定的
+`position-target:<lower|upper>:<position_id>` 计划项；盘前只申报下一交易日开盘限价
+`max(目标价, 跌停价)`，目标价高于涨停价则不申报。下档先报，档位余量按原信号与
+总可卖数量扣除既有挂单。余量不足一手时不申报，除非该档正好清掉整仓。
 保留实际入场日，按市场日历计数，停牌也计入持有期；第 60 日收盘后产生下一交易日
 退出条件，受阻保留待退出状态并逐日核对。已有退出挂单仅跟踪，不重复产生卖单。
 
-订单字段：`order_id/symbol/strategy_version/signal_id/signal_date/side/valid_on/quantity/status`。
+订单字段：`order_id/symbol/strategy_version/signal_id/signal_date/side/valid_on/quantity/status`，
+目标卖单另可带 `target_tier`（`lower/upper`）。
 `side` 为 `buy/sell`，`status` 为 `pending/cancelled/filled/expired`；过期 DAY 挂单
 保留为失效记录。研究的 `ignore_while_open` 政策同时检查持仓和有效买单，相同
 `signal_id` 不重复计划；证券名额和资金由同一账户分配，不预用明日卖出释放的名额。

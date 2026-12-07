@@ -53,7 +53,6 @@ OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合�
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
-LEGACY_FLAG_REBOUND_VERSION = "flag-rebound-close-v1"
 INVALIDATION = (
     "核实申报日证券状态、原始涨跌停价格、数量单位及费用，否则不申报",
     "只在指定交易日开盘申报；买单未成交或部分成交余量当日失效，不自动延期",
@@ -685,12 +684,17 @@ def generate_plan(
     active, approval_reasons = resolve_plan_strategy(registry, request, report)
     approved = active if isinstance(active, ApprovedStrategy) else None
     operator = active if isinstance(active, OperatorReference) else None
-    target_exit_enabled = bool(
-        operator
-        and operator.family == "flag"
-        and operator.strategy_version == target_exit_strategy_version
-    )
-    frozen_target_exit_version = target_exit_strategy_version if target_exit_enabled else None
+    target_exit_enabled = False
+    frozen_target_exit_version = None
+    if operator and operator.family == "flag":
+        projected = any(
+            position.target_exit for position in (account.positions if account else ())
+        )
+        target_exit_enabled = (
+            operator.strategy_version == target_exit_strategy_version or projected
+        )
+        if target_exit_enabled:
+            frozen_target_exit_version = operator.strategy_version
     fingerprint = planner_fingerprint()
     on = request.signal_date
     next_session = _next_market_session(market, on)
@@ -970,9 +974,7 @@ def generate_plan(
         condition = None
         exit_contract = None
         contract_reasons: tuple[str, ...] = ()
-        original_operator_position = (
-            target_exit_enabled and position.strategy_version == LEGACY_FLAG_REBOUND_VERSION
-        )
+        original_operator_position = target_exit_enabled and position.strategy_version != version
         selected_exit = (
             operator if position.strategy_version == version or original_operator_position else None
         )

@@ -1,5 +1,6 @@
 from datetime import datetime, time
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -110,6 +111,14 @@ def test_first_eligible_auction_uses_stable_target_orders_with_verified_limits()
     )
     assert "下档目标价：8.00 元" in text
     assert "上档目标价：19.00 元" in text
+
+
+def test_projected_position_enables_targets_without_a_second_version_switch():
+    _, revised = plans_for(position_for(), version=None)
+    assert revised.target_exit_strategy_version == FLAG_REBOUND.strategy_version
+    assert [(order.target_tier, order.planned_quantity) for _, order in exits(revised)] == [
+        ("lower", 100), ("upper", 200)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -256,7 +265,7 @@ def test_old_operator_position_still_exits_at_day_sixty_after_version_change(mon
 
 def test_target_is_opt_in_and_prices_cannot_change_after_close():
     position = position_for()
-    _, inactive = plans_for(position, version=None)
+    _, inactive = plans_for(position_for(target_exit=None), version=None)
     assert not exits(inactive)
     assert inactive.target_exit_strategy_version is None
 
@@ -374,3 +383,10 @@ def test_exit_planner_fingerprint_is_versioned_and_stable():
 def test_close_and_pre_open_agree_on_the_implementation_fingerprint():
     closing, revised = plans_for(position_for())
     assert closing.planner_fingerprint == revised.planner_fingerprint
+
+
+def test_daily_plan_docs_list_the_new_composable_fields():
+    docs = (Path(__file__).parents[1] / "docs/daily-plan.md").read_text()
+    assert "target_exit" in docs
+    assert "position-target:<lower|upper>:<position_id>" in docs
+    assert "target_tier" in docs
