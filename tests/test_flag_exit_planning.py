@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, time
 from hashlib import sha256
 from pathlib import Path
@@ -9,6 +10,7 @@ from sequoia_x.planning.daily import exit_planner_fingerprint, generate_plan
 from sequoia_x.planning.models import (
     AccountOrder,
     AccountPosition,
+    AccountSnapshot,
     FrozenPlan,
     PlanRequest,
     TargetExitProjection,
@@ -342,6 +344,23 @@ def test_legacy_positions_orders_and_plans_omit_new_fields():
     for plan in (closing, revised):
         order_json = exits(plan)[0][1].model_dump()
         assert not {"target_price", "target_tier"} & order_json.keys()
+
+
+def test_legacy_target_snapshot_preserves_archived_payload_and_hash():
+    account = account_for(positions=(position_for(target_exit=None),))
+    payload = account.model_dump(mode="json")
+    payload["positions"][0]["target_exit"] = {
+        "lower": {"price": 8.0, "remaining_quantity": 100},
+        "upper": {"price": 19.0, "remaining_quantity": 200},
+        "fallback_reason": None,
+        "reference_price": 7.5,
+    }
+    archived = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    loaded = AccountSnapshot.model_validate_json(archived)
+
+    assert loaded.model_dump_json() == archived
+    assert loaded.snapshot_id == "sha256:" + sha256(archived.encode()).hexdigest()
 
 
 def test_exit_only_pre_open_can_resume_a_mixed_version_close(monkeypatch):

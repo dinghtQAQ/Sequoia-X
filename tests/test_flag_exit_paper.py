@@ -442,17 +442,37 @@ def test_submission_gap_for_unverified_target_limits_is_clear(changes, reason):
     assert submission_gaps((order,), (lot,), EXECUTION) == (f"{SYMBOL}:sell:{reason}",)
 
 
-def test_suspended_target_still_passes_limit_up_preflight():
-    market = opening_market()
-    state = market.state_at(SYMBOL, ON)
-    assert state is not None
-    suspended = state.model_copy(update={"suspended": True, "limit_up": 10})
+def test_suspended_target_preflight_does_not_require_a_bar_or_price_limits():
+    market = opening_market_with_state(
+        suspended=True, limit_rule="unknown", limit_up=None, limit_down=None
+    )
+    suspended = market.state_at(SYMBOL, ON)
+    assert suspended is not None
     fill = quote_target_sell(
-        market.bars[-1], suspended, 200, Decimal("15.50"), EXECUTION,
+        None, suspended, 200, Decimal("15.50"), EXECUTION,
         acquired_on=ON - timedelta(days=1),
     )
     assert fill.reason == "not_tradable"
     assert fill.submitted_quantity == 0 and fill.limit_price == 15.50
+    lot = position()
+    order = sell_order(lot, market, "upper", planned=0)
+    assert submission_gaps((order,), (lot,), EXECUTION) == ()
+
+
+@pytest.mark.parametrize("changes", [{"symbol": "600002"}, {"effective_date": ON - timedelta(1)}])
+def test_target_preflight_rejects_suspension_for_another_stock_or_session(changes):
+    market = opening_market_with_state(suspended=True)
+    lot = position()
+    order = sell_order(lot, market, "upper", planned=0)
+    state = order.terms.rules
+    assert state is not None
+    order = order.model_copy(update={
+        "terms": order.terms.model_copy(update={"rules": state.model_copy(update=changes)}),
+    })
+
+    assert submission_gaps((order,), (lot,), EXECUTION) == (
+        f"{SYMBOL}:sell:state_date_or_symbol_mismatch",
+    )
 
 
 def test_actual_suspension_keeps_the_target_order_unfilled_even_with_a_stale_bar():
@@ -492,31 +512,44 @@ def test_actual_suspension_keeps_the_target_order_unfilled_even_with_a_stale_bar
     assert settled.lots[0].exit_targets == lot.exit_targets
 
 
-def test_post_submission_suspension_does_not_require_a_stale_execution_bar():
+def test_post_submission_suspension_releases_both_tiers_without_bar_or_limits():
     market = opening_market()
     lot = position()
-    order = sell_order(lot, market, "upper")
+    orders = (sell_order(lot, market, "lower"), sell_order(lot, market, "upper"))
     current = market.state_at(SYMBOL, ON)
     assert current is not None
-    suspended = current.model_copy(update={"suspended": True})
-    market = market.model_copy(update={"states": (*market.states[:-1], suspended)})
-    order = order.model_copy(
-        update={
-            "terms": order.terms.model_copy(
-                update={"rules": suspended.model_copy(update={"available_on": ON})}
-            )
-        }
-    )
+    suspended = current.model_copy(update={
+        "suspended": True, "limit_rule": "unknown", "limit_up": None, "limit_down": None,
+    })
+    market = market.model_copy(update={
+        "states": (*market.states[:-1], suspended), "bars": market.bars[:-1],
+    })
 
     settled = settle(
-        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        Decimal(10000), (lot,), orders, market, ON, EXECUTION,
         cancellations=set(), excluded=False,
     )
-    result = settled.orders[0]
-    assert result.fill and result.fill.reason == "not_tradable"
-    assert result.fill.quantity == 0 and result.fill.limit_price == 15.50
-    assert result.fill.reserved_quantity == result.fill.released_quantity == 200
+    assert len(settled.orders) == 2
+    for result, limit in zip(settled.orders, (14.00, 15.50), strict=True):
+        assert result.status == "unfilled" and result.market_bar is None
+        assert result.fill and result.fill.reason == "not_tradable"
+        assert result.fill.quantity == 0 and result.fill.limit_price == limit
+        assert result.fill.reserved_quantity == result.fill.released_quantity == 200
+    assert settled.lots[0].exit_preview_reason == "not_tradable"
     assert settled.lots[0].exit_targets == lot.exit_targets
+
+
+def test_trading_target_rejects_a_post_submission_limit_change():
+    lot = position()
+    order = sell_order(lot, opening_market(), "upper")
+    market = opening_market_with_state(limit_up=19.99)
+    assert order.terms.rules is not None and order.terms.rules.limit_up != 19.99
+
+    with pytest.raises(ReconciliationError, match="实际市场规则与事前申报不一致"):
+        settle(
+            Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+            cancellations=set(), excluded=False,
+        )
 
 
 def test_actual_suspension_zero_fills_before_a_flawed_bar_is_matched():

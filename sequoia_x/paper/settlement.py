@@ -365,6 +365,9 @@ def submission_gaps(
         if terms.rules is None:
             gaps.append(f"{order.symbol}:{terms.side}:missing_submission_rules")
             continue
+        if (terms.rules.symbol, terms.rules.effective_date) != (order.symbol, terms.session):
+            gaps.append(f"{order.symbol}:{terms.side}:state_date_or_symbol_mismatch")
+            continue
         lot = positions.get(order.signal_id)
         acquired_on = lot.acquired_on if lot is not None else None
         if terms.side == "buy" and terms.strategy_buy_limit is not None:
@@ -484,9 +487,10 @@ def _match(
     frozen_state = terms.rules
     if frozen_state is None or state is None:
         raise ReconciliationError(f"{order.symbol}: 已申报订单缺少与行情可核对的申报规则")
-    # 停牌可以在申报后才发生。限价、板块和数量单位等口径须与事前规则一致。
-    if frozen_state.model_dump(exclude={"available_on", "suspended"}) != state.model_dump(
-        exclude={"available_on", "suspended"}
+    if (
+        (state.symbol, state.effective_date) != (order.symbol, terms.session)
+        or (frozen_state.symbol, frozen_state.effective_date) != (order.symbol, terms.session)
+        or state.available_on > state.effective_date
     ):
         raise ReconciliationError(f"{order.symbol}: 实际市场规则与事前申报不一致")
     if terms.side == "buy" and lot is not None:
@@ -507,6 +511,10 @@ def _match(
             market_state=state,
             released_cash=cash_amount(fill.released_cash),
         )
+    if frozen_state.model_dump(exclude={"available_on", "suspended"}) != state.model_dump(
+        exclude={"available_on", "suspended"}
+    ):
+        raise ReconciliationError(f"{order.symbol}: 实际市场规则与事前申报不一致")
     budget = cash_amount(terms.submission_reserved_cash or 0) if terms.side == "buy" else fee_cash
     if terms.side == "buy" and terms.strategy_buy_limit is not None:
         try:

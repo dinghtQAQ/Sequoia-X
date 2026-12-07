@@ -1,6 +1,7 @@
 """每日计划的输入与冻结输出；价格是申报条件，不是成交承诺。"""
 
 from datetime import date, datetime
+from decimal import Decimal
 from hashlib import sha256
 from typing import Literal
 
@@ -92,6 +93,14 @@ class MarketSnapshot(FrozenModel):
 class TargetExitTier(FrozenModel):
     price: float = Field(gt=0, allow_inf_nan=False)
     remaining_quantity: int = Field(ge=0)
+    unrounded_price: Decimal | None = Field(default=None, gt=0)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.unrounded_price is None:
+            payload.pop("unrounded_price", None)
+        return payload
 
     @field_validator("price")
     @classmethod
@@ -106,18 +115,26 @@ class TargetExitProjection(FrozenModel):
     upper: TargetExitTier | None = None
     fallback_reason: str | None = Field(default=None, min_length=1)
     reference_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    exact_reference_price: Decimal | None = Field(default=None, gt=0)
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
         if self.reference_price is None:
             payload.pop("reference_price", None)
+        if self.exact_reference_price is None:
+            payload.pop("exact_reference_price", None)
         return payload
 
     @model_validator(mode="after")
     def complete(self) -> "TargetExitProjection":
         if self.fallback_reason:
-            if self.lower is not None or self.upper is not None or self.reference_price is not None:
+            if any(
+                value is not None
+                for value in (
+                    self.lower, self.upper, self.reference_price, self.exact_reference_price
+                )
+            ):
                 raise ValueError("回退的持仓不能同时提供目标档位")
         elif self.lower is None or self.upper is None or self.lower.price > self.upper.price:
             raise ValueError("须提供按目标价升序的两档卖出状态")

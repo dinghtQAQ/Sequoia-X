@@ -121,12 +121,15 @@ def project_exit_targets(position: AccountPosition, targets: PaperExitTargets) -
     def project(name: Literal["lower", "upper"]) -> TargetExitTier:
         tier = targets.tier(name)
         return TargetExitTier(
-            price=float(tier.limit_price), remaining_quantity=tier.remaining_quantity
+            price=float(tier.limit_price),
+            remaining_quantity=tier.remaining_quantity,
+            unrounded_price=tier.unrounded_price,
         )
 
     target = TargetExitProjection(
         reference_price=float(targets.reference_price),
         lower=project("lower"),
         upper=project("upper"),
+        exact_reference_price=targets.reference_price,
     )
     return position.model_copy(update={"target_exit": target})

@@ -43,11 +43,11 @@ def _ceil_cent(value: Decimal) -> Decimal:
     return value.quantize(QUOTE_TICK, rounding=ROUND_CEILING)
 
 
-def _quantile(ordered: list[Decimal], fraction: float) -> Decimal:
+def _quantile(ordered: list[Decimal], fraction: Decimal) -> Decimal:
     position = (len(ordered) - 1) * fraction
     lower_index = int(position)
     upper_index = min(len(ordered) - 1, lower_index + 1)
-    weight = Decimal(str(position - lower_index))
+    weight = position - lower_index
     return ordered[lower_index] + (ordered[upper_index] - ordered[lower_index]) * weight
 
 
@@ -139,8 +139,10 @@ def compute_flag_exit_target(
     if not above:
         return FlagExitTarget(reason="no_resistance_above_entry")
 
-    raw_lower = max(reference * Decimal("1.03"), _quantile(above, 0.75))
-    raw_upper = max(raw_lower + QUOTE_TICK, reference * Decimal("1.06"), _quantile(above, 0.95))
+    raw_lower = max(reference * Decimal("1.03"), _quantile(above, Decimal("0.75")))
+    raw_upper = max(
+        raw_lower + QUOTE_TICK, reference * Decimal("1.06"), _quantile(above, Decimal("0.95"))
+    )
     lower = _ceil_cent(raw_lower)
     upper = max(lower + QUOTE_TICK, _ceil_cent(raw_upper))
     lower_quantity = max(1, quantity // (2 * lot_size)) * lot_size

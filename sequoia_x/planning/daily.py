@@ -476,6 +476,9 @@ def _frozen_target_tiers(
         upper_price=close_upper.price,
         lower_quantity=close_lower.remaining_quantity,
         upper_quantity=close_upper.remaining_quantity,
+        exact_reference_price=close_target.exact_reference_price,
+        lower_unrounded_price=close_lower.unrounded_price,
+        upper_unrounded_price=close_upper.unrounded_price,
     )
     if market and session and any(
         action.symbol == position.symbol and action.ex_date == session

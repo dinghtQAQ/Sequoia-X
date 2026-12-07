@@ -207,6 +207,48 @@ def test_paper_rejects_an_unrecognized_legacy_planner(tmp_path, monkeypatch):
     assert all(item.entry_observation is None for item in continued.items)
 
 
+def test_ex_date_resubmits_both_tiers_from_unrounded_prices(tmp_path):
+    signal = SIGNAL + 3
+    entry = signal + 2
+    ex_session = CALENDAR[entry + 1]
+    bars = {
+        CALENDAR[signal]: {"volume": 100},
+        CALENDAR[entry - 1]: {"close": 18.02},
+        CALENDAR[entry]: {"open": 17.8, "volume": 70_000},
+        ex_session: {"open": 19.20, "high": 19.50, "volume": 100_000},
+    }
+    dividend = CorporateAction(
+        symbol=SYMBOL, ex_date=ex_session, available_on=CALENDAR[entry],
+        cash_per_share=0.0095, pay_date=ex_session,
+    )
+    account, clock, plans = paper_run(tmp_path, first_index=signal)
+    for index in range(signal, entry):
+        market = market_history(index, bars, {})
+        close(account, clock, plans, market)
+        submit(account, clock, plans, market)
+
+    market = market_history(entry, bars, {})
+    bought, _ = close(account, clock, plans, market)
+    lot, = bought.lots
+    assert lot.exit_targets is not None
+    assert lot.exit_targets.upper.unrounded_price == Decimal("18.8892")
+    assert lot.exit_targets.upper.limit_price == Decimal("18.89")
+
+    batch = submit(account, clock, plans, market.model_copy(update={
+        "snapshot": market.snapshot.model_copy(update={"actions": (dividend,)}),
+    }))
+    assert [(order.exit_target_tier, order.terms.limit_price) for order in batch.orders] == [
+        ("lower", 18.50), ("upper", 18.88),
+    ]
+    sold, _ = close(
+        account, clock, plans, market_history(entry + 1, bars, {}, actions=(dividend,))
+    )
+    assert [(result.order.exit_target_tier, result.status) for result in sold.orders] == [
+        ("lower", "filled"), ("upper", "filled"),
+    ]
+    assert sold.account.positions == ()
+
+
 def test_day_sixty_expires_targets_even_if_next_auction_is_suspended(tmp_path):
     signal = SIGNAL + 3
     entry = SIGNAL + 5

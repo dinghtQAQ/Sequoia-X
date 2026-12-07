@@ -52,6 +52,18 @@ def test_targets_interpolate_resistance_strictly_above_actual_fill() -> None:
     assert (target.lower_quantity, target.upper_quantity) == (100, 200)
 
 
+def test_q95_on_a_cent_does_not_round_up_an_extra_tick() -> None:
+    snapshot = _snapshot((10.0,) * 40 + (11.0,) * 19 + (11.20,))
+
+    target = compute_flag_exit_target(
+        snapshot, symbol=SYMBOL, acquired_on=ACQUIRED_ON,
+        entry_price=10, quantity=200, lot_size=100,
+    )
+
+    assert target.upper_unrounded_price == Decimal("11.01")
+    assert target.upper_price == 11.01
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
