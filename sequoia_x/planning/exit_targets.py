@@ -4,6 +4,8 @@ from datetime import date
 from decimal import ROUND_CEILING, Decimal
 from math import isfinite
 
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
+
 from sequoia_x.research.dataset import CorporateAction, DatasetSnapshot
 from sequoia_x.research.protocol import FrozenModel
 
@@ -20,6 +22,17 @@ class FlagExitTarget(FrozenModel):
     lower_quantity: int = 0
     upper_quantity: int = 0
     reason: str | None = None
+    exact_reference_price: Decimal | None = Field(default=None, gt=0)
+    lower_unrounded_price: Decimal | None = Field(default=None, gt=0)
+    upper_unrounded_price: Decimal | None = Field(default=None, gt=0)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        for field in ("exact_reference_price", "lower_unrounded_price", "upper_unrounded_price"):
+            if getattr(self, field) is None:
+                payload.pop(field, None)
+        return payload
 
 
 class _Fallback(Exception):
@@ -137,6 +150,9 @@ def compute_flag_exit_target(
         upper_price=float(upper),
         lower_quantity=lower_quantity,
         upper_quantity=quantity - lower_quantity,
+        exact_reference_price=reference,
+        lower_unrounded_price=raw_lower,
+        upper_unrounded_price=raw_upper,
     )
 
 
@@ -157,7 +173,9 @@ def adjust_flag_exit_target(
     if (symbol, session) in KNOWN_UNSUPPORTED_ACTIONS:
         return FlagExitTarget(reason="known_unsupported_corporate_action")
     actions = [
-        action for action in snapshot.actions if action.symbol == symbol and action.ex_date == session
+        action
+        for action in snapshot.actions
+        if action.symbol == symbol and action.ex_date == session
     ]
     if any(action.available_on > session for action in actions):
         return FlagExitTarget(reason="corporate_action_not_known_at_session")
@@ -181,9 +199,20 @@ def adjust_flag_exit_target(
         return FlagExitTarget(reason="non_lot_or_inconsistent_corporate_action_quantity")
     if target.reference_price is None or target.lower_price is None or target.upper_price is None:
         return FlagExitTarget(reason="invalid_corporate_action_target")
-    reference = (Decimal(str(target.reference_price)) - cash) / multiplier
-    raw_lower = (Decimal(str(target.lower_price)) - cash) / multiplier
-    raw_upper = (Decimal(str(target.upper_price)) - cash) / multiplier
+    if not actions:
+        if not 0 < target.reference_price < target.lower_price < target.upper_price:
+            return FlagExitTarget(reason="invalid_corporate_action_target")
+        return target.model_copy(update={
+            "lower_quantity": int(lower_quantity),
+            "upper_quantity": int(upper_quantity),
+        })
+
+    reference_basis = target.exact_reference_price or Decimal(str(target.reference_price))
+    lower_basis = target.lower_unrounded_price or Decimal(str(target.lower_price))
+    upper_basis = target.upper_unrounded_price or Decimal(str(target.upper_price))
+    reference = (reference_basis - cash) / multiplier
+    raw_lower = (lower_basis - cash) / multiplier
+    raw_upper = (upper_basis - cash) / multiplier
     if not all(value.is_finite() and value > 0 for value in (reference, raw_lower, raw_upper)):
         return FlagExitTarget(reason="invalid_corporate_action_target")
     lower = _ceil_cent(raw_lower)
@@ -196,4 +225,7 @@ def adjust_flag_exit_target(
         upper_price=float(upper),
         lower_quantity=int(lower_quantity),
         upper_quantity=int(upper_quantity),
+        exact_reference_price=reference,
+        lower_unrounded_price=raw_lower,
+        upper_unrounded_price=raw_upper,
     )

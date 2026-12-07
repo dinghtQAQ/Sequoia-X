@@ -1,12 +1,18 @@
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 
-from sequoia_x.planning.exit_targets import adjust_flag_exit_target, compute_flag_exit_target
+from sequoia_x.paper.models import PaperExitTargets
+from sequoia_x.planning.exit_targets import (
+    FlagExitTarget,
+    adjust_flag_exit_target,
+    compute_flag_exit_target,
+)
 from sequoia_x.research.dataset import CorporateAction, DailyBar, DatasetManifest, DatasetSnapshot
 
 SYMBOL = "600001"
-SESSIONS = tuple(date(2026, 5, 15) + timedelta(days=index) for index in range(62))
+SESSIONS = tuple(date(2026, 5, 15) + timedelta(days=index) for index in range(63))
 ACQUIRED_ON = SESSIONS[60]
 
 
@@ -164,6 +170,105 @@ def test_ex_date_adjusts_only_unfilled_tiers() -> None:
     assert adjusted.reference_price == 4.50
     assert (adjusted.lower_price, adjusted.upper_price) == (5.50, 5.51)
     assert (adjusted.lower_quantity, adjusted.upper_quantity) == (0, 400)
+
+
+def test_consecutive_dividends_adjust_from_unrounded_targets_after_reload() -> None:
+    first, second = SESSIONS[-2:]
+    dividends = tuple(
+        CorporateAction(
+            symbol=SYMBOL, ex_date=session, available_on=session,
+            cash_per_share=0.006, pay_date=session,
+        )
+        for session in (first, second)
+    )
+    snapshot = _snapshot((12.0,) * 60).model_copy(update={"actions": dividends})
+    target = compute_flag_exit_target(
+        snapshot, symbol=SYMBOL, acquired_on=ACQUIRED_ON,
+        entry_price=10, quantity=300, lot_size=100,
+    )
+
+    assert (target.lower_price, target.upper_price) == (12.00, 12.01)
+    first_adjustment = adjust_flag_exit_target(
+        snapshot, symbol=SYMBOL, session=first, target=target,
+        lower_remaining_quantity=0, upper_remaining_quantity=200, quantity=200, lot_size=100,
+    )
+    assert (first_adjustment.lower_price, first_adjustment.upper_price) == (12.00, 12.01)
+
+    second_adjustment = adjust_flag_exit_target(
+        snapshot, symbol=SYMBOL, session=second,
+        target=FlagExitTarget.model_validate_json(first_adjustment.model_dump_json()),
+        lower_remaining_quantity=0, upper_remaining_quantity=200, quantity=200, lot_size=100,
+    )
+
+    assert second_adjustment.reason is None
+    assert (second_adjustment.lower_price, second_adjustment.upper_price) == (11.99, 12.00)
+    assert (second_adjustment.lower_quantity, second_adjustment.upper_quantity) == (0, 200)
+
+
+def test_first_ex_date_uses_prices_before_initial_quote_rounding() -> None:
+    session = SESSIONS[-1]
+    dividend = CorporateAction(
+        symbol=SYMBOL, ex_date=session, available_on=session,
+        cash_per_share=0.006, pay_date=session,
+    )
+    snapshot = _snapshot((12.004,) * 60).model_copy(update={"actions": (dividend,)})
+    target = compute_flag_exit_target(
+        snapshot, symbol=SYMBOL, acquired_on=ACQUIRED_ON,
+        entry_price=10, quantity=200, lot_size=100,
+    )
+    assert (target.lower_price, target.upper_price) == (12.01, 12.02)
+
+    adjusted = adjust_flag_exit_target(
+        snapshot, symbol=SYMBOL, session=session, target=target,
+        lower_remaining_quantity=100, upper_remaining_quantity=100, quantity=200, lot_size=100,
+    )
+
+    assert adjusted.reason is None
+    assert (adjusted.lower_price, adjusted.upper_price) == (12.00, 12.01)
+
+
+def test_paper_target_archive_accepts_legacy_json_and_preserves_unrounded_prices() -> None:
+    legacy_payload = {
+        "method": "resistance_60_75_95",
+        "reference_price": "9.994",
+        "lower": {"limit_price": "12.00", "remaining_quantity": 0},
+        "upper": {"limit_price": "12.01", "remaining_quantity": 200},
+    }
+    legacy = PaperExitTargets.model_validate(legacy_payload)
+    assert legacy.model_dump(mode="json") == legacy_payload
+
+    saved = PaperExitTargets.model_validate({
+        **legacy_payload,
+        "lower": {"limit_price": "12.00", "remaining_quantity": 0, "unrounded_price": "11.994"},
+        "upper": {"limit_price": "12.01", "remaining_quantity": 200, "unrounded_price": "12.004"},
+    })
+    loaded = PaperExitTargets.model_validate_json(saved.model_dump_json())
+
+    assert loaded.reference_price == Decimal("9.994")
+    assert loaded.lower.unrounded_price == Decimal("11.994")
+    assert loaded.upper.unrounded_price == Decimal("12.004")
+    assert loaded.remaining_quantity == 200
+
+
+def test_ex_date_falls_back_if_adjusted_quotes_coincide() -> None:
+    session = SESSIONS[-1]
+    action = CorporateAction(
+        symbol=SYMBOL, ex_date=session, available_on=session,
+        cash_per_share=0.015, share_multiplier=2, pay_date=session,
+    )
+    snapshot = _snapshot((12.0,) * 60).model_copy(update={"actions": (action,)})
+    target = compute_flag_exit_target(
+        snapshot, symbol=SYMBOL, acquired_on=ACQUIRED_ON,
+        entry_price=10, quantity=200, lot_size=100,
+    )
+
+    adjusted = adjust_flag_exit_target(
+        snapshot, symbol=SYMBOL, session=session, target=target,
+        lower_remaining_quantity=100, upper_remaining_quantity=100, quantity=400, lot_size=100,
+    )
+
+    assert adjusted.reason == "invalid_corporate_action_target"
+    assert (adjusted.lower_price, adjusted.upper_price) == (None, None)
 
 
 @pytest.mark.parametrize(

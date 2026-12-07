@@ -110,6 +110,14 @@ class PaperOrderResult(FrozenModel):
 class PaperExitTarget(FrozenModel):
     limit_price: Money = Field(gt=0)
     remaining_quantity: int = Field(ge=0, multiple_of=100)
+    unrounded_price: Decimal | None = Field(default=None, gt=0)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.unrounded_price is None:
+            payload.pop("unrounded_price", None)
+        return payload
 
 
 class PaperExitTargets(FrozenModel):
