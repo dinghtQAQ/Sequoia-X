@@ -442,9 +442,10 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
 
 def _opening_order_priority(order: PaperOrder) -> tuple[int, str, int]:
     if order.terms.side == "buy":
+        return (2, "", 0)
+    if order.exit_target_tier is None:
         return (1, "", 0)
-    tier = {"lower": 0, "upper": 1, None: 2}[order.exit_target_tier]
-    return (0, order.signal_id, tier)
+    return (0, order.signal_id, int(order.exit_target_tier == "upper"))
 
 
 def _suspended_fill(order: PaperOrder, state: SecurityState) -> FillAttempt:

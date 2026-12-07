@@ -615,6 +615,27 @@ def test_target_sells_follow_per_signal_order_and_share_symbol_capacity():
     ]
 
 
+def test_ordinary_sells_keep_submission_order_when_competing_for_capacity():
+    market = opening_market()
+    first = position().model_copy(update={"signal_id": "z-first", "exit_targets": None})
+    second = position().model_copy(update={"signal_id": "a-second", "exit_targets": None})
+    settled = settle(
+        Decimal(10000),
+        (first, second),
+        (sell_order(first, market), sell_order(second, market)),
+        market,
+        ON,
+        EXECUTION,
+        cancellations=set(),
+        excluded=False,
+    )
+
+    assert [result.order.signal_id for result in settled.orders] == ["z-first", "a-second"]
+    first_fill, second_fill = (result.fill for result in settled.orders)
+    assert first_fill is not None and first_fill.quantity == 300
+    assert second_fill is not None and second_fill.quantity == 0
+
+
 def test_target_fee_cash_is_shared_without_using_same_batch_proceeds():
     tiny = "600002"
     market = market_for(symbols=(SYMBOL, tiny)).snapshot

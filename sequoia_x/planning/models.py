@@ -136,7 +136,7 @@ class TargetExitProjection(FrozenModel):
                 )
             ):
                 raise ValueError("回退的持仓不能同时提供目标档位")
-        elif self.lower is None or self.upper is None or self.lower.price > self.upper.price:
+        elif self.lower is None or self.upper is None or self.lower.price >= self.upper.price:
             raise ValueError("须提供按目标价升序的两档卖出状态")
         elif self.reference_price is not None and self.reference_price >= self.lower.price:
             raise ValueError("目标卖价须高于买入参考价")

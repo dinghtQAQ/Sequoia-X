@@ -22,6 +22,14 @@ from tests.test_flag_rebound_operation import CALENDAR, SIGNAL, STUDY, SYMBOL, m
 from tests.test_planning import ZONE, account_for
 
 
+def test_target_projection_rejects_equal_quotes():
+    with pytest.raises(ValueError, match="按目标价升序"):
+        TargetExitProjection(
+            lower=TargetExitTier(price=10.34, remaining_quantity=100),
+            upper=TargetExitTier(price=10.34, remaining_quantity=100),
+        )
+
+
 def position_for(**changes):
     return AccountPosition(
         **{
