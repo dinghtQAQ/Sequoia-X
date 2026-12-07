@@ -33,12 +33,16 @@ def _paper_targets(target: FlagExitTarget) -> PaperExitTargets | str:
     assert target.reference_price is not None
     assert target.lower_price is not None and target.upper_price is not None
     return PaperExitTargets(
-        reference_price=Decimal(str(target.reference_price)),
+        reference_price=target.exact_reference_price or Decimal(str(target.reference_price)),
         lower=PaperExitTarget(
-            limit_price=Decimal(str(target.lower_price)), remaining_quantity=target.lower_quantity
+            limit_price=Decimal(str(target.lower_price)),
+            remaining_quantity=target.lower_quantity,
+            unrounded_price=target.lower_unrounded_price,
         ),
         upper=PaperExitTarget(
-            limit_price=Decimal(str(target.upper_price)), remaining_quantity=target.upper_quantity
+            limit_price=Decimal(str(target.upper_price)),
+            remaining_quantity=target.upper_quantity,
+            unrounded_price=target.upper_unrounded_price,
         ),
     )
 
@@ -86,6 +90,9 @@ def adjust_exit_targets(
             upper_price=float(targets.upper.limit_price),
             lower_quantity=targets.lower.remaining_quantity,
             upper_quantity=targets.upper.remaining_quantity,
+            exact_reference_price=targets.reference_price,
+            lower_unrounded_price=targets.lower.unrounded_price,
+            upper_unrounded_price=targets.upper.unrounded_price,
         ),
         lower_remaining_quantity=targets.lower.remaining_quantity,
         upper_remaining_quantity=targets.upper.remaining_quantity,

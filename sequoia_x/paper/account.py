@@ -13,6 +13,7 @@ from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_
 from sequoia_x.planning.daily import (
     MARKET_ZONE,
     OPENING_AUCTION_START,
+    PRE_TARGET_OPERATOR_PLANNER,
     generate_plan,
     is_pre_target_operator_plan,
     planner_fingerprint,
@@ -823,7 +824,8 @@ class PaperAccount:
             if close_plan.plan.planner_fingerprint != planner_fingerprint() and not (
                 (
                     isinstance(frozen_reference, PaperBaseline)
-                    and close_plan.plan.planner_fingerprint == _PRE_REBOUND_PLANNER
+                    and close_plan.plan.planner_fingerprint
+                    in (_PRE_REBOUND_PLANNER, PRE_TARGET_OPERATOR_PLANNER)
                 )
                 or (
                     frozen_reference == FLAG_REBOUND
