@@ -214,11 +214,11 @@ def adjust_lots(
                 if adjusted is not None:
                     if adjusted != targets and not ex_date:
                         raise ReconciliationError(f"{lot.symbol}: 无公司行动不能修改止盈档位")
-                    if (
-                        (not targets.lower.remaining_quantity and adjusted.lower.remaining_quantity)
-                        or (
-                            not targets.upper.remaining_quantity
-                            and adjusted.upper.remaining_quantity
+                    if any(
+                        not before_tier.remaining_quantity and after_tier.remaining_quantity
+                        for before_tier, after_tier in (
+                            (targets.lower, adjusted.lower),
+                            (targets.upper, adjusted.upper),
                         )
                     ):
                         raise ReconciliationError(
@@ -285,20 +285,29 @@ def quote_target_sell(
         acquired_on=acquired_on,
         used_volume=used_volume,
     )
-    if not fill.submitted_quantity or state is None:
+    if state is None:
         return fill
     assert state.limit_down is not None and state.limit_up is not None
-    limit = max(target_price, Decimal(str(state.limit_down)))
-    if limit > Decimal(str(state.limit_up)):
+    if not fill.submitted_quantity:
+        return fill.model_copy(update={"limit_price": float(target_price)})
+    if target_price > Decimal(str(state.limit_up)):
+        if fill.reason in {"not_tradable", "t_plus_one", "open_at_limit_down"}:
+            return fill.model_copy(update={"limit_price": float(target_price)})
         return FillAttempt(
             session=fill.session,
             symbol=fill.symbol,
             side="sell",
             requested_quantity=quantity,
+            submitted_quantity=quantity,
             unsubmitted_quantity=quantity,
-            limit_price=float(limit),
+            limit_price=float(target_price),
             reason=TARGET_ABOVE_LIMIT_UP,
+            released_quantity=quantity,
         )
+    limit = max(target_price, Decimal(str(state.limit_down)))
+    fill = fill.model_copy(update={"limit_price": float(limit)})
+    if fill.submitted_quantity != quantity:
+        raise ReconciliationError(f"{fill.symbol}: 止盈卖单申报数量不能改变")
     if fill.price is not None and Decimal(str(fill.price)) < limit:
         return FillAttempt(
             session=fill.session,
@@ -312,7 +321,7 @@ def quote_target_sell(
             limit_price=float(limit),
             reason=OPENING_BELOW_TARGET,
         )
-    return fill.model_copy(update={"limit_price": float(limit)})
+    return fill
 
 
 def submission_gaps(
@@ -396,7 +405,7 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
             ):
                 raise ReconciliationError(f"{order.symbol}: 止盈订单重复或数量与档位余量不符")
             seen_tiers.add(key)
-        elif lot is not None and lot.exit_targets is not None:
+        elif lot is not None and lot.exit_targets is not None and terms.requested_quantity:
             raise ReconciliationError(f"{order.symbol}: 原期限卖单须先结束止盈档位")
         quantities[order.signal_id] += terms.planned_quantity
         if terms.planned_quantity and (
@@ -467,11 +476,14 @@ def _match(
             raise ReconciliationError(f"{order.symbol}: {error}") from error
     elif order.exit_target_tier is not None:
         assert lot is not None and lot.exit_targets is not None
+        target = lot.exit_targets.tier(order.exit_target_tier).limit_price
+        if terms.limit_price is not None and Decimal(str(terms.limit_price)) != target:
+            raise ReconciliationError(f"{order.symbol}: 止盈订单限价与冻结档位不一致")
         fill = quote_target_sell(
             bar,
             frozen_state,
             terms.requested_quantity,
-            lot.exit_targets.tier(order.exit_target_tier).limit_price,
+            target,
             execution,
             acquired_on=lot.acquired_on,
             used_volume=used_volume,
@@ -489,7 +501,31 @@ def _match(
             used_volume=used_volume,
         )
     if state.suspended and bar is None:
-        fill = fill.model_copy(update={"reason": "not_tradable"})
+        fill = fill.model_copy(
+            update={"reason": "not_tradable", "limit_price": terms.limit_price}
+        )
+    if state.suspended and order.exit_target_tier is not None:
+        if fill.quantity:
+            raise ReconciliationError(f"{order.symbol}: 停牌时不能成交")
+        fill = fill.model_copy(
+            update={
+                "reason": "not_tradable",
+                "limit_price": terms.limit_price,
+                "submitted_quantity": terms.planned_quantity,
+                "unsubmitted_quantity": terms.requested_quantity - terms.planned_quantity,
+                "reserved_quantity": terms.planned_quantity,
+                "released_quantity": terms.planned_quantity,
+            }
+        )
+    if fill.reason == TARGET_ABOVE_LIMIT_UP:
+        return PaperOrderResult(
+            order=order,
+            status="rejected",
+            reasons=(fill.reason,),
+            fill=fill,
+            market_bar=bar,
+            market_state=state,
+        )
     if (
         fill.submitted_quantity != terms.planned_quantity
         or fill.limit_price != terms.limit_price
