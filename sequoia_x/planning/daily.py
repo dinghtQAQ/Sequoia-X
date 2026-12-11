@@ -855,11 +855,16 @@ def generate_plan(
     version = active.strategy_version if active else None
     trading = active.trading if active else None
     selection = active.selection if active else None
-    ordering = (
-        f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
-        if selection
-        else "无通过策略，不提供收益排序"
-    )
+    if selection and selection.selection == "flag_consolidation_10d_asc":
+        ordering = (
+            f"已冻结 FLAG 十日整理宽度升序（seed={selection.seed}），未验证收益排序"
+        )
+    elif selection:
+        ordering = (
+            f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
+        )
+    else:
+        ordering = "无通过策略，不提供收益排序"
     parts = _split_snapshot(market.snapshot) if market else {}
     bars: dict[str, DailyBar] = {}
     observations: dict[str, Observation] = {}

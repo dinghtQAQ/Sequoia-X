@@ -65,6 +65,7 @@ class EntryRule(FrozenModel):
     entry_offset_bps: Literal[-200, 200] | None = None
     limit_price_cny: Decimal | None = Field(default=None, gt=0, decimal_places=2)
     rebound_bps: Literal[200] | None = None
+    require_up_close: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -109,6 +110,8 @@ class EntryRule(FrozenModel):
                 raise ValueError("反弹入场必须设置 200 bps 的反弹幅度")
         elif self.rebound_bps is not None:
             raise ValueError("其他入场规则不能设置 rebound_bps")
+        if self.require_up_close and self.kind != "rebound_close":
+            raise ValueError("仅收盘反弹确认可要求收盘价高于前一交易日")
         return self
 
     @model_serializer(mode="wrap")
@@ -118,6 +121,8 @@ class EntryRule(FrozenModel):
         for name in ("entry_offset_bps", "limit_price_cny", "rebound_bps"):
             if payload.get(name) is None:
                 payload.pop(name, None)
+        if not self.require_up_close:
+            payload.pop("require_up_close", None)
         return payload
 
     @property
@@ -202,6 +207,7 @@ class EntryRuleObserver:
             calendar_index + 1 : calendar_index + 1 + rule.wait_sessions
         ]
         last_observed = signal_date
+        previous_close = anchor_bar.close
         for session in observations:
             if session > through:
                 return EntryRuleObservation("cutoff", ENTRY_RULE_REPLAY_CUTOFF, last_observed)
@@ -219,8 +225,10 @@ class EntryRuleObserver:
                 for action in self.actions.get(symbol, ())
             ):
                 return EntryRuleObservation("cancelled", ENTRY_RULE_EX_DATE, session)
-            assert bar is not None and state is not None
-            if self._triggers(rule, anchor_bar, bar):
+            assert bar is not None and bar.close is not None and state is not None
+            if self._triggers(rule, anchor_bar, bar) and (
+                not rule.require_up_close or bar.close > previous_close
+            ):
                 if rule.kind == "rebound_close":
                     assert bar.close is not None
                     return self._limited_trigger(session, bar, state, Decimal(str(bar.close)))
@@ -233,6 +241,7 @@ class EntryRuleObserver:
                     trigger_state=state,
                 )
             last_observed = session
+            previous_close = bar.close
         if len(observations) < rule.wait_sessions:
             return EntryRuleObservation("cutoff", ENTRY_RULE_REPLAY_CUTOFF, last_observed)
         return EntryRuleObservation("cancelled", ENTRY_RULE_NO_TRIGGER, last_observed)

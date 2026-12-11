@@ -32,16 +32,29 @@ IMPLEMENTATION_VERSION = "shared-account-limit-v1"
 
 
 class PortfolioPolicy(FrozenModel):
-    """每日名额和中性选择必须在看结果前通过哈希绑定研究协议。"""
+    """每日名额和排序规则在看结果前通过哈希绑定。"""
 
     daily_entry_slots: int = Field(gt=0)
-    selection: Literal["symbol_order", "seeded_shuffle"]
+    selection: Literal["symbol_order", "seeded_shuffle", "flag_consolidation_10d_asc"]
     seed: int = Field(ge=0)
 
     def ordered_signals(self, signals: Iterable[Signal], session: date) -> list[Signal]:
         candidates = sorted(signals, key=lambda signal: (signal.symbol, signal.signal_id))
         if self.selection == "seeded_shuffle":
             random.Random(f"{self.seed}:{session.isoformat()}").shuffle(candidates)
+        elif self.selection == "flag_consolidation_10d_asc":
+            def width(signal: Signal) -> float:
+                if signal.strategy != "flag" or signal.signal_date > session:
+                    raise ValueError("十日窄幅排序只接受截至当日已形成的 FLAG 信号")
+                ratio = signal.features.get("consolidation_ratio")
+                return (
+                    ratio
+                    if ratio is not None and isfinite(ratio) and ratio >= 1
+                    else float("inf")
+                )
+
+            # 分数并列或缺数时保留预先确定的代码、信号 ID 顺序。
+            candidates.sort(key=width)
         return candidates
 
     @property

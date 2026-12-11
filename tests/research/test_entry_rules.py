@@ -1525,3 +1525,74 @@ def test_entry_fee_binding_requires_a_complete_tuple_item(protocol_data: dict) -
             signals=(signal,),
             entry_rule=rule,
         )
+
+
+def test_up_close_waits_for_both_conditions_and_attempts_only_the_next_open(protocol_data):
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(
+        symbols=("AAA", "BBB"),
+        changes={
+            (0, "AAA"): {"close": 10.50, "high": 10.50},
+            (1, "AAA"): {"low": 9.75},  # 反弹但比昨日下跌
+            (2, "AAA"): {"low": 9.75},  # 反弹但与昨日相等
+            (2, "BBB"): {"close": 10.90, "high": 10.90},
+            (3, "AAA"): {"low": 10, "close": 10.20, "high": 10.20},
+            (4, "AAA"): {"open": 10.30, "high": 10.40},
+        },
+    )
+    d0, d1, d2, d3, d4 = sample.calendar[:5]
+    legacy = EntryRule(kind="rebound_close", rebound_bps=200)
+    strict = EntryRule(kind="rebound_close", rebound_bps=200, require_up_close=True)
+    observer = EntryRuleObserver(sample)
+    assert observer.observe(legacy, symbol="AAA", signal_date=d0, through=d4).trigger_date == d1
+    assert observer.observe(strict, symbol="AAA", signal_date=d0, through=d2).status == "cutoff"
+    assert observer.observe(strict, symbol="AAA", signal_date=d0, through=d4).trigger_date == d3
+    (buy,) = _replay_entry_rule(protocol_data, sample, strict).orders
+    assert (buy.created_on, buy.scheduled_for, buy.limit_price) == (d3, d4, 10.20)
+    assert buy.attempt_count == 1 and buy.filled_quantity == 0
+    assert "open_above_buy_limit" in buy.reason
+    assert legacy.policy_id != strict.policy_id
+    assert "require_up_close" not in legacy.model_dump()
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"omit_bars": {(1, "AAA")}}, "entry_rule_missing_bar"),
+    ({"changes": {(1, "AAA"): {"close": None}}}, "entry_rule_invalid_bar"),
+    ({"changes": {(1, "AAA"): {"price_basis": "back_adjusted"}}}, "entry_rule_invalid_bar"),
+    ({"changes": {(1, "AAA"): {"available_on": date(2024, 1, 3)}}}, "entry_rule_late_bar"),
+    ({"state_changes": {(1, "AAA"): {"suspended": True}}}, "entry_rule_invalid_state"),
+    ({"actions": ({"symbol": "AAA", "ex_date": date(2024, 1, 2),
+                   "available_on": date(2024, 1, 1)},)}, "entry_rule_ex_date"),
+])
+def test_up_close_cancels_on_a_gap_or_known_ex_date(changes, reason):
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(**changes)
+    strict = EntryRule(kind="rebound_close", rebound_bps=200, require_up_close=True)
+    result = EntryRuleObserver(sample).observe(
+        strict, symbol="AAA", signal_date=sample.calendar[0], through=sample.calendar[3]
+    )
+    assert (result.status, result.reason, result.resolved_on) == (
+        "cancelled",
+        reason,
+        sample.calendar[1],
+    )
+
+
+def test_up_close_requires_intraday_rebound_and_ignores_future_information():
+    from sequoia_x.research.entry_rules import EntryRule, EntryRuleObserver
+
+    sample = _sample(
+        changes={
+            (1, "AAA"): {"open": 10.1, "low": 10.1, "high": 10.1, "close": 10.1},
+            (2, "AAA"): {"low": 10, "high": 10.5, "close": 10.2},
+        },
+        actions=({"symbol": "AAA", "ex_date": date(2024, 1, 3),
+                  "available_on": date(2024, 1, 4)},),
+    )
+    strict = EntryRule(kind="rebound_close", rebound_bps=200, require_up_close=True)
+    result = EntryRuleObserver(sample).observe(
+        strict, symbol="AAA", signal_date=sample.calendar[0], through=sample.calendar[-1]
+    )
+    assert result.trigger_date == sample.calendar[2]
