@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, time
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
@@ -262,6 +263,23 @@ def test_unavailable_target_is_visible_and_day_sixty_only_uses_original_exit():
             assert exit_item.holding_sessions == 60
             assert order.planned_quantity == 300
             assert order.target_tier is None
+
+
+def test_fallback_reference_can_schedule_day30_reduction_without_fake_tiers():
+    position = position_for(target_exit=TargetExitProjection(
+        fallback_reason="历史高点不完整",
+        reference_price=10.0,
+        exact_reference_price=Decimal("10.00"),
+        reduction_remaining=100,
+    ))
+
+    _, revised = plans_for(position)
+
+    ((_, order),) = exits(revised)
+    assert order.day30_reduction is True
+    assert order.target_tier is None
+    assert order.target_price is None
+    assert order.planned_quantity == 100
 
 
 def test_old_operator_position_still_exits_at_day_sixty_after_version_change(monkeypatch):

@@ -12,19 +12,19 @@ import argparse
 import csv
 import hashlib
 import json
-from datetime import date
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from datetime import date
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import replay  # noqa: E402
-from sequoia_x.research.flag_entry_diagnostics import compare_flag_rankings  # noqa: E402
 
+from sequoia_x.research.flag_entry_diagnostics import compare_flag_rankings  # noqa: E402
 
 RANK = "flag_consolidation_10d_asc"
 CODE = "symbol_order"
@@ -37,6 +37,7 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
 
 VARIANTS = (
     {
@@ -67,7 +68,10 @@ VARIANTS = (
         "require_up_close": False,
         "selection": RANK,
         "lower_floor": 1.03,
-        "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce",
+        "strategy_version": (
+            "flag-rebound-close-v2+flag_consolidation_10d_asc+"
+            "day_strict+day30_reduce"
+        ),
     },
     {
         "name": "day_strict_up",
@@ -87,7 +91,10 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": 1.03,
-        "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce+up_close",
+        "strategy_version": (
+            "flag-rebound-close-v2+flag_consolidation_10d_asc+"
+            "day_strict+day30_reduce+up_close"
+        ),
     },
     {
         "name": "day_strict_code",
@@ -117,7 +124,10 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": 1.03,
-        "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_touch+day30_reduce+up_close",
+        "strategy_version": (
+            "flag-rebound-close-v2+flag_consolidation_10d_asc+"
+            "day_touch+day30_reduce+up_close"
+        ),
     },
     {
         "name": "day_strict_reduce_up_lower08",
@@ -127,7 +137,10 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": LOWER_08,
-        "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce+up_close+lower08",
+        "strategy_version": (
+            "flag-rebound-close-v2+flag_consolidation_10d_asc+"
+            "day_strict+day30_reduce+up_close+lower08"
+        ),
     },
 )
 
@@ -135,15 +148,10 @@ VARIANTS = (
 def acceptance(baseline: dict, candidate: dict) -> dict:
     base = baseline["full_period"]
     cand = candidate["full_period"]
-    annualized_ok = (
-        cand["annualized_net_return"] >= base["annualized_net_return"] - 0.02
-    )
+    annualized_ok = cand["annualized_net_return"] >= base["annualized_net_return"] - 0.02
     drawdown_ok = cand["max_drawdown"] < base["max_drawdown"]
     rolling_ok = candidate["rolling_12m_min"] > baseline["rolling_12m_min"]
-    weak_ok = (
-        candidate["average_weak_capital_ratio"]
-        < baseline["average_weak_capital_ratio"]
-    )
+    weak_ok = candidate["average_weak_capital_ratio"] < baseline["average_weak_capital_ratio"]
     return {
         "annualized_at_most_0_02_lower": annualized_ok,
         "drawdown_strictly_lower": drawdown_ok,
@@ -213,14 +221,25 @@ def write_report(
         "# FLAG 2020-2026 对照报告",
         "",
         f"- 数据目录：`{args.data_dir}`",
-        f"- 行情库：`market.sqlite`",
+        f"- 行情库：`{args.market_db}`",
         f"- 扫描模式：`{'rescan' if args.rescan else 'persisted scan'}`",
-        f"- 扫描起点：`{args.scan_start.isoformat()}`；账户起点：`2020-01-02`；终点：`{args.end.isoformat()}`",
-        f"- 公平基准：`{baseline_name}`；验收门槛：年化最多低 0.02、回撤严格更小、最差滚动 12 个月严格更高、平均弱势资金占用严格更小。",
+        (
+            f"- 扫描起点：`{args.scan_start.isoformat()}`；"
+            f"账户起点：`2020-01-02`；终点：`{args.end.isoformat()}`"
+        ),
+        (
+            f"- 公平基准：`{baseline_name}`；验收门槛：年化最多低 0.02、"
+            "回撤严格更小、最差滚动 12 个月严格更高、"
+            "平均弱势资金占用严格更小。"
+        ),
         "",
         "## 总表",
         "",
-        "| 变体 | 角色 | 目标撮合 | 日30减半 | 收涨确认 | 排序 | 期末净值 | 年化 | 回撤 | 最差滚动12月 | 平均弱势资金 | 胜率 | 平均持有 | 平仓 | 错过大赢家 | 四项 |",
+        (
+            "| 变体 | 角色 | 目标撮合 | 日30减半 | 收涨确认 | 排序 | "
+            "期末净值 | 年化 | 回撤 | 最差滚动12月 | 平均弱势资金 | "
+            "胜率 | 平均持有 | 平仓 | 错过大赢家 | 四项 |"
+        ),
         "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for variant in variants:
@@ -228,8 +247,10 @@ def write_report(
         full = result["full_period"]
         check = acceptances.get(variant["name"])
         lines.append(
-            "| {name} | {role} | {target_matching} | {day30_reduce} | {require_up_close} | {selection} | "
-            "{nav} | {annual} | {drawdown} | {rolling} | {weak} | {win} | {hold} | {closed} | {missed} | {passes} |".format(
+            "| {name} | {role} | {target_matching} | {day30_reduce} | "
+            "{require_up_close} | {selection} | "
+            "{nav} | {annual} | {drawdown} | {rolling} | {weak} | "
+            "{win} | {hold} | {closed} | {missed} | {passes} |".format(
                 name=variant["name"],
                 role=variant["role"],
                 target_matching=variant["target_matching"],
@@ -260,7 +281,8 @@ def write_report(
         for row in result["annual"]:
             lines.append(
                 f"| {row['period']} | {_pct(row['net_return'])} | {_pct(row['max_drawdown'])} | "
-                f"{row['closed_trades']} | {_pct(row['net_win_rate'])} | {_num(row['mean_holding_sessions'])} |"
+                f"{row['closed_trades']} | {_pct(row['net_win_rate'])} | "
+                f"{_num(row['mean_holding_sessions'])} |"
             )
         cash = result["cash_destinations"]
         lines += [
@@ -269,7 +291,8 @@ def write_report(
             f"初始 {cash['initial_capital_cny']:.2f} + 已实现 {cash['realized_net_pnl_cny']:.2f} "
             f"+ 未实现 {cash['open_unrealized_pnl_cny']:.2f} = 期末 {cash['ending_nav_cny']:.2f}；"
             f"期末现金 {cash['final_cash_cny']:.2f}、市值 {cash['final_market_value_cny']:.2f}、"
-            f"应收 {cash['final_receivables_cny']:.2f}、冻结 {cash['final_reserved_cash_cny']:.2f}。",
+            f"应收 {cash['final_receivables_cny']:.2f}、"
+            f"冻结 {cash['final_reserved_cash_cny']:.2f}。",
             "",
         ]
         diagnostics_path = path.parent / variant["name"] / "candidate_diagnostics.csv"
@@ -294,9 +317,7 @@ def write_report(
             )
             unique_big = {}
             for item in all_big:
-                unique_big.setdefault(
-                    (item["symbol"], item["confirmation_date"]), item
-                )
+                unique_big.setdefault((item["symbol"], item["confirmation_date"]), item)
             big = list(unique_big.values())[:5]
             lines.append(
                 f"被筛掉候选 {len(missed)} 个，其中未来 60 日最高价高于策略限价 {profitable} 个；"
@@ -304,7 +325,11 @@ def write_report(
                 f"{len(unique_big)} 个；仅列前 5 个）。"
             )
             if big:
-                lines += ["", "| 错过大赢家 | 确认日 | 未来60日最高涨幅 | 原因 |", "|---|---|---:|---|"]
+                lines += [
+                    "",
+                    "| 错过大赢家 | 确认日 | 未来60日最高涨幅 | 原因 |",
+                    "|---|---|---:|---|",
+                ]
                 for item in big:
                     lines.append(
                         f"| {item['symbol']} | {item['confirmation_date']} | "
@@ -316,7 +341,13 @@ def write_report(
             "## 真实排序竞争与成交差异",
             "",
             f"- 有候选的确认日：{ranking['days']}",
-            f"- 多候选竞争日：{ranking['competition_days']}",
+            f"- 多候选日：{ranking['multi_candidate_days']}",
+            f"- 真正受五仓约束日：{ranking['five_position_constraint_days']}",
+            f"- 真正受资金约束日：{ranking['budget_constraint_days']}",
+            f"- 任一五仓或资金约束日：{ranking['binding_constraint_days']}",
+            f"- 账户路径相同日：{ranking['same_account_state_days']}",
+            f"- 账户路径分叉日：{ranking['path_diverged_days']}",
+            f"- 首次路径分叉：`{ranking['first_path_divergence_date'] or '无'}`",
             f"- 排序变化日：{ranking['rank_changed_days']}",
             f"- 入选集合变化日：{ranking['selected_set_changed_days']}",
             f"- 申报集合变化日：{ranking['submitted_set_changed_days']}",
@@ -332,13 +363,27 @@ def write_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--market-db", type=Path, default=None)
     parser.add_argument("--out-root", type=Path, required=True)
     parser.add_argument("--scan-start", type=date.fromisoformat, default=date(2020, 1, 2))
     parser.add_argument("--end", type=date.fromisoformat, default=date(2026, 12, 10))
     parser.add_argument("--rescan", action="store_true")
     parser.add_argument("--only", default=None)
     args = parser.parse_args()
+
+    if args.data_dir is None and args.market_db is None:
+        raise SystemExit("须提供 --market-db 或兼容的 --data-dir")
+    args.market_db = (
+        (args.market_db if args.market_db is not None else args.data_dir / "market.sqlite")
+        .expanduser()
+        .resolve()
+    )
+    args.data_dir = (
+        args.data_dir.expanduser().resolve() if args.data_dir is not None else args.market_db.parent
+    )
+    if not args.market_db.is_file():
+        raise SystemExit(f"找不到行情数据库：{args.market_db}")
 
     out_root = args.out_root.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -352,6 +397,7 @@ def main() -> None:
     if args.rescan:
         market = replay.MarketInput(
             data_dir=args.data_dir,
+            market_db=args.market_db,
             out_dir=out_root,
             start=args.scan_start,
             end=args.end,
@@ -373,6 +419,7 @@ def main() -> None:
         result = replay.run_variant(
             args.data_dir,
             variant_out,
+            market_db=args.market_db,
             selection=variant["selection"],
             target_matching=variant["target_matching"],
             day30_reduce=variant["day30_reduce"],
@@ -399,40 +446,50 @@ def main() -> None:
 
     baseline_name = "day_strict"
     baseline = results.get(baseline_name)
-    rows = [
-        summary_row(variant, results[variant["name"]], baseline)
-        for variant in variants
-    ]
+    rows = [summary_row(variant, results[variant["name"]], baseline) for variant in variants]
     acceptances = {row["name"]: row for row in rows} if baseline is not None else {}
     write_csv(out_root / "comparison_summary.csv", rows)
 
     ranking = None
-    if (
-        "day_strict_reduce_up" in contexts
-        and "day_strict_reduce_up_code" in contexts
-    ):
+    if "day_strict_reduce_up" in contexts and "day_strict_reduce_up_code" in contexts:
         width_account = contexts["day_strict_reduce_up"][0]
         code_account = contexts["day_strict_reduce_up_code"][0]
         diagnostics = compare_flag_rankings(width_account, code_account)
+        multi_candidate_days = sum(item["multi_candidate"] for item in diagnostics)
         ranking = {
             "days": len(diagnostics),
-            "competition_days": sum(item["candidate_count"] > 1 for item in diagnostics),
-            "rank_changed_days": sum(item["rank_changed"] for item in diagnostics),
-            "selected_set_changed_days": sum(
-                item["selected_set_changed"] for item in diagnostics
+            "competition_days": multi_candidate_days,
+            "multi_candidate_days": multi_candidate_days,
+            "five_position_constraint_days": sum(
+                item["position_slot_constrained"] for item in diagnostics
             ),
+            "budget_constraint_days": sum(item["budget_constrained"] for item in diagnostics),
+            "binding_constraint_days": sum(
+                item["five_position_or_budget_constrained"] for item in diagnostics
+            ),
+            "same_account_state_days": sum(
+                item["same_account_state"] is True for item in diagnostics
+            ),
+            "path_diverged_days": sum(item["same_account_state"] is False for item in diagnostics),
+            "first_path_divergence_date": next(
+                (
+                    item["confirmation_date"]
+                    for item in diagnostics
+                    if item["same_account_state"] is False
+                ),
+                None,
+            ),
+            "rank_changed_days": sum(item["rank_changed"] for item in diagnostics),
+            "selected_set_changed_days": sum(item["selected_set_changed"] for item in diagnostics),
             "submitted_set_changed_days": sum(
                 item["submitted_set_changed"] for item in diagnostics
             ),
-            "filled_set_changed_days": sum(
-                item["filled_set_changed"] for item in diagnostics
-            ),
+            "filled_set_changed_days": sum(item["filled_set_changed"] for item in diagnostics),
             "filled_shares_changed_days": sum(
                 item["filled_shares_changed"] for item in diagnostics
             ),
             "days_with_any_fill_difference": sum(
-                item["filled_set_changed"] or item["filled_shares_changed"]
-                for item in diagnostics
+                item["filled_set_changed"] or item["filled_shares_changed"] for item in diagnostics
             ),
         }
         (out_root / "ranking_diagnostics.json").write_text(
@@ -457,10 +514,10 @@ def main() -> None:
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
         "input_files": {
-            "market.sqlite": {
-                "path": str((args.data_dir / "market.sqlite").resolve()),
-                "bytes": (args.data_dir / "market.sqlite").stat().st_size,
-                "sha256": sha256_file(args.data_dir / "market.sqlite"),
+            args.market_db.name: {
+                "path": str(args.market_db),
+                "bytes": args.market_db.stat().st_size,
+                "sha256": sha256_file(args.market_db),
             },
             "comparison_scan.json": {
                 "path": str(comparison_scan.resolve()),
@@ -469,9 +526,7 @@ def main() -> None:
             },
         },
         "acceptance": {
-            name: acceptance(baseline, results[name])
-            for name in results
-            if baseline is not None
+            name: acceptance(baseline, results[name]) for name in results if baseline is not None
         },
     }
     (out_root / "comparison_summary.json").write_text(

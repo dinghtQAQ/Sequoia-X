@@ -9,7 +9,7 @@ from sequoia_x.research.flag_entry_diagnostics import (
     compare_flag_rank_day,
     compare_flag_rankings,
 )
-from sequoia_x.research.portfolio import PortfolioPolicy
+from sequoia_x.research.portfolio import PortfolioOrder, PortfolioPolicy
 from sequoia_x.research.replay import Signal
 
 
@@ -228,6 +228,11 @@ def test_top_five_selection_orders_only_selected_signal_ids_without_revival(
     day = days[0]
     assert day["confirmation_date"] == confirmation.isoformat()
     assert day["candidate_count"] == len(signals)
+    assert day["multi_candidate"] is True
+    assert day["position_slot_constrained"] is False
+    assert day["budget_constrained"] is False
+    assert day["five_position_or_budget_constrained"] is False
+    assert day["same_account_state"] is True
     assert day["rank_changed"] is True
     assert day["top_five_set_changed"] is True
     assert day["selected_set_changed"] is True
@@ -238,6 +243,104 @@ def test_top_five_selection_orders_only_selected_signal_ids_without_revival(
     rows = {row["signal_id"]: row for row in day["candidates"]}
     assert rows[rejected.signal_id]["flag_consolidation_10d_asc"]["top_five"] is False
     assert rows[rejected.signal_id]["symbol_order"]["top_five"] is True
+
+    prior = code_result.daily_nav[0]
+    divergent_code_result = code_result.model_copy(update={
+        "daily_nav": (
+            prior.model_copy(update={"cash": prior.cash + 1}),
+            *code_result.daily_nav[1:],
+        ),
+    })
+    divergent_day, = compare_flag_rankings(width_result, divergent_code_result)
+    assert divergent_day["same_account_state"] is False
+
+
+def test_rank_day_separates_multiple_candidates_from_position_or_cash_constraint() -> None:
+    session = date(2024, 1, 2)
+    signals = (
+        _flag_signal("AAA", session, 1.10),
+        _flag_signal("BBB", session, 1.20),
+    )
+
+    def order(signal: Signal, method: str, reason: str) -> PortfolioOrder:
+        selected = reason == "selected"
+        return PortfolioOrder(
+            order_id=f"{method}:{signal.signal_id}",
+            trade_id=f"trade:{signal.signal_id}",
+            signal_id=signal.signal_id,
+            episode_id=None,
+            symbol=signal.symbol,
+            side="buy",
+            created_on=session,
+            scheduled_for=session + timedelta(days=1),
+            requested_quantity=100 if selected else 0,
+            filled_quantity=0,
+            frozen_cash=1000 if selected else 0,
+            submitted_quantity=100 if selected else 0,
+            unsubmitted_quantity=0 if selected else 100,
+            status="pending" if selected else "rejected",
+            reason=reason,
+            attempt_count=0,
+        )
+
+    width_orders = (
+        order(signals[0], "width", "selected"),
+        order(signals[1], "width", "max_positions_pre_auction"),
+    )
+    code_orders = (
+        order(signals[0], "code", "selected"),
+        order(signals[1], "code", "insufficient_cash_at_limit_or_lot"),
+    )
+    day = compare_flag_rank_day(
+        session,
+        signals,
+        width_orders=width_orders,
+        code_orders=code_orders,
+    )
+    assert day["multi_candidate"] is True
+    assert day["position_slot_constrained"] is True
+    assert day["budget_constrained"] is True
+    assert day["five_position_or_budget_constrained"] is True
+
+
+def test_single_candidate_volume_difference_is_marked_as_account_path_not_competition() -> None:
+    session = date(2021, 12, 9)
+    signal = _flag_signal("603078", session, 1.10)
+
+    def order(method: str, quantity: int, reason: str) -> PortfolioOrder:
+        return PortfolioOrder(
+            order_id=f"{method}:{signal.signal_id}",
+            trade_id=f"trade:{signal.signal_id}",
+            signal_id=signal.signal_id,
+            episode_id=None,
+            symbol=signal.symbol,
+            side="buy",
+            created_on=session,
+            scheduled_for=session + timedelta(days=1),
+            requested_quantity=quantity,
+            filled_quantity=0,
+            frozen_cash=quantity * 10,
+            submitted_quantity=quantity,
+            unsubmitted_quantity=0,
+            status="pending" if quantity else "rejected",
+            reason=reason,
+            attempt_count=0,
+        )
+
+    day = compare_flag_rank_day(
+        session,
+        (signal,),
+        width_orders=(order("width", 1100, "selected"),),
+        code_orders=(order("code", 0, "max_positions_pre_auction"),),
+        same_account_state=False,
+    )
+
+    assert day["candidate_count"] == 1
+    assert day["multi_candidate"] is False
+    assert day["same_account_state"] is False
+    assert day["position_slot_constrained"] is True
+    assert day["budget_constrained"] is False
+    assert day["submitted_shares_changed"] is True
 
 
 def test_rank_day_diagnostics_reject_missing_orders() -> None:

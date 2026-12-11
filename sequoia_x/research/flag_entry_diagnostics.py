@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import date
+from decimal import Decimal
 
 from .portfolio import PortfolioOrder, PortfolioPolicy, PortfolioResult
 from .replay import Signal
@@ -86,6 +87,10 @@ def compare_flag_rank_day(
             ),
             "pending_at_cutoff": sum(o.status == "pending" for o in orders),
         }
+    position_slot_constrained = any(
+        item["position_slot_rejections"] for item in summary.values()
+    )
+    budget_constrained = any(item["budget_rejections"] for item in summary.values())
 
     def changed(field: str) -> bool:
         return any(
@@ -96,7 +101,13 @@ def compare_flag_rank_day(
     return {
         "confirmation_date": on.isoformat(),
         "candidate_count": len(candidates),
+        "multi_candidate": len(candidates) > 1,
         "same_account_state": same_account_state,
+        "position_slot_constrained": position_slot_constrained,
+        "budget_constrained": budget_constrained,
+        "five_position_or_budget_constrained": (
+            position_slot_constrained or budget_constrained
+        ),
         "rank_changed": changed("rank"),
         "top_five_set_changed": changed("top_five"),
         "selected_set_changed": changed("selected"),
@@ -150,13 +161,64 @@ def compare_flag_rankings(
     )
     if width.keys() != code.keys():
         raise ValueError("账本的确认日期不一致")
+
+    def pre_decision_state(account: PortfolioResult, session: date) -> tuple:
+        prior = next(
+            (day for day in reversed(account.daily_nav) if day.date < session),
+            None,
+        )
+        positions = (
+            ()
+            if prior is None
+            else tuple(
+                sorted(
+                    (position.symbol, position.quantity)
+                    for position in prior.positions
+                    if position.quantity
+                )
+            )
+        )
+        pending = tuple(
+            sorted(
+                (
+                    order.order_id,
+                    order.side,
+                    order.symbol,
+                    order.scheduled_for,
+                    order.requested_quantity,
+                    order.filled_quantity,
+                    order.status,
+                )
+                for order in account.orders
+                if order.created_on < session and order.status == "pending"
+            )
+        )
+        if prior is None:
+            return (
+                Decimal(str(account.initial_capital)),
+                Decimal(str(account.initial_capital)),
+                Decimal(0),
+                positions,
+                pending,
+            )
+        return (
+            Decimal(str(prior.cash)),
+            Decimal(str(prior.available_cash)),
+            Decimal(str(prior.frozen_cash)),
+            positions,
+            pending,
+        )
+
     return [
         compare_flag_rank_day(
             day,
             [by_signal[o.signal_id] for o in width[day]],
             width_orders=width[day],
             code_orders=code[day],
-            same_account_state=False,
+            same_account_state=(
+                pre_decision_state(width_account, day)
+                == pre_decision_state(code_account, day)
+            ),
         )
         for day in sorted(width)
     ]

@@ -255,9 +255,13 @@ def _quote_limit_fill(
     market_price = _decimal(bar.open)
     slip = _decimal(policy.slippage_bps) / 10000
     price = _money(market_price * (1 + slip if side == "buy" else 1 - slip))
+    opening_sell_improvement = False
     if day_sell_limit is not None:
         if market_price > limit:
-            price = max(limit, _decimal(bar.low), price)
+            # 开盘已高于委托价时，成交只能由开盘价和滑点决定。日线高低点只用于
+            # 验证 bar 是否合法，不能把后出现的低点带入开盘成交价。
+            opening_sell_improvement = True
+            price = max(limit, price)
         elif _decimal(bar.high) > limit or (fill_on_touch and _decimal(bar.high) == limit):
             # 日线只证明穿过限价，不能用日高估算更好的盘中成交价。
             market_price = price = limit
@@ -265,7 +269,9 @@ def _quote_limit_fill(
             return reject(DAY_LIMIT_ONLY_TOUCHED)
         else:
             return reject(DAY_LIMIT_NOT_REACHED)
-    if price <= 0 or price < _decimal(bar.low) or price > _decimal(bar.high):
+    if price <= 0 or price > _decimal(bar.high):
+        return reject("slipped_price_outside_observed_range")
+    if not opening_sell_improvement and price < _decimal(bar.low):
         return reject("slipped_price_outside_observed_range")
     if price > _decimal(state.limit_up) or price < _decimal(state.limit_down):
         return reject("slipped_price_outside_price_limits")

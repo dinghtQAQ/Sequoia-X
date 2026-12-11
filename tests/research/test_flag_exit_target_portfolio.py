@@ -1,8 +1,15 @@
 """Shared-account target-exit ordering and day-30 reduction behavior."""
 
+from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
-from sequoia_x.research.exit_targets import TargetComputation, TargetMethod
+from sequoia_x.research.dataset import CorporateAction
+from sequoia_x.research.exit_targets import (
+    TargetComputation,
+    TargetMethod,
+    adjusted_entry_price,
+)
 from sequoia_x.research.portfolio import PortfolioPolicy
 from sequoia_x.research.replay import Signal
 from tests.research.test_portfolio import _execution, _frozen, _sample
@@ -33,6 +40,8 @@ def _run(
     day30_reduce=False,
     max_positions=3,
     max_fraction=0.5,
+    target_status="available",
+    target_reason=None,
     name="run",
 ):
     import sequoia_x.research.exit_target_portfolio as target_portfolio
@@ -59,12 +68,13 @@ def _run(
         return TargetComputation(
             method_id=method.id,
             kind=method.kind,
-            status="available",
+            status=target_status,
+            reason=target_reason,
             entry_price=entry_price,
-            lower_price=lower,
-            upper_price=upper,
-            window_sessions=60,
-            observations=60,
+            lower_price=lower if target_status == "available" else None,
+            upper_price=upper if target_status == "available" else None,
+            window_sessions=60 if target_status == "available" else 0,
+            observations=60 if target_status == "available" else 0,
         )
 
     monkeypatch.setattr(target_portfolio, "compute_target_range", fixed_target)
@@ -282,6 +292,80 @@ def test_day30_partial_reduction_stops_and_does_not_claim_first_target(
     )
 
 
+def test_day30_reduction_applies_to_fallback_without_creating_target_tiers(
+    tmp_path, protocol_data, monkeypatch
+) -> None:
+    sample = _sample(
+        sessions=34,
+        symbols=("AAA",),
+        changes={
+            (30, "AAA"): {"open": 9.5, "high": 9.5, "low": 9, "close": 9},
+            (31, "AAA"): {"open": 9.2, "high": 9.2, "low": 9.2, "close": 9.2},
+        },
+    )
+    signals = (Signal(symbol="AAA", signal_date=sample.calendar[0]),)
+
+    result = _run(
+        tmp_path,
+        protocol_data,
+        monkeypatch,
+        sample,
+        signals,
+        lower=10.8,
+        upper=11.0,
+        day30_reduce=True,
+        max_positions=1,
+        max_fraction=1.0,
+        target_status="fallback",
+        target_reason="insufficient_history",
+    )
+
+    plan, = result.plans
+    assert plan.status == "fallback"
+    assert plan.lower_price is None and plan.upper_price is None
+    assert plan.day30_decided_on == sample.calendar[30]
+    assert plan.reduction_initial_quantity == 400
+    assert plan.reduction_filled_quantity == 400
+    assert plan.reduction_done is True
+    assert [
+        (fill.order_id, fill.quantity)
+        for fill in result.account.fills
+        if fill.quantity and fill.session == sample.calendar[31]
+    ] == [("sell-reduce:" + signals[0].signal_id, 400)]
+
+
+def test_fallback_keeps_day_60_backstop_without_synthetic_targets(
+    tmp_path, protocol_data, monkeypatch
+) -> None:
+    sample = _sample(sessions=64, symbols=("AAA",))
+    signals = (Signal(symbol="AAA", signal_date=sample.calendar[0]),)
+
+    result = _run(
+        tmp_path,
+        protocol_data,
+        monkeypatch,
+        sample,
+        signals,
+        lower=10.8,
+        upper=11.0,
+        day30_reduce=True,
+        max_positions=1,
+        max_fraction=1.0,
+        target_status="fallback",
+        target_reason="insufficient_history",
+    )
+
+    plan, = result.plans
+    assert plan.lower_price is None and plan.upper_price is None
+    assert plan.takeover_session == sample.calendar[60]
+    assert plan.target_orders_expired is True
+    assert [
+        (fill.order_id, fill.quantity, fill.session)
+        for fill in result.account.fills
+        if fill.quantity and fill.side == "sell"
+    ] == [("sell:" + signals[0].signal_id, 900, sample.calendar[61])]
+
+
 def test_day_touch_fills_exact_touch_while_day_strict_requires_cross(
     tmp_path, protocol_data, monkeypatch
 ) -> None:
@@ -340,3 +424,40 @@ def test_day_touch_fills_exact_touch_while_day_strict_requires_cross(
     assert [(fill.quantity, fill.price) for fill in touch_targets] == [
         (400, 10.5)
     ]
+
+
+def test_adjusted_entry_price_uses_only_known_effective_actions_without_targets() -> None:
+    entry_date = date(2024, 1, 2)
+    ex_date = date(2024, 2, 1)
+    actions = (
+        CorporateAction(
+            symbol="AAA",
+            ex_date=ex_date,
+            available_on=date(2024, 2, 2),
+            cash_per_share=0.5,
+            share_multiplier=2,
+            pay_date=date(2024, 2, 2),
+        ),
+    )
+    snapshot = SimpleNamespace(
+        manifest=SimpleNamespace(as_of=date(2024, 2, 3)),
+        actions=actions,
+        actions_as_of=lambda on: tuple(
+            action for action in actions if action.available_on <= on
+        ),
+    )
+
+    assert adjusted_entry_price(
+        snapshot,
+        symbol="AAA",
+        entry_date=entry_date,
+        entry_price=10,
+        on=ex_date,
+    ) == Decimal("10")
+    assert adjusted_entry_price(
+        snapshot,
+        symbol="AAA",
+        entry_date=entry_date,
+        entry_price=10,
+        on=date(2024, 2, 2),
+    ) == Decimal("4.75")

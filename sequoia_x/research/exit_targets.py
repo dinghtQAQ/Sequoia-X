@@ -23,7 +23,9 @@ from sequoia_x.research.dataset import DatasetSnapshot
 from sequoia_x.research.protocol import FrozenModel
 
 QUOTE_TICK = Decimal("0.01")
-KNOWN_UNSUPPORTED_ACTIONS = {("603826", date(2026, 7, 14)): "known_unsupported_stock_plus_cash_action"}
+KNOWN_UNSUPPORTED_ACTIONS = {
+    ("603826", date(2026, 7, 14)): "known_unsupported_stock_plus_cash_action"
+}
 
 
 class TargetMethod(FrozenModel):
@@ -87,6 +89,37 @@ def compute_target_range(
         window_sessions=0 if target.reason else method.window,
         observations=0 if target.reason else method.window,
     )
+
+
+def adjusted_entry_price(
+    snapshot: DatasetSnapshot,
+    *,
+    symbol: str,
+    entry_date: date,
+    entry_price: float | Decimal,
+    on: date,
+) -> Decimal:
+    """把买入价换算到指定交易日原始行情口径，只使用当日已经可知的除权行动。"""
+    if on < entry_date:
+        raise ValueError("调整日期不能早于买入日期")
+    value = Decimal(str(entry_price))
+    if not value.is_finite() or value <= 0:
+        raise ValueError("买入价须为有限正数")
+    actions = sorted(
+        (
+            action
+            for action in snapshot.actions_as_of(on)
+            if action.symbol == symbol and entry_date < action.ex_date <= on
+        ),
+        key=lambda action: (action.ex_date, action.action_id),
+    )
+    for action in actions:
+        value = (
+            value - Decimal(str(action.cash_per_share))
+        ) / Decimal(str(action.share_multiplier))
+        if not value.is_finite() or value <= 0:
+            raise ValueError("公司行动调整后的买入价须为有限正数")
+    return value
 
 
 def split_target_quantity(

@@ -10,7 +10,12 @@ from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder, DailyPl
 from sequoia_x.planning.operator_selection import OperatorReference
 from sequoia_x.research.dataset import DailyBar, SecurityState
 from sequoia_x.research.protocol import DateWindow, FrozenModel
-from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt, TargetMatching
+from sequoia_x.research.replay import (
+    DividendReceivable,
+    ExecutionPolicy,
+    FillAttempt,
+    TargetMatching,
+)
 from sequoia_x.research.statistics import AccountStatistics
 
 Money = Annotated[Decimal, Field(decimal_places=2)]
@@ -170,6 +175,38 @@ class PaperExitTargets(FrozenModel):
         return self
 
 
+class PaperFallbackExitTargets(FrozenModel):
+    """无合法目标价时单独保存参考买入价和弱势减仓状态。"""
+
+    reason: str = Field(min_length=1)
+    raw_reference_price: Decimal = Field(gt=0)
+    reference_price: Decimal = Field(gt=0)
+    day30_lower_filled: bool | None = None
+    day30_decided_on: date | None = None
+    reduction_remaining: int = Field(default=0, ge=0, multiple_of=100)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.day30_lower_filled is None:
+            payload.pop("day30_lower_filled", None)
+        if self.day30_decided_on is None:
+            payload.pop("day30_decided_on", None)
+        if not self.reduction_remaining:
+            payload.pop("reduction_remaining", None)
+        return payload
+
+    @model_validator(mode="after")
+    def reduction_state(self) -> "PaperFallbackExitTargets":
+        if (
+            self.reduction_remaining and self.day30_decided_on is None
+        ) or (
+            self.day30_decided_on is not None and self.day30_lower_filled is None
+        ):
+            raise ValueError("无目标价减仓余量缺少已冻结的第 30 日决定")
+        return self
+
+
 class PaperLot(FrozenModel):
     signal_id: str
     symbol: str
@@ -191,6 +228,7 @@ class PaperLot(FrozenModel):
     exit_preview_reason: str | None = None
     exit_targets: PaperExitTargets | None = None
     exit_target_fallback_reason: str | None = Field(default=None, min_length=1)
+    exit_target_fallback: PaperFallbackExitTargets | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
@@ -199,6 +237,8 @@ class PaperLot(FrozenModel):
             payload.pop("exit_targets", None)
         if self.exit_target_fallback_reason is None:
             payload.pop("exit_target_fallback_reason", None)
+        if self.exit_target_fallback is None:
+            payload.pop("exit_target_fallback", None)
         return payload
 
     @model_validator(mode="after")
@@ -211,6 +251,13 @@ class PaperLot(FrozenModel):
             )
         ):
             raise ValueError("两档止盈余量合计须等于持仓数量，且不能同时登记回退")
+        if self.exit_target_fallback is not None:
+            if (
+                self.exit_targets is not None
+                or self.exit_target_fallback_reason != self.exit_target_fallback.reason
+                or self.exit_target_fallback.reduction_remaining > self.quantity
+            ):
+                raise ValueError("无目标价退出状态与持仓或回退原因不一致")
         return self
 
     @property

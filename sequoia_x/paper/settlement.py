@@ -43,6 +43,7 @@ from .models import (
     PaperAction,
     PaperConfig,
     PaperExitTargets,
+    PaperFallbackExitTargets,
     PaperLot,
     PaperOrder,
     PaperOrderResult,
@@ -51,14 +52,17 @@ from .models import (
 PAPER_SOURCE = "sequoia-x-paper"
 ZERO = Decimal("0.00")
 OPENING_BELOW_TARGET = "opening_below_target_limit"
-ExitTargetUpdate = PaperExitTargets | str | None
+ExitTargetUpdate = PaperExitTargets | PaperFallbackExitTargets | str | None
 InitializeExitTargets = Callable[
     [PaperLot, PaperOrder, FillAttempt, DatasetSnapshot], ExitTargetUpdate
 ]
 AdjustExitTargets = Callable[
     [PaperLot, ActionAdjustment, DatasetSnapshot, date], ExitTargetUpdate
 ]
-ProjectExitTargets = Callable[[AccountPosition, PaperExitTargets], AccountPosition]
+ProjectExitTargets = Callable[
+    [AccountPosition, PaperExitTargets | PaperFallbackExitTargets],
+    AccountPosition,
+]
 
 # Normal limits in the research model also count as covered observations.
 _COVERED_EXECUTION = {
@@ -136,6 +140,8 @@ def account_snapshot(
         )
         if project_exit_targets is not None and lot.exit_targets is not None:
             position = project_exit_targets(position, lot.exit_targets)
+        elif project_exit_targets is not None and lot.exit_target_fallback is not None:
+            position = project_exit_targets(position, lot.exit_target_fallback)
         elif project_exit_targets is not None and lot.exit_target_fallback_reason:
             fallback = TargetExitProjection(fallback_reason=lot.exit_target_fallback_reason)
             position = position.model_copy(update={"target_exit": fallback})
@@ -203,6 +209,22 @@ def _validated_targets(
     return targets
 
 
+def _validated_fallback(
+    lot: PaperLot,
+    fallback: PaperFallbackExitTargets | None,
+    quantity: int,
+) -> PaperFallbackExitTargets | None:
+    if fallback is None:
+        return None
+    try:
+        fallback = PaperFallbackExitTargets.model_validate(fallback.model_dump())
+    except ValidationError as error:
+        raise ReconciliationError(f"{lot.symbol}: 无目标价退出状态无效") from error
+    if fallback.reduction_remaining > quantity:
+        raise ReconciliationError(f"{lot.symbol}: 无目标价减仓余量超过持仓")
+    return fallback
+
+
 def adjust_lots(
     lots: tuple[PaperLot, ...],
     market: DatasetSnapshot,
@@ -219,8 +241,9 @@ def adjust_lots(
         if change.reasons:
             raise ReconciliationError(f"{lot.symbol}: " + "、".join(change.reasons))
         targets = _validated_targets(lot, lot.exit_targets, before)
-        fallback = lot.exit_target_fallback_reason
-        if targets is not None and before:
+        fallback_state = _validated_fallback(lot, lot.exit_target_fallback, before)
+        fallback_reason = lot.exit_target_fallback_reason
+        if (targets is not None or fallback_state is not None) and before:
             ex_date = any(event.startswith("corporate_action:") for event in change.events)
             if adjust_exit_targets is None:
                 if ex_date:
@@ -228,22 +251,36 @@ def adjust_lots(
             else:
                 update = adjust_exit_targets(lot, change, market, session)
                 if isinstance(update, str):
-                    fallback, update = update, None
-                adjusted = _validated_targets(lot, update, change.quantity)
-                if adjusted is not None:
-                    if adjusted != targets and not ex_date:
-                        raise ReconciliationError(f"{lot.symbol}: 无公司行动不能修改止盈档位")
-                    if any(
-                        not before_tier.remaining_quantity and after_tier.remaining_quantity
-                        for before_tier, after_tier in (
-                            (targets.lower, adjusted.lower),
-                            (targets.upper, adjusted.upper),
-                        )
-                    ):
-                        raise ReconciliationError(
-                            f"{lot.symbol}: 已成交完毕的止盈档位不能恢复余量"
-                        )
-                targets = adjusted
+                    fallback_reason = update
+                    fallback_state = None
+                    targets = None
+                elif isinstance(update, PaperFallbackExitTargets):
+                    fallback_state = _validated_fallback(lot, update, change.quantity)
+                    fallback_reason = update.reason
+                    targets = None
+                else:
+                    adjusted = _validated_targets(lot, update, change.quantity)
+                    if adjusted is not None:
+                        if targets is None:
+                            raise ReconciliationError(
+                                f"{lot.symbol}: 无目标价回退不能恢复两档卖价"
+                            )
+                        if adjusted != targets and not ex_date:
+                            raise ReconciliationError(f"{lot.symbol}: 无公司行动不能修改止盈档位")
+                        if any(
+                            not before_tier.remaining_quantity and after_tier.remaining_quantity
+                            for before_tier, after_tier in (
+                                (targets.lower, adjusted.lower),
+                                (targets.upper, adjusted.upper),
+                            )
+                        ):
+                            raise ReconciliationError(
+                                f"{lot.symbol}: 已成交完毕的止盈档位不能恢复余量"
+                            )
+                    targets = adjusted
+                    if fallback_state is not None and update is None:
+                        fallback_reason = fallback_state.reason
+                        fallback_state = None
         distribution = cash_amount(change.distribution_accrual)
         withholding = cash_amount(change.withholding_tax)
         updated.append(
@@ -255,7 +292,8 @@ def adjust_lots(
                     "costs": lot.costs + withholding,
                     "market_value": cash_amount(change.carry_market_value(lot.market_value)),
                     "exit_targets": targets,
-                    "exit_target_fallback_reason": fallback,
+                    "exit_target_fallback_reason": fallback_reason,
+                    "exit_target_fallback": fallback_state,
                 }
             )
         )
@@ -435,8 +473,8 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
         lot = lots.get(order.signal_id)
         tier = order.exit_target_tier
         if tier is not None or terms.day30_reduction:
-            if lot is None or lot.exit_targets is None:
-                raise ReconciliationError(f"{order.symbol}: 止盈订单缺少对应持仓档位")
+            if lot is None:
+                raise ReconciliationError(f"{order.symbol}: 止盈订单缺少对应持仓")
             if (lot.symbol, lot.strategy_version, lot.signal_date) != (
                 order.symbol, order.strategy_version, order.signal_date
             ):
@@ -445,8 +483,15 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
             if terms.day30_reduction:
                 duplicate = order.signal_id in seen_reductions
                 seen_reductions.add(order.signal_id)
-                remaining = targets.reduction_remaining
+                if targets is not None:
+                    remaining = targets.reduction_remaining
+                elif lot.exit_target_fallback is not None:
+                    remaining = lot.exit_target_fallback.reduction_remaining
+                else:
+                    raise ReconciliationError(f"{order.symbol}: 减仓订单缺少冻结退出状态")
             else:
+                if targets is None:
+                    raise ReconciliationError(f"{order.symbol}: 止盈订单缺少对应持仓档位")
                 assert tier is not None
                 key = (order.signal_id, tier)
                 duplicate = key in seen_tiers
@@ -812,12 +857,23 @@ def settle(
                 update = initialize_exit_targets(bought, order, fill, market)
                 fallback = update if isinstance(update, str) else None
                 targets = update if isinstance(update, PaperExitTargets) else None
+                fallback_targets = (
+                    update if isinstance(update, PaperFallbackExitTargets) else None
+                )
                 if targets is not None and day30_reduce:
                     targets = targets.model_copy(update={"day30_lower_filled": False})
+                if fallback_targets is not None and day30_reduce:
+                    fallback_targets = fallback_targets.model_copy(
+                        update={"day30_lower_filled": False}
+                    )
+                    fallback = fallback_targets.reason
                 bought = bought.model_copy(
                     update={
                         "exit_targets": _validated_targets(bought, targets, bought.quantity),
                         "exit_target_fallback_reason": fallback,
+                        "exit_target_fallback": _validated_fallback(
+                            bought, fallback_targets, bought.quantity
+                        ),
                     }
                 )
             lots[signal_id] = bought
@@ -825,21 +881,36 @@ def settle(
             assert lot is not None and lot.quantity
             remaining = lot.quantity - fill.quantity
             targets = lot.exit_targets
+            fallback_targets = lot.exit_target_fallback
             tier = order.exit_target_tier
             if order.terms.day30_reduction:
-                assert targets is not None
-                lower, upper = reduction_allocations(
-                    fill.quantity, targets.lower.remaining_quantity, targets.upper.remaining_quantity,
-                )
-                targets = targets.model_copy(update={
-                    "reduction_remaining": targets.reduction_remaining - fill.quantity,
-                    "lower": targets.lower.model_copy(update={
-                        "remaining_quantity": targets.lower.remaining_quantity - lower,
-                    }),
-                    "upper": targets.upper.model_copy(update={
-                        "remaining_quantity": targets.upper.remaining_quantity - upper,
-                    }),
-                })
+                if targets is not None:
+                    lower, upper = reduction_allocations(
+                        fill.quantity,
+                        targets.lower.remaining_quantity,
+                        targets.upper.remaining_quantity,
+                    )
+                    targets = targets.model_copy(update={
+                        "reduction_remaining": targets.reduction_remaining - fill.quantity,
+                        "lower": targets.lower.model_copy(update={
+                            "remaining_quantity": targets.lower.remaining_quantity - lower,
+                        }),
+                        "upper": targets.upper.model_copy(update={
+                            "remaining_quantity": targets.upper.remaining_quantity - upper,
+                        }),
+                    })
+                elif fallback_targets is not None:
+                    if fill.quantity > fallback_targets.reduction_remaining:
+                        raise ReconciliationError(
+                            f"{order.symbol}: 无目标价减仓成交超过冻结余量"
+                        )
+                    fallback_targets = fallback_targets.model_copy(update={
+                        "reduction_remaining": (
+                            fallback_targets.reduction_remaining - fill.quantity
+                        ),
+                    })
+                else:
+                    raise ReconciliationError(f"{order.symbol}: 减仓订单缺少冻结退出状态")
             elif tier is not None:
                 assert targets is not None
                 if tier == "lower" and targets.day30_lower_filled is False:
@@ -862,6 +933,7 @@ def settle(
                     "unavailable_to_exit": 0,
                     "exit_preview_reason": None,
                     "exit_targets": targets,
+                    "exit_target_fallback": fallback_targets,
                 }
             )
     marked = _mark(lots, market, session, bars, execution, fee_cash, used_volume)

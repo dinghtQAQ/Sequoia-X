@@ -469,7 +469,18 @@ def _frozen_target_tiers(
     ):
         close_target = close_position.target_exit
     if target and target.fallback_reason:
-        return (), ("目标卖出回退：" + target.fallback_reason,)
+        if target.reference_price is None:
+            return (), ("目标卖出回退：" + target.fallback_reason,)
+        if (
+            close_target is None
+            or close_target.fallback_reason != target.fallback_reason
+            or close_target.lower is not None
+            or close_target.upper is not None
+            or close_target.reference_price != target.reference_price
+            or close_target.reduction_remaining != target.reduction_remaining
+        ):
+            return (), ("目标卖出回退：无目标价参考价或减仓状态未与收盘冻结一致",)
+        return (), ()
     if close_target and close_target.fallback_reason:
         return (), ("目标卖出回退：" + close_target.fallback_reason,)
     if not (
@@ -550,10 +561,30 @@ def _target_exit_conditions(
     pending_by_tier: dict[TargetTier | None, int] = defaultdict(int)
     for order in pending_exits:
         pending_by_tier[order.target_tier] += order.quantity
-    if pending_by_tier[None]:
+    if pending_by_tier[None] and tiers:
         return []
     orders = []
     reduction = position.target_exit.reduction_remaining if position.target_exit else 0
+    if reduction and not tiers:
+        requested = min(remaining, reduction) // 100 * 100
+        if requested:
+            condition, reasons = _exit_condition(
+                market,
+                execution,
+                symbol=position.symbol,
+                session=session,
+                quantity=requested,
+                fee_cash=fee_cash,
+                acquired_on=position.acquired_on,
+            )
+            orders.append((
+                condition.model_copy(update={
+                    "trigger": REDUCTION_EXIT_RULE,
+                    "day30_reduction": True,
+                }),
+                reasons,
+            ))
+        return orders
     lower_reserved, upper_reserved = reduction_allocations(reduction, tiers[0][2], tiers[1][2])
     if reduction:
         available = sum(
@@ -1117,7 +1148,7 @@ def generate_plan(
             tiers, target_reasons = _frozen_target_tiers(
                 position, prior_position, market if pre_open else None, next_session
             )
-            if not reasons and execution and tiers:
+            if not reasons and execution and not target_reasons:
                 target_orders = _target_exit_conditions(
                     tiers,
                     position,
@@ -1167,7 +1198,10 @@ def generate_plan(
             for target_order, target_order_reasons in target_orders:
                 items.append(
                     item(
-                        item_id=f"position-target:{target_order.target_tier or 'reduce'}:{position.position_id}",
+                        item_id=(
+                            f"position-target:{target_order.target_tier or 'reduce'}:"
+                            f"{position.position_id}"
+                        ),
                         state="pending_exit",
                         reasons=(*reasons, *target_order_reasons),
                         order=target_order,

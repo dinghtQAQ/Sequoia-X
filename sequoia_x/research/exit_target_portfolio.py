@@ -14,12 +14,12 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
+from sequoia_x.paper.settlement import quote_target_sell as quote_day_target_sell
 from sequoia_x.planning.exit_targets import (
     adjusted_reduction_quantity,
     day30_reduction_quantity,
     reduction_allocations,
 )
-from sequoia_x.paper.settlement import quote_target_sell as quote_day_target_sell
 
 from .dataset import DailyBar, DatasetSnapshot, SecurityState
 from .entry_allocation import cash_amount
@@ -28,6 +28,7 @@ from .exit_targets import (
     TargetComputation,
     TargetMethod,
     _ceil_cent,
+    adjusted_entry_price,
     compute_target_range,
     split_target_quantity,
 )
@@ -512,6 +513,9 @@ class _TargetAccount(_SharedAccount):
         )
         self.targets[signal_id] = state
         if computation.status == "fallback":
+            if computation.entry_price > 0:
+                state.reference_price = Decimal(str(computation.entry_price))
+            state.day30_lower_filled = False if self.day30_reduce else None
             self.target_events.append(
                 TargetEvent(
                     event="target_fallback",
@@ -667,7 +671,6 @@ class _TargetAccount(_SharedAccount):
         if (
             not self.day30_reduce
             or state is None
-            or state.fallback
             or state.day30_lower_filled is None
             or state.day30_decided_on is not None
             or holding != 30
@@ -712,12 +715,13 @@ class _TargetAccount(_SharedAccount):
                 )
             )
             return
-        lower_reserved, upper_reserved = reduction_allocations(
-            pending, state.lower_remaining_quantity, state.upper_remaining_quantity
-        )
-        state.reduction_lower_reserved = lower_reserved
-        state.reduction_upper_reserved = upper_reserved
-        self._sync_reserved_target_orders(state)
+        if not state.fallback:
+            lower_reserved, upper_reserved = reduction_allocations(
+                pending, state.lower_remaining_quantity, state.upper_remaining_quantity
+            )
+            state.reduction_lower_reserved = lower_reserved
+            state.reduction_upper_reserved = upper_reserved
+            self._sync_reserved_target_orders(state)
         self.orders.append(
             PortfolioOrder(
                 order_id="sell-reduce:" + lot.signal.signal_id,
@@ -832,9 +836,34 @@ class _TargetAccount(_SharedAccount):
         old_lower_quantity: int,
         old_upper_quantity: int,
     ) -> None:
+        if state.fallback:
+            if (
+                state.lot.quantity <= 0
+                or state.lot.entry_date is None
+                or state.computation.entry_price <= 0
+            ):
+                return
+            state.reference_price = adjusted_entry_price(
+                self.snapshot,
+                symbol=state.lot.signal.symbol,
+                entry_date=state.lot.entry_date,
+                entry_price=state.computation.entry_price,
+                on=session,
+            )
+            if (
+                state.reduction_remaining_quantity
+                and state.lot.quantity != old_lot_quantity
+            ):
+                state.reduction_remaining_quantity = adjusted_reduction_quantity(
+                    state.reduction_remaining_quantity,
+                    old_lot_quantity,
+                    state.lot.quantity,
+                    100,
+                )
+                self._sync_reduction_order(state, session)
+            return
         if (
-            state.fallback
-            or state.target_orders_expired
+            state.target_orders_expired
             or state.lot.quantity <= 0
             or state.lower_price is None
             or state.upper_price is None
@@ -1220,7 +1249,6 @@ class _TargetAccount(_SharedAccount):
             state = self.targets.get(order.signal_id)
             if (
                 state is None
-                or state.fallback
                 or state.reduction_done
                 or state.reduction_remaining_quantity <= 0
             ):
@@ -1259,12 +1287,13 @@ class _TargetAccount(_SharedAccount):
                 lot.last_market_value = cash_amount(
                     lot.last_market_value * lot.quantity / before_quantity
                 )
-                from_lower = min(fill.quantity, state.reduction_lower_reserved)
-                from_upper = fill.quantity - from_lower
-                state.lower_remaining_quantity -= from_lower
-                state.upper_remaining_quantity -= from_upper
-                state.reduction_lower_reserved -= from_lower
-                state.reduction_upper_reserved -= from_upper
+                if not state.fallback:
+                    from_lower = min(fill.quantity, state.reduction_lower_reserved)
+                    from_upper = fill.quantity - from_lower
+                    state.lower_remaining_quantity -= from_lower
+                    state.upper_remaining_quantity -= from_upper
+                    state.reduction_lower_reserved -= from_lower
+                    state.reduction_upper_reserved -= from_upper
                 state.reduction_remaining_quantity -= fill.quantity
                 state.reduction_filled_quantity += fill.quantity
                 released_lower = state.reduction_lower_reserved

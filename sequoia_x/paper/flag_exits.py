@@ -16,9 +16,16 @@ from sequoia_x.planning.exit_targets import (
 from sequoia_x.planning.models import AccountPosition, TargetExitProjection, TargetExitTier
 from sequoia_x.planning.operator_selection import FLAG_OPERATOR_REFERENCES, ResistanceSellRule
 from sequoia_x.research.dataset import DatasetSnapshot
+from sequoia_x.research.exit_targets import adjusted_entry_price
 from sequoia_x.research.replay import ActionAdjustment, FillAttempt
 
-from .models import PaperExitTarget, PaperExitTargets, PaperLot, PaperOrder
+from .models import (
+    PaperExitTarget,
+    PaperExitTargets,
+    PaperFallbackExitTargets,
+    PaperLot,
+    PaperOrder,
+)
 from .settlement import ExitTargetUpdate
 
 
@@ -63,6 +70,13 @@ def initialize_exit_targets(
         quantity=fill.quantity,
         lot_size=order.terms.rules.lot_size,
     )
+    if target.reason:
+        reference = Decimal(str(fill.price))
+        return PaperFallbackExitTargets(
+            reason=target.reason,
+            raw_reference_price=reference,
+            reference_price=reference,
+        )
     return _paper_targets(target)
 
 
@@ -70,18 +84,45 @@ def adjust_exit_targets(
     lot: PaperLot, change: ActionAdjustment, market: DatasetSnapshot, session: date
 ) -> ExitTargetUpdate:
     targets = lot.exit_targets
-    assert targets is not None
+    fallback = lot.exit_target_fallback
     sell_rule = _sell_rule(lot.strategy_version)
     assert sell_rule is not None
     acquired = bisect_left(market.calendar, lot.acquired_on)
     if bisect_left(market.calendar, session) - acquired >= sell_rule.backstop_sessions:
         return None
-    if not (
+    has_action = (
         (lot.symbol, session) in KNOWN_UNSUPPORTED_ACTIONS
         or any(event.startswith("corporate_action:") for event in change.events)
-    ):
-        return targets
+    )
+    if not has_action:
+        return fallback or targets
     state = market.state_at(lot.symbol, lot.acquired_on)
+    if fallback is not None:
+        if (lot.symbol, session) in KNOWN_UNSUPPORTED_ACTIONS:
+            return "known_unsupported_corporate_action"
+        if any(
+            action.symbol == lot.symbol
+            and action.ex_date == session
+            and action.available_on > session
+            for action in market.actions
+        ):
+            return "corporate_action_not_known_at_session"
+        return fallback.model_copy(update={
+            "reference_price": adjusted_entry_price(
+                market,
+                symbol=lot.symbol,
+                entry_date=lot.acquired_on,
+                entry_price=fallback.raw_reference_price,
+                on=session,
+            ),
+            "reduction_remaining": adjusted_reduction_quantity(
+                fallback.reduction_remaining,
+                lot.quantity,
+                change.quantity,
+                state.lot_size if state else 0,
+            ),
+        })
+    assert targets is not None
     adjusted = adjust_flag_exit_target(
         market,
         symbol=lot.symbol,
@@ -120,35 +161,73 @@ def close_exit_targets(
     updated = []
     for lot in lots:
         sell_rule = _sell_rule(lot.strategy_version)
-        if lot.exit_targets is not None and sell_rule is not None:
+        if sell_rule is not None:
             acquired = bisect_left(market.calendar, lot.acquired_on)
             held = closing - acquired
             targets = lot.exit_targets
-            if (
-                held == 30 and lot.quantity and targets.day30_lower_filled is not None
-                and targets.day30_decided_on is None
-            ):
+            fallback = lot.exit_target_fallback
+            if held == 30 and lot.quantity:
                 state = market.state_at(lot.symbol, session)
                 valid_close = (
                     state is not None and state.listed and not state.suspended
                     and lot.price_as_of == session and lot.valuation_status == "current"
                     and lot.price is not None
                 )
-                pending = day30_reduction_quantity(
-                    held, close_price=Decimal(str(lot.price)) if valid_close else None,
-                    reference_price=targets.reference_price, lower_filled=targets.day30_lower_filled,
-                    quantity=lot.quantity, lot_size=state.lot_size if state else 0,
-                )
-                lot = lot.model_copy(update={"exit_targets": targets.model_copy(update={
-                    "day30_decided_on": session, "reduction_remaining": pending,
-                })})
+                close_price = Decimal(str(lot.price)) if valid_close else None
+                lot_size = state.lot_size if state else 0
+                if (
+                    targets is not None
+                    and targets.day30_lower_filled is not None
+                    and targets.day30_decided_on is None
+                ):
+                    pending = day30_reduction_quantity(
+                        held,
+                        close_price=close_price,
+                        reference_price=targets.reference_price,
+                        lower_filled=targets.day30_lower_filled,
+                        quantity=lot.quantity,
+                        lot_size=lot_size,
+                    )
+                    lot = lot.model_copy(update={"exit_targets": targets.model_copy(update={
+                        "day30_decided_on": session, "reduction_remaining": pending,
+                    })})
+                elif (
+                    fallback is not None
+                    and fallback.day30_lower_filled is not None
+                    and fallback.day30_decided_on is None
+                ):
+                    pending = day30_reduction_quantity(
+                        held,
+                        close_price=close_price,
+                        reference_price=fallback.reference_price,
+                        lower_filled=fallback.day30_lower_filled,
+                        quantity=lot.quantity,
+                        lot_size=lot_size,
+                    )
+                    lot = lot.model_copy(update={"exit_target_fallback": fallback.model_copy(
+                        update={"day30_decided_on": session, "reduction_remaining": pending}
+                    )})
             if held >= sell_rule.backstop_sessions:
-                lot = lot.model_copy(update={"exit_targets": None})
+                lot = lot.model_copy(update={
+                    "exit_targets": None,
+                    "exit_target_fallback": None,
+                })
         updated.append(lot)
     return tuple(updated)
 
 
-def project_exit_targets(position: AccountPosition, targets: PaperExitTargets) -> AccountPosition:
+def project_exit_targets(
+    position: AccountPosition,
+    targets: PaperExitTargets | PaperFallbackExitTargets,
+) -> AccountPosition:
+    if isinstance(targets, PaperFallbackExitTargets):
+        return position.model_copy(update={"target_exit": TargetExitProjection(
+            fallback_reason=targets.reason,
+            reference_price=float(targets.reference_price),
+            exact_reference_price=targets.reference_price,
+            reduction_remaining=targets.reduction_remaining,
+        )})
+
     def project(name: Literal["lower", "upper"]) -> TargetExitTier:
         tier = targets.tier(name)
         return TargetExitTier(

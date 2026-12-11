@@ -181,13 +181,18 @@ def test_r1_intraday_touch_cross_open_improvement(open_price, high, matching, pr
     assert fill.reason == reason
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="R1 开盘改善用了日线最低价改善成交，违反冻结条款且引入未来数据",
+@pytest.mark.parametrize(
+    ("slippage_bps", "expected_price"),
+    [
+        (10, 10.99),
+        (1000, 10.00),
+    ],
 )
-def test_r1_open_improvement_must_not_depend_on_day_low():
+def test_r1_open_improvement_must_not_depend_on_day_low(
+    slippage_bps, expected_price,
+):
     state = opening_market(open_price=11.00, high=11.50, low=10.95).state_at(SYMBOL, ON)
-    execution = EXECUTION.model_copy(update={"slippage_bps": 1000})
+    execution = EXECUTION.model_copy(update={"slippage_bps": slippage_bps})
     low_bar = opening_market(open_price=11.00, high=11.50, low=10.95).bars[-1]
     deep_bar = opening_market(open_price=11.00, high=11.50, low=9.00).bars[-1]
     low_fill = quote_target_sell(
@@ -198,7 +203,10 @@ def test_r1_open_improvement_must_not_depend_on_day_low():
         deep_bar, state, 100, Decimal("10.00"), execution,
         matching="day_strict", acquired_on=ON - timedelta(days=1),
     )
-    assert low_fill.price == deep_fill.price == 10.00
+    assert low_bar.low != deep_bar.low
+    assert low_fill.quantity == deep_fill.quantity == 100
+    assert low_fill.market_price == deep_fill.market_price == 11.00
+    assert low_fill.price == deep_fill.price == expected_price
 
 
 @pytest.mark.parametrize(

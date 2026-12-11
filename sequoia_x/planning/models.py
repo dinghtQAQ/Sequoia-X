@@ -136,16 +136,15 @@ class TargetExitProjection(FrozenModel):
     @model_validator(mode="after")
     def complete(self) -> "TargetExitProjection":
         if self.fallback_reason:
-            if self.reduction_remaining or any(
-                value is not None
-                for value in (
-                    self.lower, self.upper, self.reference_price, self.exact_reference_price
-                )
-            ):
+            if self.lower is not None or self.upper is not None:
                 raise ValueError("回退的持仓不能同时提供目标档位")
+            if self.reduction_remaining and self.reference_price is None:
+                raise ValueError("回退持仓的减仓余量须同时提供参考买入价")
         elif self.lower is None or self.upper is None or self.lower.price >= self.upper.price:
             raise ValueError("须提供按目标价升序的两档卖出状态")
-        elif self.reduction_remaining > self.lower.remaining_quantity + self.upper.remaining_quantity:
+        elif self.reduction_remaining > (
+            self.lower.remaining_quantity + self.upper.remaining_quantity
+        ):
             raise ValueError("减仓余量不能超过两档余量之和")
         elif self.reference_price is not None and self.reference_price >= self.lower.price:
             raise ValueError("目标卖价须高于买入参考价")
