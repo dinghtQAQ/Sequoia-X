@@ -292,10 +292,16 @@ def write_report(
                 key=lambda item: float(item["forward_max_return_60d"]),
                 reverse=True,
             )
-            big = all_big[:5]
+            unique_big = {}
+            for item in all_big:
+                unique_big.setdefault(
+                    (item["symbol"], item["confirmation_date"]), item
+                )
+            big = list(unique_big.values())[:5]
             lines.append(
                 f"被筛掉候选 {len(missed)} 个，其中未来 60 日最高价高于策略限价 {profitable} 个；"
-                f"错过大赢家 {len(all_big)} 个（仅列前 5 个）。"
+                f"错过大赢家 {len(all_big)} 个（按信号计，按股票+确认日去重后 "
+                f"{len(unique_big)} 个；仅列前 5 个）。"
             )
             if big:
                 lines += ["", "| 错过大赢家 | 确认日 | 未来60日最高涨幅 | 原因 |", "|---|---|---:|---|"]
