@@ -144,6 +144,140 @@ def sell_order(
     )
 
 
+def buy_order(market, *, quantity=400, cash_budget=10000):
+    state = market.state_at(SYMBOL, ON)
+    assert state is not None
+    quote = quote_open_fill(None, state, "buy", quantity, cash_budget, EXECUTION)
+    return PaperOrder(
+        order_id="buy",
+        item_id="entry",
+        symbol=SYMBOL,
+        signal_id="flag-signal",
+        signal_date=ON - timedelta(days=2),
+        strategy_version="flag-rebound-close-v1",
+        reasons=(),
+        terms=ConditionalOrder(
+            side="buy",
+            session=ON,
+            trigger="opening",
+            valid_until=ON,
+            rules=state,
+            requested_quantity=quantity,
+            planned_quantity=quote.submitted_quantity,
+            limit_price=quote.limit_price,
+            cash_budget=cash_budget,
+            submission_reserved_cash=quote.reserved_cash,
+            invalidation=(),
+        ),
+    )
+
+
+def test_paper_open_known_routes_candidate_buy_through_new_matching():
+    market = opening_market(open_price=16, high=16, low=16, volume=100000)
+    order = buy_order(market)
+
+    legacy = settle(
+        Decimal(10000), (), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    open_known = settle(
+        Decimal(10000), (), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False, opening_fill_basis="open_known",
+    )
+
+    assert legacy.orders[0].status == "unfilled"
+    assert legacy.orders[0].fill
+    assert legacy.orders[0].fill.reason == "slipped_price_outside_observed_range"
+    assert open_known.orders[0].status == "filled"
+    assert open_known.orders[0].fill
+    assert open_known.orders[0].fill.quantity == 400
+    assert open_known.orders[0].fill.price == 16.02
+    assert open_known.lots[0].quantity == 400
+
+
+def test_paper_open_known_routes_ordinary_sell_through_new_matching():
+    market = opening_market(open_price=16, high=16, low=16)
+    lot = position().model_copy(update={"exit_targets": None})
+    order = sell_order(lot, market)
+
+    legacy = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False,
+    )
+    open_known = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False, opening_fill_basis="open_known",
+    )
+
+    assert legacy.orders[0].status == "unfilled"
+    assert legacy.orders[0].fill
+    assert legacy.orders[0].fill.reason == "slipped_price_outside_observed_range"
+    assert open_known.orders[0].status == "partial"
+    assert open_known.orders[0].fill
+    assert open_known.orders[0].fill.quantity == 300
+    assert open_known.orders[0].fill.price == 15.98
+
+
+def test_paper_open_known_routes_expiry_sell_through_new_matching():
+    market = opening_market(open_price=16, high=16, low=16)
+    lot = position()
+    order = sell_order(lot, market)
+
+    def expire(before, change, snapshot, session):
+        assert before == lot and change.quantity == lot.quantity
+        assert snapshot is market and session == ON
+        return None
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False, adjust_exit_targets=expire,
+        opening_fill_basis="open_known",
+    )
+
+    assert settled.orders[0].status == "partial"
+    assert settled.orders[0].fill
+    assert settled.orders[0].fill.quantity == 300
+    assert settled.lots[0].quantity == 100
+    assert settled.lots[0].exit_targets is None
+
+
+def test_paper_open_known_routes_day30_reduction_through_new_matching():
+    market = opening_market(open_price=16, high=16, low=16)
+    lot = position()
+    targets = lot.exit_targets
+    assert targets is not None
+    lot = lot.model_copy(
+        update={
+            "exit_targets": targets.model_copy(
+                update={
+                    "day30_lower_filled": False,
+                    "day30_decided_on": ON - timedelta(days=1),
+                    "reduction_remaining": 200,
+                }
+            )
+        }
+    )
+    order = sell_order(lot, market, quantity=200, planned=200)
+    order = order.model_copy(
+        update={
+            "order_id": "day30-reduction",
+            "terms": order.terms.model_copy(update={"day30_reduction": True}),
+        }
+    )
+
+    settled = settle(
+        Decimal(10000), (lot,), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False, opening_fill_basis="open_known",
+    )
+
+    assert settled.orders[0].status == "filled"
+    assert settled.orders[0].fill
+    assert settled.orders[0].fill.quantity == 200
+    assert settled.lots[0].quantity == 200
+    assert settled.lots[0].exit_targets
+    assert settled.lots[0].exit_targets.reduction_remaining == 0
+
+
 def test_target_sells_share_volume_and_reduce_only_the_filled_tier():
     market = opening_market()
     lot = position()

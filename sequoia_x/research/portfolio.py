@@ -20,6 +20,7 @@ from .replay import (
     DividendReceivable,
     ExecutionPolicy,
     FillAttempt,
+    OpeningFillBasis,
     Signal,
     apply_corporate_actions,
     mark_position,
@@ -232,6 +233,7 @@ def run_portfolio(
     signals: tuple[Signal, ...] | None = None,
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> PortfolioResult:
     """重放公开信号；默认使用恢复版 MA，所有金额为元、数量为股。"""
     protocol = frozen_protocol.protocol
@@ -269,6 +271,7 @@ def run_portfolio(
         calendar,
         signals,
         reference,
+        opening_fill_basis,
     ).run()
 
 
@@ -342,6 +345,7 @@ class _SharedAccount:
         calendar: tuple[date, ...],
         signals: tuple[Signal, ...],
         benchmark: tuple[BenchmarkDay, ...],
+        opening_fill_basis: OpeningFillBasis = "daily_range",
     ) -> None:
         self.snapshot, self.frozen, self.execution, self.selection = (
             snapshot,
@@ -351,6 +355,7 @@ class _SharedAccount:
         )
         self.window, self.calendar, self.signals = window, calendar, signals
         self.benchmark = benchmark
+        self.opening_fill_basis = opening_fill_basis
         self.cash = _amount(frozen.protocol.trading.initial_capital)
         self.lots = {signal.signal_id: _Lot(signal) for signal in signals}
         self.orders: list[PortfolioOrder] = []
@@ -499,6 +504,7 @@ class _SharedAccount:
                 float(budget),
                 self.execution,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             if (
                 fill.submitted_quantity != submission.submitted_quantity
@@ -597,6 +603,7 @@ class _SharedAccount:
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             costs = self._record_fill(fill, order)
             lot.exit_cash += _amount(fill.cash_delta)
@@ -764,6 +771,7 @@ class _SharedAccount:
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=used_volume.get(symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             self._record_execution_support(
                 fill, f"holding:{session.isoformat()}:{lot.signal.signal_id}"

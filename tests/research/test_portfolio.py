@@ -182,6 +182,83 @@ def test_simultaneous_candidates_share_cash_and_keep_partial_fill(
     assert result.signals == signals
 
 
+def test_portfolio_open_known_routes_the_ordinary_entry_through_new_matching(
+    tmp_path: Path,
+    protocol_data: dict,
+) -> None:
+    from sequoia_x.research.portfolio import PortfolioPolicy, run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample()
+    execution = _execution().model_copy(update={"slippage_bps": 100})
+    selection = PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
+    frozen = _frozen(tmp_path, protocol_data, sample, execution, selection)
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    legacy = run_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        signals=(signal,),
+    )
+    open_known = run_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        signals=(signal,),
+        opening_fill_basis="open_known",
+    )
+
+    assert [fill.quantity for fill in legacy.fills] == [0]
+    assert legacy.fills[0].reason == "slipped_price_outside_observed_range"
+    assert legacy.trades[0].entry_date is None
+    assert len(open_known.fills) == 1
+    assert open_known.fills[0].quantity == 500
+    assert open_known.fills[0].market_price == 10
+    assert open_known.fills[0].price == 10.1
+    assert open_known.trades[0].entry_date == sample.calendar[1]
+
+
+def test_portfolio_open_known_routes_the_scheduled_exit_through_new_matching(
+    tmp_path: Path,
+    protocol_data: dict,
+) -> None:
+    from sequoia_x.research.portfolio import PortfolioPolicy, run_portfolio
+    from sequoia_x.research.replay import Signal
+
+    sample = _sample(
+        sessions=64,
+        symbols=("AAA",),
+        changes={
+            (1, "AAA"): {"high": 10.2, "low": 9.8},
+            (61, "AAA"): {"open": 10, "high": 10, "low": 10, "close": 10},
+        },
+    )
+    execution = _execution().model_copy(update={"slippage_bps": 100})
+    selection = PortfolioPolicy(daily_entry_slots=1, selection="symbol_order", seed=7)
+    frozen = _frozen(tmp_path, protocol_data, sample, execution, selection)
+    signal = Signal(symbol="AAA", signal_date=sample.calendar[0])
+
+    legacy = run_portfolio(sample, frozen, execution, selection, signals=(signal,))
+    open_known = run_portfolio(
+        sample,
+        frozen,
+        execution,
+        selection,
+        signals=(signal,),
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.trades[0].status == "open"
+    assert any(
+        fill.reason == "slipped_price_outside_observed_range" for fill in legacy.fills
+    )
+    assert open_known.trades[0].status == "closed"
+    assert open_known.trades[0].exit_date == sample.calendar[61]
+
+
 def test_sixty_market_sessions_close_one_signal_lot_and_ignore_open_repeat(
     tmp_path: Path,
     protocol_data: dict,

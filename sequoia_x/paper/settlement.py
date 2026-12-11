@@ -31,6 +31,7 @@ from sequoia_x.research.replay import (
     ActionAdjustment,
     ExecutionPolicy,
     FillAttempt,
+    OpeningFillBasis,
     TargetMatching,
     apply_corporate_actions,
     mark_position,
@@ -325,6 +326,7 @@ def quote_target_sell(
     used_volume: int = 0,
     fee_cash: Decimal = ZERO,
     matching: TargetMatching = "open_only",
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> FillAttempt:
     """对冻结的目标卖单使用选定的开盘或全天口径。
 
@@ -360,6 +362,7 @@ def quote_target_sell(
         execution,
         acquired_on=acquired_on,
         used_volume=used_volume,
+        opening_fill_basis=opening_fill_basis,
     )
     fill = fill.model_copy(
         update={
@@ -412,6 +415,7 @@ def submission_gaps(
     orders: tuple[PaperOrder, ...],
     lots: tuple[PaperLot, ...],
     execution: ExecutionPolicy,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> tuple[str, ...]:
     positions = {lot.signal_id: lot for lot in lots}
     gaps = []
@@ -446,6 +450,7 @@ def submission_gaps(
                 lot.exit_targets.tier(order.exit_target_tier).limit_price,
                 execution,
                 acquired_on=acquired_on,
+                opening_fill_basis=opening_fill_basis,
             )
         else:
             checked = quote_open_fill(
@@ -456,6 +461,7 @@ def submission_gaps(
                 terms.cash_budget,
                 execution,
                 acquired_on=acquired_on,
+                opening_fill_basis=opening_fill_basis,
             )
         if not checked.submitted_quantity and uncovered_reason(checked.reason):
             gaps.append(f"{order.symbol}:{terms.side}:{checked.reason}")
@@ -559,6 +565,7 @@ def _match(
     execution: ExecutionPolicy,
     fee_cash: Decimal,
     used_volume: int,
+    opening_fill_basis: OpeningFillBasis,
 ) -> PaperOrderResult:
     terms = order.terms
     if not terms.planned_quantity:
@@ -623,6 +630,7 @@ def _match(
                 matching_cash,
                 execution,
                 used_volume=used_volume,
+                opening_fill_basis=opening_fill_basis,
             )
         except ArithmeticError as error:
             raise ReconciliationError(f"{order.symbol}: {error}") from error
@@ -656,6 +664,7 @@ def _match(
             used_volume=used_volume,
             fee_cash=fee_cash,
             matching=terms.target_matching,
+            opening_fill_basis=opening_fill_basis,
         )
     else:
         fill = quote_open_fill(
@@ -667,6 +676,7 @@ def _match(
             execution,
             acquired_on=lot.acquired_on if lot else None,
             used_volume=used_volume,
+            opening_fill_basis=opening_fill_basis,
         )
     if order.exit_target_tier is not None and not fill.submitted_quantity:
         return PaperOrderResult(
@@ -707,6 +717,7 @@ def _mark(
     execution: ExecutionPolicy | None,
     fee_cash: Decimal,
     used_volume: dict[str, int],
+    opening_fill_basis: OpeningFillBasis,
 ) -> tuple[PaperLot, ...]:
     result = []
     for lot in sorted(lots.values(), key=lambda entry: entry.position_id):
@@ -731,6 +742,7 @@ def _mark(
                 execution,
                 acquired_on=lot.acquired_on,
                 used_volume=used_volume[lot.symbol],
+                opening_fill_basis=opening_fill_basis,
             )
             used_volume[lot.symbol] += preview.quantity
             fee_cash += min(ZERO, cash_amount(preview.cash_delta))
@@ -755,6 +767,7 @@ def settle(
     initialize_exit_targets: InitializeExitTargets | None = None,
     day30_reduce: bool = False,
     adjust_exit_targets: AdjustExitTargets | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> Settlement:
     """按冻结订单结算，实际买入成交后可初始化该批次的止盈档位。"""
     if len({order.order_id for order in orders}) != len(orders):
@@ -819,6 +832,7 @@ def settle(
             execution,
             fee_cash,
             used_volume[symbol],
+            opening_fill_basis,
         )
         results.append(result)
         fill = result.fill
@@ -936,7 +950,16 @@ def settle(
                     "exit_target_fallback": fallback_targets,
                 }
             )
-    marked = _mark(lots, market, session, bars, execution, fee_cash, used_volume)
+    marked = _mark(
+        lots,
+        market,
+        session,
+        bars,
+        execution,
+        fee_cash,
+        used_volume,
+        opening_fill_basis,
+    )
     settled = Settlement(cash, costs, marked, tuple(results), actions)
     _reconcile(previous_cash, prior_lots, settled)
     return settled

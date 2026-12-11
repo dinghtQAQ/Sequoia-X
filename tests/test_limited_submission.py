@@ -18,7 +18,11 @@ from sequoia_x.planning.limited_submission import prepare_capped_entry_submissio
 from sequoia_x.planning.models import ConditionalOrder
 from sequoia_x.research.dataset import DailyBar, DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.entry_allocation import EntryRequest
-from sequoia_x.research.entry_limit_execution import BELOW_SESSION_LIMIT_DOWN
+from sequoia_x.research.entry_limit_execution import (
+    BELOW_SESSION_LIMIT_DOWN,
+    match_limited_buy,
+    prepare_limited_buy,
+)
 from sequoia_x.research.protocol import TradingPolicy
 from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule
 
@@ -421,6 +425,44 @@ def _settle(
         cancellations=set(cancellations),
         excluded=False,
     )
+
+
+def test_limited_buy_open_known_ignores_later_range_and_keeps_strategy_limit():
+    state = _state()
+    execution = _execution(slippage_bps=100)
+    matching_cash, submission = prepare_limited_buy(
+        state,
+        600,
+        Decimal("6000"),
+        Decimal("9.90"),
+        execution,
+    )
+    realized = _bar(open_=9.8, high=9.8, low=9.8, close=9.8)
+
+    legacy = match_limited_buy(
+        submission,
+        realized,
+        state,
+        matching_cash,
+        execution,
+        used_volume=0,
+    )
+    open_known = match_limited_buy(
+        submission,
+        realized,
+        state,
+        matching_cash,
+        execution,
+        used_volume=0,
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.reason == "slipped_price_outside_observed_range"
+    assert legacy.quantity == 0
+    assert open_known.status == "filled"
+    assert open_known.quantity == 600
+    assert open_known.market_price == 9.8
+    assert open_known.price == 9.9
 
 
 def test_paper_matches_capped_buy_at_the_open_and_releases_the_remainder():

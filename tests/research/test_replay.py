@@ -76,6 +76,167 @@ def test_open_fill_accounts_for_gap_slippage_fees_and_cent_precision():
     assert bought.cash_delta + sold.cash_delta == pytest.approx(67.7)
 
 
+@pytest.mark.parametrize(
+    ("side", "acquired_on"),
+    [
+        ("buy", None),
+        ("sell", date(2025, 1, 3)),
+    ],
+)
+def test_open_known_fill_ignores_later_high_low_while_default_stays_legacy(
+    side, acquired_on,
+):
+    realized = bar(open=10, high=10, low=10, close=10)
+    legacy = quote_open_fill(
+        realized,
+        state(),
+        side,
+        100,
+        2000,
+        policy(),
+        acquired_on=acquired_on,
+    )
+    open_known = quote_open_fill(
+        realized,
+        state(),
+        side,
+        100,
+        2000,
+        policy(),
+        acquired_on=acquired_on,
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.reason == "slipped_price_outside_observed_range"
+    assert legacy.quantity == 0
+    assert open_known.status == "filled"
+    assert open_known.quantity == 100
+    assert open_known.market_price == 10
+    assert open_known.price == (10.1 if side == "buy" else 9.9)
+
+
+def test_open_known_fill_does_not_require_completed_daily_bar_fields():
+    realized = bar(open=10, high=None, low=None, close=None)
+    legacy = quote_open_fill(realized, state(), "buy", 100, 2000, policy())
+    open_known = quote_open_fill(
+        realized,
+        state(),
+        "buy",
+        100,
+        2000,
+        policy(),
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.reason == "missing_execution_data"
+    assert open_known.status == "filled"
+    assert open_known.quantity == 100
+
+
+def test_open_known_fill_ignores_future_bar_prices_outside_daily_limits():
+    realized = bar(open=10, high=100, low=9, close=100)
+    numeric_policy = policy(slippage_bps=0)
+    legacy = quote_open_fill(realized, state(), "buy", 100, 2000, numeric_policy)
+    open_known = quote_open_fill(
+        realized,
+        state(),
+        "buy",
+        100,
+        2000,
+        numeric_policy,
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.reason == "raw_prices_outside_verified_price_limits"
+    assert open_known.status == "filled"
+    assert open_known.quantity == 100
+
+
+@pytest.mark.parametrize(
+    ("side", "realized", "known", "acquired_on", "available_cash", "policy_value", "reason"),
+    [
+        (
+            "buy",
+            bar(open=12, high=12, low=12, close=12),
+            state(),
+            None,
+            2000,
+            policy(slippage_bps=0),
+            "open_at_limit_up",
+        ),
+        (
+            "sell",
+            bar(open=8, high=10, low=8, close=9),
+            state(),
+            date(2025, 1, 3),
+            0,
+            policy(slippage_bps=0),
+            "open_at_limit_down",
+        ),
+        (
+            "buy",
+            bar(open=13, high=13, low=13, close=13),
+            state(),
+            None,
+            2000,
+            policy(slippage_bps=0),
+            "raw_prices_outside_verified_price_limits",
+        ),
+        (
+            "buy",
+            bar(volume=0),
+            state(),
+            None,
+            2000,
+            policy(slippage_bps=0),
+            "invalid_execution_data",
+        ),
+        (
+            "buy",
+            bar(open=11.9, high=11.9, low=11.9, close=11.9),
+            state(),
+            None,
+            2000,
+            policy(slippage_bps=1000),
+            "slipped_price_outside_price_limits",
+        ),
+        (
+            "sell",
+            bar(),
+            state(),
+            None,
+            0,
+            policy(slippage_bps=0),
+            "t_plus_one",
+        ),
+    ],
+)
+def test_open_known_fill_keeps_verified_execution_boundaries(
+    side,
+    realized,
+    known,
+    acquired_on,
+    available_cash,
+    policy_value,
+    reason,
+):
+    result = quote_open_fill(
+        realized,
+        known,
+        side,
+        100,
+        available_cash,
+        policy_value,
+        acquired_on=acquired_on,
+        opening_fill_basis="open_known",
+    )
+
+    assert result.status == "unfilled"
+    assert result.quantity == 0
+    assert result.cash_delta == 0
+    assert result.reason == reason
+
+
 def sample(days, *, bars=None, actions=(), states=None):
     from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot
 
@@ -300,6 +461,43 @@ def test_trade_holds_60_market_sessions_and_preserves_unfinished_exposure(protoc
     assert closed.daily[-1].nav == 10200
     assert closed.evidence_kind == "synthetic"
     assert closed.quality_status == "data_unqualified"
+
+
+def test_trade_replay_open_known_applies_to_the_scheduled_exit(protocol_data):
+    from sequoia_x.research.replay import Signal, replay_trade
+
+    days = sessions(63)
+    bars = [bar(day) for day in days]
+    bars[1] = bar(days[1], high=10.2, low=9.8, close=10)
+    bars[61] = bar(days[61], open=10, high=10, low=10, close=10)
+    snapshot = sample(days, bars=bars)
+    numeric_policy = policy()
+    frozen = frozen_for(snapshot, numeric_policy, protocol_data)
+    signal = Signal(symbol="600001", signal_date=days[0])
+
+    legacy = replay_trade(
+        snapshot,
+        frozen,
+        signal,
+        100,
+        numeric_policy,
+        through=days[61],
+    )
+    open_known = replay_trade(
+        snapshot,
+        frozen,
+        signal,
+        100,
+        numeric_policy,
+        through=days[61],
+        opening_fill_basis="open_known",
+    )
+
+    assert legacy.status == "exit_blocked"
+    assert legacy.orders[-1].reason == "slipped_price_outside_observed_range"
+    assert open_known.status == "closed"
+    assert open_known.exit_date == days[61]
+    assert open_known.fills[-1].reason == "daily_volume_is_simulation_upper_bound"
 
 
 @pytest.mark.parametrize(

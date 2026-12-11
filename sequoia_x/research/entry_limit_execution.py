@@ -4,7 +4,13 @@ from decimal import Decimal
 
 from .dataset import DailyBar, SecurityState
 from .entry_allocation import cash_amount
-from .replay import ExecutionPolicy, FeeSchedule, FillAttempt, quote_open_fill
+from .replay import (
+    ExecutionPolicy,
+    FeeSchedule,
+    FillAttempt,
+    OpeningFillBasis,
+    quote_open_fill,
+)
 
 BELOW_SESSION_LIMIT_DOWN = "buy_limit_below_session_limit_down"
 _OPEN_ABOVE_BUY_LIMIT = "open_above_buy_limit"
@@ -88,27 +94,31 @@ def match_limited_buy(
     execution: ExecutionPolicy,
     *,
     used_volume: int,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> FillAttempt:
     if not submission.submitted_quantity:
         return submission
     assert submission.limit_price is not None
     fill = quote_open_fill(
         bar, state, "buy", submission.submitted_quantity, float(matching_cash), execution,
-        used_volume=used_volume,
+        used_volume=used_volume, opening_fill_basis=opening_fill_basis,
     )
     if fill.submitted_quantity != submission.submitted_quantity:
         raise ArithmeticError("同批撮合结果不能改变事前申报股数")
-    # The shared matcher checks the open's range but does not require a valid close.
     if bar is not None and (fill.quantity or fill.reason in _AFTER_BAR_VALIDATION):
-        assert bar.low is not None and bar.high is not None and bar.open is not None
+        assert bar.open is not None
         limit = Decimal(str(submission.limit_price))
         opening = Decimal(str(bar.open))
         reason = None
-        if bar.close is None:
-            reason = "missing_execution_data"
-        elif not bar.low <= bar.close <= bar.high:
-            reason = "invalid_execution_data"
-        elif fill.reason != "open_at_limit_up":
+        if opening_fill_basis == "daily_range":
+            # The legacy matcher requires a structurally valid completed bar.
+            if bar.low is None or bar.high is None:
+                reason = "missing_execution_data"
+            elif bar.close is None:
+                reason = "missing_execution_data"
+            elif not bar.low <= bar.close <= bar.high:
+                reason = "invalid_execution_data"
+        if reason is None and fill.reason != "open_at_limit_up":
             if opening > limit:
                 reason = _OPEN_ABOVE_BUY_LIMIT
             else:
