@@ -114,6 +114,38 @@ def test_h2_comparison_forces_open_known_and_day_strict_label() -> None:
     assert COMPARE.H2_COMPARISON_VERSION.endswith("+day_strict")
 
 
+def test_h2_protocols_keep_the_fair_baseline_and_candidate_relationships() -> None:
+    snapshot = SimpleNamespace(
+        snapshot_id="flag-h2-protocol-test-snapshot",
+        manifest=SimpleNamespace(
+            universe_id="flag-h2-protocol-test",
+            end=date(2026, 12, 10),
+        )
+    )
+    selection = COMPARE.replay.PortfolioPolicy(
+        daily_entry_slots=COMPARE.replay.REFERENCE.selection.daily_entry_slots,
+        selection=COMPARE.RANK,
+        seed=COMPARE.replay.REFERENCE.selection.seed,
+    )
+
+    protocols = {}
+    for name in ("day_strict", "day_strict_reduce_up"):
+        variant = next(item for item in COMPARE.VARIANTS if item["name"] == name)
+        protocols[name] = COMPARE.replay.make_protocol(
+            snapshot,
+            selection,
+            strategy_version=variant["strategy_version"],
+            comparison_version=COMPARE.comparison_version_for(variant),
+        ).protocol
+
+    baseline = protocols["day_strict"]
+    candidate = protocols["day_strict_reduce_up"]
+    assert baseline.strategy_version != baseline.comparison_version
+    assert baseline.comparison_version == "none-descriptive-baseline"
+    assert candidate.strategy_version != candidate.comparison_version
+    assert candidate.comparison_version == baseline.strategy_version
+
+
 @pytest.mark.parametrize(("selection", "expected", "count"), [
     ("original", "daily_range", 1), ("h2", "open_known", 8), ("both", "mixed", 9),
 ])
@@ -128,7 +160,13 @@ def test_compare_passes_and_records_the_opening_basis_for_each_variant(
         if selection == "both" or (variant["name"] == "open_baseline") == (selection == "original")
     ]
     monkeypatch.setattr(sys, "argv", [
-        "compare.py", "--data-dir", str(tmp_path), "--out-root", str(output), "--only", ",".join(names),
+        "compare.py",
+        "--data-dir",
+        str(tmp_path),
+        "--out-root",
+        str(output),
+        "--only",
+        ",".join(names),
     ])
     opening_bases = {}
 
@@ -151,4 +189,6 @@ def test_compare_passes_and_records_the_opening_basis_for_each_variant(
     }
     manifest = json.loads((output / "comparison_summary.json").read_text())
     assert manifest["opening_fill_basis"] == expected
-    assert {name: row["opening_fill_basis"] for name, row in manifest["variants"].items()} == opening_bases
+    assert {
+        name: row["opening_fill_basis"] for name, row in manifest["variants"].items()
+    } == opening_bases

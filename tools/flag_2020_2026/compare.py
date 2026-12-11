@@ -34,6 +34,7 @@ H2_OPENING_FILL_BASIS = "open_known"
 H2_COMPARISON_VERSION = (
     "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict"
 )
+FAIR_BASELINE_COMPARISON_VERSION = "none-descriptive-baseline"
 
 
 def sha256_file(path: Path) -> str:
@@ -158,6 +159,12 @@ VARIANTS = (
         ),
     },
 )
+
+
+def comparison_version_for(variant: dict) -> str:
+    if variant["role"] == "fair_baseline":
+        return FAIR_BASELINE_COMPARISON_VERSION
+    return H2_COMPARISON_VERSION
 
 
 def acceptance(baseline: dict, candidate: dict) -> dict:
@@ -445,7 +452,7 @@ def main() -> None:
             lower_target_scale=variant["lower_target_scale"],
             opening_fill_basis=opening_fill_basis,
             strategy_version=variant["strategy_version"],
-            comparison_version=H2_COMPARISON_VERSION,
+            comparison_version=comparison_version_for(variant),
             study_id="flag-2020-2026-r1-r4-comparison",
             rescan=False,
             scan_start=args.scan_start,
