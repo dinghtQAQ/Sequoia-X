@@ -1,6 +1,6 @@
 # FLAG 2020-2026 对照复跑
 
-输入目录需包含 `market.sqlite` 和 `scan.json`。所有账户从 `2020-01-02` 的 100,000 元开始，2019 行情只用于信号和指标预热，不进入账户净值。
+原版复现需要输入目录中的 `market.sqlite` 和旧 `scan.json`；正式预热比较只需要 `market.sqlite`，会重新生成扫描结果。所有账户从 `2020-01-02` 的 100,000 元开始，2019 行情只用于信号和指标预热，不进入账户净值。
 
 ## 原库开盘基准复现
 
@@ -26,10 +26,11 @@ PYTHONPATH=. python tools/flag_2020_2026/compare.py \
   --out-root /tmp/flag-compare-2019 \
   --rescan \
   --scan-start 2019-01-01 \
-  --end 2026-12-10
+  --end 2026-12-10 \
+  --only day_strict,day_strict_reduce,day_strict_up,day_strict_reduce_up,day_strict_code,day_strict_reduce_up_code,day_touch_reduce_up,day_strict_reduce_up_lower08
 ```
 
-变体包括：开盘原规则、严格穿价公平基准、仅第 30 日减半、仅收涨确认、两者同时的主候选、代码顺序对照、恰好触价敏感性、第一档涨幅 0.8 倍。
+公平比较变体包括：严格穿价公平基准、仅第 30 日减半、仅收涨确认、两者同时的主候选、代码顺序对照、恰好触价敏感性、第一档涨幅 0.8 倍。`open_baseline` 只在原版复现中运行，不与预热扫描混在一起。
 
 ## 输出
 
