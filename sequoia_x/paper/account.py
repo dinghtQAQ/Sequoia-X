@@ -13,6 +13,7 @@ from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_
 from sequoia_x.planning.daily import (
     MARKET_ZONE,
     OPENING_AUCTION_START,
+    PRE_DAY_LIMIT_PLANNER,
     PRE_TARGET_OPERATOR_PLANNER,
     generate_plan,
     is_pre_target_operator_plan,
@@ -611,6 +612,7 @@ class PaperAccount:
                 using_operator = config.study_id == FLAG_REBOUND_STUDY
                 request = PlanRequest(
                     study_id=config.study_id,
+                    target_matching=config.target_matching,
                     signal_date=on,
                     data_cutoff=now,
                     observation_start=config.first_session if using_operator else None,
@@ -798,6 +800,7 @@ class PaperAccount:
                 return alert("close_account_mismatch", ("冻结计划未使用该日纸面账户快照",))
             request = PlanRequest(
                 study_id=config.study_id,
+                target_matching=config.target_matching,
                 signal_date=last.session,
                 data_cutoff=now,
                 revision_reason="纸面申报前核对",
@@ -821,7 +824,9 @@ class PaperAccount:
                 return alert("baseline_mismatch", ("申报策略与收盘冻结策略不一致",))
             if last.exit_only and not exit_only:
                 return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
-            if close_plan.plan.planner_fingerprint != planner_fingerprint() and not (
+            if close_plan.plan.planner_fingerprint not in (
+                planner_fingerprint(), PRE_DAY_LIMIT_PLANNER
+            ) and not (
                 (
                     isinstance(frozen_reference, PaperBaseline)
                     and close_plan.plan.planner_fingerprint

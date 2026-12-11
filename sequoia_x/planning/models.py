@@ -15,7 +15,7 @@ from pydantic import (
 
 from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.protocol import FrozenModel
-from sequoia_x.research.replay import Signal
+from sequoia_x.research.replay import Signal, TargetMatching
 
 from .operator_selection import OperatorReference
 
@@ -31,10 +31,13 @@ class PlanRequest(FrozenModel):
     data_cutoff: datetime
     revision_reason: str = "日常计算"
     observation_start: date | None = None
+    target_matching: TargetMatching = "open_only"
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
         if self.observation_start is None:
             payload.pop("observation_start", None)
         return payload
@@ -264,10 +267,13 @@ class ConditionalOrder(FrozenModel):
     submission_reserved_cash: float | None = Field(default=None, ge=0)
     target_tier: TargetTier | None = None
     target_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    target_matching: TargetMatching = "open_only"
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
         # 从旧档案读取时保留原先参与内容哈希的字段集合。
         for name in (
             "strategy_buy_limit", "close_reserved_cash", "submission_reserved_cash",
@@ -279,6 +285,8 @@ class ConditionalOrder(FrozenModel):
 
     @model_validator(mode="after")
     def buy_limit_only_for_buys(self) -> "ConditionalOrder":
+        if self.target_matching != "open_only" and self.target_tier is None:
+            raise ValueError("全天撮合只适用于目标卖单")
         if self.strategy_buy_limit is not None and self.side != "buy":
             raise ValueError("策略买入上限只适用于买单")
         if (self.target_tier is None) != (self.target_price is None) or (

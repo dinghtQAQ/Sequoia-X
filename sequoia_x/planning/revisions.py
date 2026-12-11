@@ -39,7 +39,9 @@ def _order_conflict_reasons(close_item: PlanItem, revised_item: PlanItem) -> tup
 
     reasons = []
     prefix = f"{close_item.item_id}:{close_item.symbol}"
-    for field in ("side", "session", "valid_until", "trigger", "strategy_buy_limit"):
+    for field in (
+        "side", "session", "valid_until", "trigger", "strategy_buy_limit", "target_matching"
+    ):
         if getattr(close_order, field, None) != getattr(revised_order, field, None):
             reasons.append(f"{prefix}:{field}")
 

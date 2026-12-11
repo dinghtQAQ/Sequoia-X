@@ -24,11 +24,16 @@ from sequoia_x.research.entry_limit_execution import (
     prepare_limited_buy,
 )
 from sequoia_x.research.replay import (
+    DAY_LIMIT_NOT_REACHED,
+    DAY_LIMIT_ONLY_TOUCHED,
+    TARGET_ABOVE_LIMIT_UP,
     ActionAdjustment,
     ExecutionPolicy,
     FillAttempt,
+    TargetMatching,
     apply_corporate_actions,
     mark_position,
+    quote_day_limit_sell,
     quote_open_fill,
 )
 
@@ -44,7 +49,6 @@ from .models import (
 
 PAPER_SOURCE = "sequoia-x-paper"
 ZERO = Decimal("0.00")
-TARGET_ABOVE_LIMIT_UP = "sell_target_above_session_limit_up_not_submitted"
 OPENING_BELOW_TARGET = "opening_below_target_limit"
 ExitTargetUpdate = PaperExitTargets | str | None
 InitializeExitTargets = Callable[
@@ -69,6 +73,8 @@ _COVERED_EXECUTION = {
     "insufficient_cash_for_execution_costs",
     TARGET_ABOVE_LIMIT_UP,
     OPENING_BELOW_TARGET,
+    DAY_LIMIT_NOT_REACHED,
+    DAY_LIMIT_ONLY_TOUCHED,
 } | set(MODELED_LIMIT_REJECTIONS) | {BELOW_SESSION_LIMIT_DOWN}
 
 
@@ -279,8 +285,9 @@ def quote_target_sell(
     requested_quantity: int | None = None,
     used_volume: int = 0,
     fee_cash: Decimal = ZERO,
+    matching: TargetMatching = "open_only",
 ) -> FillAttempt:
-    """沿用卖单约束，以滑点后的开盘成交价核对止盈限价。
+    """对冻结的目标卖单使用选定的开盘或全天口径。
 
     ``quantity`` 是实际申报量；``requested_quantity`` 仅用于保留请求与未报数量。
     只有 bounded 且双限完整时才核对目标与跌停/涨停边界。
@@ -294,6 +301,17 @@ def quote_target_sell(
     requested = quantity if requested_quantity is None else requested_quantity
     if requested < quantity:
         raise ValueError("止盈卖单实报数量不能超过请求数量")
+    if matching in ("day_strict", "day_touch"):
+        fill = quote_day_limit_sell(
+            bar, state, quantity, target_price, float(fee_cash), execution,
+            acquired_on=acquired_on, used_volume=used_volume, fill_on_touch=matching == "day_touch",
+        )
+        return fill.model_copy(update={
+            "requested_quantity": requested,
+            "unsubmitted_quantity": requested - fill.submitted_quantity,
+        })
+    if matching != "open_only":
+        raise ValueError("未知止盈卖单撮合口径")
     fill = quote_open_fill(
         bar,
         state,
@@ -440,12 +458,17 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
             raise ReconciliationError(f"{order.symbol}: 申报卖出数量超过该信号批次")
 
 
-def _opening_order_priority(order: PaperOrder) -> tuple[int, str, int]:
+def _matching_priority(order: PaperOrder, bars: dict[str, DailyBar]) -> tuple[int, str, int]:
     if order.terms.side == "buy":
         return (2, "", 0)
     if order.exit_target_tier is None:
         return (1, "", 0)
-    return (0, order.signal_id, int(order.exit_target_tier == "upper"))
+    bar = bars.get(order.symbol)
+    intraday = (
+        order.terms.target_matching != "open_only" and bar is not None and bar.open is not None
+        and order.terms.limit_price is not None and bar.open <= order.terms.limit_price
+    )
+    return (3 if intraday else 0, order.signal_id, int(order.exit_target_tier == "upper"))
 
 
 def _suspended_fill(order: PaperOrder, state: SecurityState) -> FillAttempt:
@@ -571,6 +594,7 @@ def _match(
             requested_quantity=terms.requested_quantity,
             used_volume=used_volume,
             fee_cash=fee_cash,
+            matching=terms.target_matching,
         )
     else:
         fill = quote_open_fill(
@@ -696,7 +720,7 @@ def settle(
     bars = {bar.symbol: bar for bar in market.bars_as_of(session) if bar.date == session}
     used_volume: dict[str, int] = defaultdict(int)
     results = []
-    for order in sorted(orders, key=_opening_order_priority):
+    for order in sorted(orders, key=lambda order: _matching_priority(order, bars)):
         assert execution is not None
         symbol, signal_id = order.symbol, order.signal_id
         lot = lots.get(signal_id)

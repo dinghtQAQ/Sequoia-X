@@ -23,6 +23,7 @@ from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import (
     ExecutionPolicy,
     Signal,
+    TargetMatching,
     apply_corporate_actions,
     quote_open_fill,
     replay_ma_signals,
@@ -53,6 +54,8 @@ MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
+DAY_TARGET_EXIT_RULE = "开盘前冻结两档限价与数量，当日有效；第60日收盘后余仓按原规则退出"
+PRE_DAY_LIMIT_PLANNER = "dfd65fbd78966c1c99808b2a69aebb276906f81b07e9671838e5f084b3b0306e"
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
 OPERATOR_EXIT_VERSIONS = frozenset({FLAG_REBOUND.strategy_version})
 PRE_TARGET_OPERATOR_PLANNER = "5e8325b1576af301d00492aef739e4619eaf20ef54fa633d8d1831f91d7a4503"
@@ -384,6 +387,7 @@ def _exit_condition(
     acquired_on: date | None = None,
     target: tuple[TargetTier, float] | None = None,
     liquidating: bool = False,
+    target_matching: TargetMatching = "open_only",
 ) -> tuple[ConditionalOrder, tuple[str, ...]]:
     state = _next_session_rules(market, session).get(symbol) if market else None
     reasons = []
@@ -422,7 +426,8 @@ def _exit_condition(
     return ConditionalOrder(
         side="sell",
         session=session,
-        trigger=TARGET_EXIT_RULE if target else EXIT_RULE,
+        trigger=(DAY_TARGET_EXIT_RULE if target_matching != "open_only" else TARGET_EXIT_RULE)
+        if target else EXIT_RULE,
         valid_until=session,
         minimum_price=price_low,
         maximum_price=price_high,
@@ -435,6 +440,7 @@ def _exit_condition(
         invalidation=(*INVALIDATION, SELL_FEE_INVALIDATION),
         target_tier=target_tier,
         target_price=target_price,
+        target_matching=target_matching,
     ), tuple(reasons)
 
 
@@ -524,6 +530,7 @@ def _target_exit_conditions(
     *,
     session: date | None,
     fee_cash: float,
+    target_matching: TargetMatching = "open_only",
 ) -> list[tuple[ConditionalOrder, tuple[str, ...]]]:
     uncovered = max(0, position.quantity - sum(order.quantity for order in pending_exits))
     remaining = min(uncovered, position.available_quantity) if market else uncovered
@@ -545,6 +552,7 @@ def _target_exit_conditions(
                 fee_cash=fee_cash,
                 acquired_on=position.acquired_on,
                 target=(tier, price),
+                target_matching=target_matching,
                 liquidating=requested == position.quantity,
             )
             if condition.session != session:
@@ -789,7 +797,9 @@ def generate_plan(
             closing_plan
             and closing_plan.operator_reference == operator
             and closing_plan.target_exit_strategy_version == frozen_target_exit_version
-            and (closing_plan.planner_fingerprint == fingerprint or legacy_operator_close)
+            and (closing_plan.planner_fingerprint in (fingerprint, PRE_DAY_LIMIT_PLANNER)
+                 or legacy_operator_close)
+            and closing_plan.request.target_matching == request.target_matching
             and closing_plan.request.study_id == request.study_id
             and closing_plan.request.signal_date == on
             and closing_plan.request.observation_start == request.observation_start
@@ -818,7 +828,7 @@ def generate_plan(
         operator
         and previous_signal_plan
         and (
-            previous_signal_plan.planner_fingerprint == fingerprint
+            previous_signal_plan.planner_fingerprint in (fingerprint, PRE_DAY_LIMIT_PLANNER)
             or is_pre_target_operator_plan(previous_signal_plan)
         )
         and previous_signal_plan.operator_reference
@@ -1080,6 +1090,7 @@ def generate_plan(
                     market if pre_open else None,
                     execution,
                     session=next_session,
+                    target_matching=request.target_matching,
                     fee_cash=float(sell_fee_deficit_cash),
                 )
         if not reasons and execution and market and due and remaining > 0:
@@ -1125,7 +1136,7 @@ def generate_plan(
                         state="pending_exit",
                         reasons=(*reasons, *target_order_reasons),
                         order=target_order,
-                        exit_rule=TARGET_EXIT_RULE,
+                        exit_rule=target_order.trigger,
                         exit_not_before=next_session,
                         **position_fields,
                     )

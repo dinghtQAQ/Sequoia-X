@@ -10,7 +10,7 @@ from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder, DailyPl
 from sequoia_x.planning.operator_selection import OperatorReference
 from sequoia_x.research.dataset import DailyBar, SecurityState
 from sequoia_x.research.protocol import DateWindow, FrozenModel
-from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt
+from sequoia_x.research.replay import DividendReceivable, ExecutionPolicy, FillAttempt, TargetMatching
 from sequoia_x.research.statistics import AccountStatistics
 
 Money = Annotated[Decimal, Field(decimal_places=2)]
@@ -37,6 +37,14 @@ class PaperConfig(FrozenModel):
         min_length=1,
     )
     minimum_mature_signal_dates: int | None = Field(default=None, ge=1)
+    target_matching: TargetMatching = "open_only"
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
+        return payload
 
     @model_validator(mode="after")
     def review_calendar(self) -> "PaperConfig":

@@ -128,12 +128,13 @@ def test_flag_waits_without_reserving_cash_or_creating_an_order(tmp_path):
     assert not registry.decisions(STUDY)
 
 
-def paper_run(tmp_path, *, first_index=SIGNAL):
+def paper_run(tmp_path, *, first_index=SIGNAL, **config):
     first = CALENDAR[first_index]
     clock = Clock(first)
     account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
     account.start(
         PaperConfig(
+            **config,
             account_id="flag-operator",
             study_id=STUDY,
             first_session=first,
