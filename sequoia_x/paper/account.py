@@ -36,7 +36,7 @@ from sequoia_x.research.statistics import BaselineReport, implementation_fingerp
 
 from .flag_exits import (
     adjust_exit_targets,
-    expire_exit_targets,
+    close_exit_targets,
     initialize_exit_targets,
     project_exit_targets,
 )
@@ -556,12 +556,13 @@ class PaperAccount:
                         else None
                     ),
                     adjust_exit_targets=adjust_exit_targets,
+                    day30_reduce=config.day30_reduce,
                 )
             except ReconciliationError as error:
                 return alert("reconciliation_failed", (str(error),))
             if config.study_id == FLAG_REBOUND_STUDY:
                 account = replace(
-                    account, lots=expire_exit_targets(account.lots, market.snapshot, on)
+                    account, lots=close_exit_targets(account.lots, market.snapshot, on)
                 )
 
             snapshot = account_snapshot(

@@ -9,7 +9,9 @@ from sequoia_x.planning.exit_targets import (
     KNOWN_UNSUPPORTED_ACTIONS,
     FlagExitTarget,
     adjust_flag_exit_target,
+    adjusted_reduction_quantity,
     compute_flag_exit_target,
+    day30_reduction_quantity,
 )
 from sequoia_x.planning.models import AccountPosition, TargetExitProjection, TargetExitTier
 from sequoia_x.planning.operator_selection import FLAG_OPERATOR_REFERENCES, ResistanceSellRule
@@ -99,10 +101,19 @@ def adjust_exit_targets(
         quantity=change.quantity,
         lot_size=state.lot_size if state else 0,
     )
-    return _paper_targets(adjusted)
+    result = _paper_targets(adjusted)
+    if isinstance(result, str):
+        return result
+    return result.model_copy(update={
+        "day30_lower_filled": targets.day30_lower_filled,
+        "day30_decided_on": targets.day30_decided_on,
+        "reduction_remaining": adjusted_reduction_quantity(
+            targets.reduction_remaining, lot.quantity, change.quantity, state.lot_size
+        ) if state is not None else 0,
+    })
 
 
-def expire_exit_targets(
+def close_exit_targets(
     lots: tuple[PaperLot, ...], market: DatasetSnapshot, session: date
 ) -> tuple[PaperLot, ...]:
     closing = bisect_right(market.calendar, session)
@@ -111,7 +122,27 @@ def expire_exit_targets(
         sell_rule = _sell_rule(lot.strategy_version)
         if lot.exit_targets is not None and sell_rule is not None:
             acquired = bisect_left(market.calendar, lot.acquired_on)
-            if closing - acquired >= sell_rule.backstop_sessions:
+            held = closing - acquired
+            targets = lot.exit_targets
+            if (
+                held == 30 and lot.quantity and targets.day30_lower_filled is not None
+                and targets.day30_decided_on is None
+            ):
+                state = market.state_at(lot.symbol, session)
+                valid_close = (
+                    state is not None and state.listed and not state.suspended
+                    and lot.price_as_of == session and lot.valuation_status == "current"
+                    and lot.price is not None
+                )
+                pending = day30_reduction_quantity(
+                    held, close_price=Decimal(str(lot.price)) if valid_close else None,
+                    reference_price=targets.reference_price, lower_filled=targets.day30_lower_filled,
+                    quantity=lot.quantity, lot_size=state.lot_size if state else 0,
+                )
+                lot = lot.model_copy(update={"exit_targets": targets.model_copy(update={
+                    "day30_decided_on": session, "reduction_remaining": pending,
+                })})
+            if held >= sell_rule.backstop_sessions:
                 lot = lot.model_copy(update={"exit_targets": None})
         updated.append(lot)
     return tuple(updated)
@@ -131,5 +162,6 @@ def project_exit_targets(position: AccountPosition, targets: PaperExitTargets) -
         lower=project("lower"),
         upper=project("upper"),
         exact_reference_price=targets.reference_price,
+        reduction_remaining=targets.reduction_remaining,
     )
     return position.model_copy(update={"target_exit": target})

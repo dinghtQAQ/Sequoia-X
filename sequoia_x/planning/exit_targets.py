@@ -35,6 +35,32 @@ class FlagExitTarget(FrozenModel):
         return payload
 
 
+def day30_reduction_quantity(
+    holding_sessions: int, *, close_price: Decimal | None, reference_price: Decimal,
+    lower_filled: bool, quantity: int, lot_size: int = 100,
+) -> int:
+    """买入为第 1 日。下档零成交且第 30 日收盘浮亏时，至多减半并向下取整手。"""
+    if (
+        holding_sessions != 30 or lower_filled or close_price is None
+        or not 0 < close_price < reference_price or lot_size <= 0
+    ):
+        return 0
+    return quantity // (2 * lot_size) * lot_size
+
+
+def reduction_allocations(quantity: int, lower_remaining: int, upper_remaining: int) -> tuple[int, int]:
+    """从两档余量中为减仓单预留股数；先用下档，再用上档。"""
+    if min(quantity, lower_remaining, upper_remaining) < 0 or quantity > lower_remaining + upper_remaining:
+        raise ValueError("减仓数量超过档位余量")
+    lower = min(quantity, lower_remaining)
+    return lower, quantity - lower
+
+
+def adjusted_reduction_quantity(pending: int, before: int, after: int, lot_size: int) -> int:
+    """对未成交减仓额度应用同一股数比例，零股留给原持仓。"""
+    return pending * after // (before * lot_size) * lot_size
+
+
 class _Fallback(Exception):
     pass
 
@@ -119,8 +145,12 @@ def compute_flag_exit_target(
     entry_price: float,
     quantity: int,
     lot_size: int,
+    lower_floor: Decimal = Decimal("1.03"),
+    upper_floor: Decimal = Decimal("1.06"),
 ) -> FlagExitTarget:
     """冻结实际买入后的两档目标。reason 有值时沿用原定期退出。"""
+    if not lower_floor > 1 or not upper_floor > lower_floor:
+        return FlagExitTarget(reason="invalid_target_floor")
     if acquired_on not in snapshot.calendar:
         return FlagExitTarget(reason="entry_date_outside_calendar")
     if not isfinite(entry_price) or entry_price <= 0:
@@ -139,9 +169,9 @@ def compute_flag_exit_target(
     if not above:
         return FlagExitTarget(reason="no_resistance_above_entry")
 
-    raw_lower = max(reference * Decimal("1.03"), _quantile(above, Decimal("0.75")))
+    raw_lower = max(reference * lower_floor, _quantile(above, Decimal("0.75")))
     raw_upper = max(
-        raw_lower + QUOTE_TICK, reference * Decimal("1.06"), _quantile(above, Decimal("0.95"))
+        raw_lower + QUOTE_TICK, reference * upper_floor, _quantile(above, Decimal("0.95"))
     )
     lower = _ceil_cent(raw_lower)
     upper = max(lower + QUOTE_TICK, _ceil_cent(raw_upper))

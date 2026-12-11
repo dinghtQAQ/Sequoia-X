@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
+from sequoia_x.planning.exit_targets import reduction_allocations
 from sequoia_x.planning.models import (
     AccountOrder,
     AccountPosition,
@@ -426,29 +427,42 @@ def submission_gaps(
 def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperLot]) -> None:
     quantities: dict[str, int] = defaultdict(int)
     seen_tiers: set[tuple[str, ExitTargetTier]] = set()
+    seen_reductions: set[str] = set()
     for order in orders:
         terms = order.terms
         if terms.side != "sell" or not (terms.requested_quantity or terms.planned_quantity):
             continue
         lot = lots.get(order.signal_id)
         tier = order.exit_target_tier
-        if tier is not None:
+        if tier is not None or terms.day30_reduction:
             if lot is None or lot.exit_targets is None:
                 raise ReconciliationError(f"{order.symbol}: 止盈订单缺少对应持仓档位")
             if (lot.symbol, lot.strategy_version, lot.signal_date) != (
                 order.symbol, order.strategy_version, order.signal_date
             ):
                 raise ReconciliationError(f"{order.symbol}: 止盈订单与持仓信号不一致")
-            key = (order.signal_id, tier)
-            remaining = lot.exit_targets.tier(tier).remaining_quantity
+            targets = lot.exit_targets
+            if terms.day30_reduction:
+                duplicate = order.signal_id in seen_reductions
+                seen_reductions.add(order.signal_id)
+                remaining = targets.reduction_remaining
+            else:
+                assert tier is not None
+                key = (order.signal_id, tier)
+                duplicate = key in seen_tiers
+                seen_tiers.add(key)
+                reserved = reduction_allocations(
+                    targets.reduction_remaining,
+                    targets.lower.remaining_quantity, targets.upper.remaining_quantity,
+                )
+                remaining = targets.tier(tier).remaining_quantity - reserved[int(tier == "upper")]
             if (
-                key in seen_tiers
+                duplicate
                 or terms.planned_quantity > terms.requested_quantity
                 or terms.planned_quantity > remaining
                 or terms.planned_quantity % 100
             ):
                 raise ReconciliationError(f"{order.symbol}: 止盈订单重复或数量与档位余量不符")
-            seen_tiers.add(key)
         elif lot is not None and lot.exit_targets is not None and terms.planned_quantity:
             raise ReconciliationError(f"{order.symbol}: 原期限卖单须先结束止盈档位")
         quantities[order.signal_id] += terms.planned_quantity
@@ -461,6 +475,8 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
 def _matching_priority(order: PaperOrder, bars: dict[str, DailyBar]) -> tuple[int, str, int]:
     if order.terms.side == "buy":
         return (2, "", 0)
+    if order.terms.day30_reduction:
+        return (0, order.signal_id, -1)
     if order.exit_target_tier is None:
         return (1, "", 0)
     bar = bars.get(order.symbol)
@@ -692,6 +708,7 @@ def settle(
     cancellations: set[str],
     excluded: bool,
     initialize_exit_targets: InitializeExitTargets | None = None,
+    day30_reduce: bool = False,
     adjust_exit_targets: AdjustExitTargets | None = None,
 ) -> Settlement:
     """按冻结订单结算，实际买入成交后可初始化该批次的止盈档位。"""
@@ -795,6 +812,8 @@ def settle(
                 update = initialize_exit_targets(bought, order, fill, market)
                 fallback = update if isinstance(update, str) else None
                 targets = update if isinstance(update, PaperExitTargets) else None
+                if targets is not None and day30_reduce:
+                    targets = targets.model_copy(update={"day30_lower_filled": False})
                 bought = bought.model_copy(
                     update={
                         "exit_targets": _validated_targets(bought, targets, bought.quantity),
@@ -807,8 +826,24 @@ def settle(
             remaining = lot.quantity - fill.quantity
             targets = lot.exit_targets
             tier = order.exit_target_tier
-            if tier is not None:
+            if order.terms.day30_reduction:
                 assert targets is not None
+                lower, upper = reduction_allocations(
+                    fill.quantity, targets.lower.remaining_quantity, targets.upper.remaining_quantity,
+                )
+                targets = targets.model_copy(update={
+                    "reduction_remaining": targets.reduction_remaining - fill.quantity,
+                    "lower": targets.lower.model_copy(update={
+                        "remaining_quantity": targets.lower.remaining_quantity - lower,
+                    }),
+                    "upper": targets.upper.model_copy(update={
+                        "remaining_quantity": targets.upper.remaining_quantity - upper,
+                    }),
+                })
+            elif tier is not None:
+                assert targets is not None
+                if tier == "lower" and targets.day30_lower_filled is False:
+                    targets = targets.model_copy(update={"day30_lower_filled": True})
                 matched = targets.tier(tier)
                 unmatched_quantity = matched.remaining_quantity - fill.quantity
                 targets = targets.model_copy(

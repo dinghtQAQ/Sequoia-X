@@ -32,7 +32,12 @@ from sequoia_x.research.replay import (
 from sequoia_x.research.statistics import BaselineReport
 
 from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_plan_strategy
-from .exit_targets import FlagExitTarget, adjust_flag_exit_target
+from .exit_targets import (
+    FlagExitTarget,
+    adjust_flag_exit_target,
+    adjusted_reduction_quantity,
+    reduction_allocations,
+)
 from .models import (
     SELL_FEE_RULE,
     AccountOrder,
@@ -54,6 +59,7 @@ MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
+REDUCTION_EXIT_RULE = "第30日收盘冻结减仓量，下一交易日开盘卖出，未成交余量逐日重试"
 DAY_TARGET_EXIT_RULE = "开盘前冻结两档限价与数量，当日有效；第60日收盘后余仓按原规则退出"
 PRE_DAY_LIMIT_PLANNER = "dfd65fbd78966c1c99808b2a69aebb276906f81b07e9671838e5f084b3b0306e"
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
@@ -486,6 +492,7 @@ def _frozen_target_tiers(
         lower_unrounded_price=close_lower.unrounded_price,
         upper_unrounded_price=close_upper.unrounded_price,
     )
+    pending_reduction = close_target.reduction_remaining
     if market and session and any(
         action.symbol == position.symbol and action.ex_date == session
         for action in market.snapshot.actions
@@ -503,6 +510,12 @@ def _frozen_target_tiers(
         )
         if expected.reason:
             return (), ("目标卖出回退：" + expected.reason,)
+        assert close_position is not None and state is not None
+        pending_reduction = adjusted_reduction_quantity(
+            pending_reduction, close_position.quantity, position.quantity, state.lot_size
+        )
+    if target.reduction_remaining != pending_reduction:
+        return (), ("减仓余量与收盘冻结数量或公司行动不一致",)
     if (target.lower.price, target.upper.price, target.reference_price) != (
         expected.lower_price, expected.upper_price, expected.reference_price
     ):
@@ -540,8 +553,25 @@ def _target_exit_conditions(
     if pending_by_tier[None]:
         return []
     orders = []
-    for tier, price, shares in tiers:
-        requested = max(0, min(remaining, shares - pending_by_tier[tier]))
+    reduction = position.target_exit.reduction_remaining if position.target_exit else 0
+    lower_reserved, upper_reserved = reduction_allocations(reduction, tiers[0][2], tiers[1][2])
+    if reduction:
+        available = sum(
+            min(reserved, max(0, shares - pending_by_tier[tier]))
+            for (tier, _, shares), reserved in zip(tiers, (lower_reserved, upper_reserved))
+        )
+        requested = min(remaining, available) // 100 * 100
+        if requested:
+            condition, reasons = _exit_condition(
+                market, execution, symbol=position.symbol, session=session, quantity=requested,
+                fee_cash=fee_cash, acquired_on=position.acquired_on,
+            )
+            orders.append((condition.model_copy(update={
+                "trigger": REDUCTION_EXIT_RULE, "day30_reduction": True,
+            }), reasons))
+            remaining -= requested
+    for (tier, price, shares), reserved in zip(tiers, (lower_reserved, upper_reserved)):
+        requested = max(0, min(remaining, shares - reserved - pending_by_tier[tier]))
         if requested:
             condition, reasons = _exit_condition(
                 market,
@@ -1137,7 +1167,7 @@ def generate_plan(
             for target_order, target_order_reasons in target_orders:
                 items.append(
                     item(
-                        item_id=f"position-target:{target_order.target_tier}:{position.position_id}",
+                        item_id=f"position-target:{target_order.target_tier or 'reduce'}:{position.position_id}",
                         state="pending_exit",
                         reasons=(*reasons, *target_order_reasons),
                         order=target_order,

@@ -38,10 +38,13 @@ class PaperConfig(FrozenModel):
     )
     minimum_mature_signal_dates: int | None = Field(default=None, ge=1)
     target_matching: TargetMatching = "open_only"
+    day30_reduce: bool = False
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if not self.day30_reduce:
+            payload.pop("day30_reduce", None)
         if self.target_matching == "open_only":
             payload.pop("target_matching", None)
         return payload
@@ -133,6 +136,21 @@ class PaperExitTargets(FrozenModel):
     reference_price: Decimal = Field(gt=0)
     lower: PaperExitTarget
     upper: PaperExitTarget
+    # None 表示此批次买入时未启用第 30 日检查。
+    day30_lower_filled: bool | None = None
+    day30_decided_on: date | None = None
+    reduction_remaining: int = Field(default=0, ge=0, multiple_of=100)
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.day30_lower_filled is None:
+            payload.pop("day30_lower_filled", None)
+        if self.day30_decided_on is None:
+            payload.pop("day30_decided_on", None)
+        if not self.reduction_remaining:
+            payload.pop("reduction_remaining", None)
+        return payload
 
     @property
     def remaining_quantity(self) -> int:
@@ -143,6 +161,10 @@ class PaperExitTargets(FrozenModel):
 
     @model_validator(mode="after")
     def ordered_prices(self) -> "PaperExitTargets":
+        if self.reduction_remaining > self.remaining_quantity or (
+            self.reduction_remaining and self.day30_decided_on is None
+        ) or (self.day30_decided_on is not None and self.day30_lower_filled is None):
+            raise ValueError("减仓余量与已冻结决定或持仓数量不符")
         if not self.reference_price < self.lower.limit_price < self.upper.limit_price:
             raise ValueError("止盈参考价、下档限价和上档限价须严格递增")
         return self
