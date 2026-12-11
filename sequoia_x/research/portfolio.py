@@ -632,6 +632,14 @@ class _SharedAccount:
 
         return fee_cash
 
+    def _sell_due_opening(self, session: date, pre_auction_cash: Decimal) -> Decimal:
+        """Opening-batch sells run before buys and may release opening cash."""
+        return self._sell_due(session, pre_auction_cash)
+
+    def _sell_due_intraday(self, session: date, pre_auction_cash: Decimal) -> Decimal:
+        """Intraday sells run after buys; proceeds cannot fund the same opening."""
+        return pre_auction_cash
+
     def _schedule_exits(self, session: date, index: int) -> None:
         for lot in self.lots.values():
             if (
@@ -818,8 +826,9 @@ class _SharedAccount:
             prepared = self._prepare_opening_buys(
                 session, opening_cash, previous_nav - self.day_costs
             )
-            exit_fee_cash = self._sell_due(session, opening_cash)
+            exit_fee_cash = self._sell_due_opening(session, opening_cash)
             self._buy_pending(session, index, prepared)
+            exit_fee_cash = self._sell_due_intraday(session, exit_fee_cash)
             positions, flags = self._mark(session)
             unexitable_value = self._unexitable_value(session, exit_fee_cash)
             market = sum((_amount(position.market_value) for position in positions), Decimal(0))

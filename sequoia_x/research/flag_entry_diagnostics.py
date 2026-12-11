@@ -156,6 +156,7 @@ def compare_flag_rankings(
             [by_signal[o.signal_id] for o in width[day]],
             width_orders=width[day],
             code_orders=code[day],
+            same_account_state=False,
         )
         for day in sorted(width)
     ]
