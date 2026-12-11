@@ -7,10 +7,21 @@ from typing import Literal
 import pytest
 
 
-def _sample(sessions=4, symbols=("AAA", "BBB"), changes=None, actions=(), state_changes=None):
+def _sample(
+    sessions=4,
+    symbols=("AAA", "BBB"),
+    changes=None,
+    actions=(),
+    state_changes=None,
+    calendar=None,
+):
     from sequoia_x.research.dataset import DatasetSnapshot
 
-    calendar = tuple(date(2024, 1, 1) + timedelta(days=index) for index in range(sessions))
+    calendar = (
+        tuple(calendar)
+        if calendar is not None
+        else tuple(date(2024, 1, 1) + timedelta(days=index) for index in range(sessions))
+    )
     bars = []
     states = []
     for index, session in enumerate(calendar):

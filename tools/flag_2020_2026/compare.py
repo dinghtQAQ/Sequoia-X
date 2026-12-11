@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +29,11 @@ from sequoia_x.research.flag_entry_diagnostics import compare_flag_rankings  # n
 
 RANK = "flag_consolidation_10d_asc"
 CODE = "symbol_order"
-LOWER_08 = 1.0 + 0.03 * 0.8
+LOWER_TARGET_SCALE = Decimal("0.8")
+H2_OPENING_FILL_BASIS = "open_known"
+H2_COMPARISON_VERSION = (
+    "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -48,6 +53,7 @@ VARIANTS = (
         "require_up_close": False,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+open_baseline",
     },
     {
@@ -58,6 +64,7 @@ VARIANTS = (
         "require_up_close": False,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict",
     },
     {
@@ -68,6 +75,7 @@ VARIANTS = (
         "require_up_close": False,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": (
             "flag-rebound-close-v2+flag_consolidation_10d_asc+"
             "day_strict+day30_reduce"
@@ -81,6 +89,7 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+up_close",
     },
     {
@@ -91,6 +100,7 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": (
             "flag-rebound-close-v2+flag_consolidation_10d_asc+"
             "day_strict+day30_reduce+up_close"
@@ -104,6 +114,7 @@ VARIANTS = (
         "require_up_close": False,
         "selection": CODE,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": "flag-rebound-close-v2+symbol_order+day_strict",
     },
     {
@@ -114,6 +125,7 @@ VARIANTS = (
         "require_up_close": True,
         "selection": CODE,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": "flag-rebound-close-v2+symbol_order+day_strict+day30_reduce+up_close",
     },
     {
@@ -124,6 +136,7 @@ VARIANTS = (
         "require_up_close": True,
         "selection": RANK,
         "lower_floor": 1.03,
+        "lower_target_scale": 1.0,
         "strategy_version": (
             "flag-rebound-close-v2+flag_consolidation_10d_asc+"
             "day_touch+day30_reduce+up_close"
@@ -131,12 +144,13 @@ VARIANTS = (
     },
     {
         "name": "day_strict_reduce_up_lower08",
-        "role": "lower_floor_sensitivity",
+        "role": "lower_target_sensitivity",
         "target_matching": "day_strict",
         "day30_reduce": True,
         "require_up_close": True,
         "selection": RANK,
-        "lower_floor": LOWER_08,
+        "lower_floor": 1.03,
+        "lower_target_scale": float(LOWER_TARGET_SCALE),
         "strategy_version": (
             "flag-rebound-close-v2+flag_consolidation_10d_asc+"
             "day_strict+day30_reduce+up_close+lower08"
@@ -171,6 +185,7 @@ def summary_row(variant: dict, summary: dict, base: dict | None) -> dict:
         "require_up_close": variant["require_up_close"],
         "selection": variant["selection"],
         "lower_floor": variant["lower_floor"],
+        "lower_target_scale": variant["lower_target_scale"],
         "ending_nav_cny": full["ending_nav_cny"],
         "annualized_net_return": full["annualized_net_return"],
         "max_drawdown": full["max_drawdown"],
@@ -425,12 +440,10 @@ def main() -> None:
             day30_reduce=variant["day30_reduce"],
             require_up_close=variant["require_up_close"],
             lower_floor=variant["lower_floor"],
+            lower_target_scale=variant["lower_target_scale"],
+            opening_fill_basis=H2_OPENING_FILL_BASIS,
             strategy_version=variant["strategy_version"],
-            comparison_version=(
-                "none-descriptive-replay"
-                if variant["name"] == "open_baseline"
-                else "flag-rebound-close-v2+flag_consolidation_10d_asc+open_baseline"
-            ),
+            comparison_version=H2_COMPARISON_VERSION,
             study_id="flag-2020-2026-r1-r4-comparison",
             rescan=False,
             scan_start=args.scan_start,
@@ -443,6 +456,19 @@ def main() -> None:
             contexts[variant["name"]] = (account, runner, snapshot)
         else:
             results[variant["name"]] = result
+
+    weak_precision_rows = []
+    for variant in variants:
+        path = out_root / variant["name"] / "weak_precision_reconciliation.csv"
+        if not path.exists():
+            continue
+        with path.open(newline="") as stream:
+            weak_precision_rows.extend(
+                {"variant": variant["name"], **row}
+                for row in csv.DictReader(stream)
+            )
+    if weak_precision_rows:
+        write_csv(out_root / "weak_precision_reconciliation.csv", weak_precision_rows)
 
     baseline_name = "day_strict"
     baseline = results.get(baseline_name)
@@ -508,6 +534,8 @@ def main() -> None:
         "rescan": args.rescan,
         "input_mode": "preheated_rescan" if args.rescan else "persisted_scan",
         "baseline": baseline_name,
+        "opening_fill_basis": H2_OPENING_FILL_BASIS,
+        "weak_precision_reconciliation_rows": len(weak_precision_rows),
         "ranking": ranking,
         "variants": {name: results[name] for name in results},
         "source_commit": subprocess.check_output(

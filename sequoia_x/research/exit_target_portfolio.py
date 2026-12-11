@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from inspect import signature
 from typing import Literal
 
 from sequoia_x.paper.settlement import quote_target_sell as quote_day_target_sell
@@ -53,7 +54,14 @@ from .replay import (
     validate_execution_policy,
 )
 
-IMPLEMENTATION_VERSION = "issue19-target-range-research-v2"
+IMPLEMENTATION_VERSION = "issue19-target-range-research-v3"
+OpeningFillBasis = Literal["daily_range", "open_known"]
+_QUOTE_OPEN_FILL_HAS_BASIS = (
+    "opening_fill_basis" in signature(quote_open_fill).parameters
+)
+_QUOTE_TARGET_SELL_HAS_BASIS = (
+    "opening_fill_basis" in signature(quote_day_target_sell).parameters
+)
 MODELED_TARGET_REASONS = frozenset(
     {
         "opening_below_target_limit",
@@ -63,6 +71,77 @@ MODELED_TARGET_REASONS = frozenset(
         "insufficient_cash_for_execution_costs",
     }
 )
+
+
+def _require_opening_fill_basis(basis: OpeningFillBasis) -> None:
+    if basis not in ("daily_range", "open_known"):
+        raise ValueError("未知开盘成交口径")
+    if basis == "open_known" and not _QUOTE_OPEN_FILL_HAS_BASIS:
+        raise ValueError("当前回放实现尚不支持 open_known 开盘成交口径")
+
+
+def _quote_open_fill(
+    bar: DailyBar | None,
+    state: SecurityState | None,
+    side: Literal["buy", "sell"],
+    quantity: int,
+    available_cash: float,
+    policy: ExecutionPolicy,
+    *,
+    acquired_on: date | None = None,
+    used_volume: int = 0,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
+) -> FillAttempt:
+    _require_opening_fill_basis(opening_fill_basis)
+    kwargs = {
+        "acquired_on": acquired_on,
+        "used_volume": used_volume,
+    }
+    if _QUOTE_OPEN_FILL_HAS_BASIS:
+        kwargs["opening_fill_basis"] = opening_fill_basis
+    return quote_open_fill(
+        bar,
+        state,
+        side,
+        quantity,
+        available_cash,
+        policy,
+        **kwargs,
+    )
+
+
+def _quote_day_target_sell(
+    bar: DailyBar | None,
+    state: SecurityState | None,
+    quantity: int,
+    target_price: Decimal,
+    execution: ExecutionPolicy,
+    *,
+    acquired_on: date | None,
+    requested_quantity: int | None = None,
+    used_volume: int = 0,
+    fee_cash: Decimal = Decimal(0),
+    matching: TargetMatching = "open_only",
+    opening_fill_basis: OpeningFillBasis = "daily_range",
+) -> FillAttempt:
+    _require_opening_fill_basis(opening_fill_basis)
+    kwargs = {
+        "acquired_on": acquired_on,
+        "requested_quantity": requested_quantity,
+        "used_volume": used_volume,
+        "fee_cash": fee_cash,
+        "matching": matching,
+    }
+    if _QUOTE_TARGET_SELL_HAS_BASIS:
+        kwargs["opening_fill_basis"] = opening_fill_basis
+    return quote_day_target_sell(
+        bar,
+        state,
+        quantity,
+        target_price,
+        execution,
+        **kwargs,
+    )
 
 
 class TargetActionAdjustment(FrozenModel):
@@ -192,8 +271,10 @@ def run_target_portfolio(
     day30_reduce: bool = False,
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> TargetPortfolioResult:
     """Replay the baseline entry and shared cash with two research target tiers."""
+    _require_opening_fill_basis(opening_fill_basis)
     protocol = frozen_protocol.protocol
     validate_execution_policy(frozen_protocol, execution_policy)
     if protocol.trading.entry_order_time != "next_session_open_limit":
@@ -234,6 +315,7 @@ def run_target_portfolio(
         target_method,
         target_matching,
         day30_reduce,
+        opening_fill_basis,
     )
     result = account.run()
     result = result.model_copy(update={"implementation_version": IMPLEMENTATION_VERSION})
@@ -255,6 +337,7 @@ def match_target_sell(
     acquired_on: date | None,
     used_volume: int,
     fee_cash: float,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> FillAttempt:
     """Match one opening sell only when its post-slippage price meets the target."""
     session = bar.date if bar is not None else (state.effective_date if state else None)
@@ -290,7 +373,7 @@ def match_target_sell(
         limit_down = Decimal(str(state.limit_down))
         if target < limit_down:
             effective_limit = limit_down
-    fill = quote_open_fill(
+    fill = _quote_open_fill(
         bar,
         state,
         "sell",
@@ -299,6 +382,7 @@ def match_target_sell(
         execution,
         acquired_on=acquired_on,
         used_volume=used_volume,
+        opening_fill_basis=opening_fill_basis,
     )
     if fill.quantity and fill.price is not None:
         if Decimal(str(fill.price)) < target:
@@ -354,6 +438,7 @@ class _TargetState:
     reduction_lower_reserved: int = 0
     reduction_upper_reserved: int = 0
     reduction_done: bool = False
+    unlisted_releases: list[tuple[date, int]] = field(default_factory=list)
 
 
 class _TargetAccount(_SharedAccount):
@@ -370,7 +455,9 @@ class _TargetAccount(_SharedAccount):
         method: TargetMethod,
         target_matching: TargetMatching = "open_only",
         day30_reduce: bool = False,
+        opening_fill_basis: OpeningFillBasis = "daily_range",
     ) -> None:
+        _require_opening_fill_basis(opening_fill_basis)
         super().__init__(
             snapshot,
             frozen,
@@ -384,6 +471,7 @@ class _TargetAccount(_SharedAccount):
         self.method = method
         self.target_matching = target_matching
         self.day30_reduce = day30_reduce
+        self.opening_fill_basis = opening_fill_basis
         self.entry_fills: dict[str, PortfolioFill] = {}
         self.targets: dict[str, _TargetState] = {}
         self.target_events: list[TargetEvent] = []
@@ -780,6 +868,8 @@ class _TargetAccount(_SharedAccount):
         super()._apply_actions(session)
         for signal_id, state in self.targets.items():
             old_quantity, old_lower, old_upper, old_reduction = before[signal_id]
+            self._register_unlisted_shares(state, session, old_quantity)
+            self._release_listed_shares(state, session)
             self._adjust_target_for_actions(state, session, old_quantity, old_lower, old_upper)
             if state.fallback:
                 continue
@@ -798,6 +888,57 @@ class _TargetAccount(_SharedAccount):
                 )
                 self._sync_reserved_target_orders(state)
                 self._sync_reduction_order(state, session)
+
+    def _register_unlisted_shares(
+        self,
+        state: _TargetState,
+        session: date,
+        old_quantity: int,
+    ) -> None:
+        new_shares = state.lot.quantity - old_quantity
+        if new_shares <= 0:
+            return
+        share_actions = tuple(
+            action
+            for action in self.snapshot.actions
+            if action.symbol == state.lot.signal.symbol
+            and action.ex_date == session
+            and action.share_multiplier != 1
+            and action.available_on <= session
+        )
+        if len(share_actions) != 1:
+            return
+        release_on = share_actions[0].share_available_on
+        if release_on is None or release_on <= session:
+            return
+        state.unlisted_releases.append((release_on, new_shares))
+        self.target_events.append(
+            TargetEvent(
+                event="target_shares_unlisted",
+                trade_id=state.lot.trade_id,
+                signal_id=state.lot.signal.signal_id,
+                symbol=state.lot.signal.symbol,
+                session=session,
+                quantity=new_shares,
+                reason="shares_not_yet_listed",
+                detail=f"available_on={release_on.isoformat()}",
+            )
+        )
+
+    def _release_listed_shares(self, state: _TargetState, session: date) -> None:
+        state.unlisted_releases = [
+            (release_on, quantity)
+            for release_on, quantity in state.unlisted_releases
+            if release_on > session
+        ]
+
+    def _sellable_quantity(self, state: _TargetState, session: date) -> int:
+        unlisted = sum(
+            quantity
+            for release_on, quantity in state.unlisted_releases
+            if release_on > session
+        )
+        return max(0, state.lot.quantity - unlisted)
 
     def _sync_reduction_order(self, state: _TargetState, session: date) -> None:
         order = next(
@@ -824,7 +965,11 @@ class _TargetAccount(_SharedAccount):
         self.orders[position] = order.model_copy(
             update={
                 "requested_quantity": state.reduction_remaining_quantity,
-                "scheduled_for": self._next_session(session),
+                "scheduled_for": (
+                    order.scheduled_for
+                    if order.scheduled_for is not None and order.scheduled_for <= session
+                    else order.scheduled_for or self._next_session(session)
+                ),
             }
         )
 
@@ -998,6 +1143,7 @@ class _TargetAccount(_SharedAccount):
                     reason=fill.reason,
                 )
             )
+            self._record_same_day_two_tier(state, session, tier)
             return
         key = (state.lot.signal.signal_id, tier, fill.reason)
         if key in self._first_blocked_event:
@@ -1018,14 +1164,49 @@ class _TargetAccount(_SharedAccount):
             )
         )
 
-    def _target_quantity(self, state: _TargetState, tier: Literal["lower", "upper"]) -> int:
+    def _record_same_day_two_tier(
+        self,
+        state: _TargetState,
+        session: date,
+        tier: Literal["lower", "upper"],
+    ) -> None:
+        if state.same_day_two_tier:
+            return
+        filled_tiers = {
+            event.tier
+            for event in self.target_events
+            if event.event == "target_fill"
+            and event.signal_id == state.lot.signal.signal_id
+            and event.session == session
+        }
+        filled_tiers.add(tier)
+        if filled_tiers != {"lower", "upper"}:
+            return
+        state.same_day_two_tier = True
+        self.target_events.append(
+            TargetEvent(
+                event="same_day_two_tier",
+                trade_id=state.lot.trade_id,
+                signal_id=state.lot.signal.signal_id,
+                symbol=state.lot.signal.symbol,
+                session=session,
+                quantity=state.lower_filled_quantity + state.upper_filled_quantity,
+            )
+        )
+
+    def _target_quantity(
+        self,
+        state: _TargetState,
+        tier: Literal["lower", "upper"],
+        session: date,
+    ) -> int:
         if tier == "lower":
             remaining = state.lower_remaining_quantity
             reserved = state.reduction_lower_reserved
         else:
             remaining = state.upper_remaining_quantity
             reserved = state.reduction_upper_reserved
-        return max(0, min(remaining - reserved, state.lot.quantity))
+        return max(0, min(remaining - reserved, self._sellable_quantity(state, session)))
 
     def _target_is_opening(
         self, order: PortfolioOrder, state: _TargetState, session: date
@@ -1038,11 +1219,22 @@ class _TargetAccount(_SharedAccount):
             else state.upper_price
         )
         bar = self._bar(order.symbol, session)
-        return (
+        state_obj = self.snapshot.state_at(order.symbol, session)
+        submitted_limit = target
+        if (
             target is not None
+            and state_obj is not None
+            and state_obj.limit_rule == "bounded"
+            and state_obj.limit_up is not None
+            and state_obj.limit_down is not None
+            and target <= Decimal(str(state_obj.limit_up))
+        ):
+            submitted_limit = max(target, Decimal(str(state_obj.limit_down)))
+        return (
+            submitted_limit is not None
             and bar is not None
             and bar.open is not None
-            and Decimal(str(bar.open)) > target
+            and Decimal(str(bar.open)) > submitted_limit
         )
 
     def _process_target_orders(
@@ -1063,7 +1255,6 @@ class _TargetAccount(_SharedAccount):
                 0 if item[1].order_id.endswith(":lower") else 1,
             ),
         )
-        session_filled: dict[str, set[str]] = {}
         for position, order in due:
             state = self.targets.get(order.signal_id)
             tier: Literal["lower", "upper"] = (
@@ -1091,7 +1282,7 @@ class _TargetAccount(_SharedAccount):
                     update={"status": "filled", "scheduled_for": session}
                 )
                 continue
-            quantity = self._target_quantity(state, tier)
+            quantity = self._target_quantity(state, tier, session)
             if quantity <= 0:
                 # The tier still has shares, but the day-30 reduction has
                 # reserved them.  Keep the target order pending instead of
@@ -1128,7 +1319,7 @@ class _TargetAccount(_SharedAccount):
                 continue
             bar = self._bar(order.symbol, session)
             state_obj = self.snapshot.state_at(order.symbol, session)
-            fill = quote_day_target_sell(
+            fill = _quote_day_target_sell(
                 bar,
                 state_obj,
                 quantity,
@@ -1139,6 +1330,7 @@ class _TargetAccount(_SharedAccount):
                 used_volume=self.used_volume.get(order.symbol, 0),
                 fee_cash=fee_cash,
                 matching=self.target_matching,
+                opening_fill_basis=self.opening_fill_basis,
             )
             state.attempt_counts[tier] = state.attempt_counts.get(tier, 0) + 1
             if fill.quantity:
@@ -1159,7 +1351,6 @@ class _TargetAccount(_SharedAccount):
                     state.upper_remaining_quantity -= fill.quantity
                     state.upper_filled_quantity += fill.quantity
                 state.target_fill_sessions.add(session)
-                session_filled.setdefault(order.signal_id, set()).add(tier)
                 fee_cash += min(Decimal(0), cash_amount(fill.cash_delta))
                 if not state.lot.quantity:
                     state.lot.exit_date = session
@@ -1191,7 +1382,11 @@ class _TargetAccount(_SharedAccount):
                 )
                 self._record_target_fill_event(state, session, tier, fill, target, quantity)
                 _record_target_attempt(self, fill, order)
-            remaining_after = self._target_quantity(state, tier)
+            remaining_after = (
+                state.lower_remaining_quantity
+                if tier == "lower"
+                else state.upper_remaining_quantity
+            )
             next_session = self._next_session(session)
             self.orders[position] = order.model_copy(
                 update={
@@ -1214,22 +1409,6 @@ class _TargetAccount(_SharedAccount):
                     "released_quantity": fill.released_quantity,
                 }
             )
-        for signal_id, tiers in session_filled.items():
-            if tiers == {"lower", "upper"}:
-                state = self.targets[signal_id]
-                if not state.same_day_two_tier:
-                    state.same_day_two_tier = True
-                    self.target_events.append(
-                        TargetEvent(
-                            event="same_day_two_tier",
-                            trade_id=state.lot.trade_id,
-                            signal_id=signal_id,
-                            symbol=state.lot.signal.symbol,
-                            session=session,
-                            quantity=state.lower_filled_quantity
-                            + state.upper_filled_quantity,
-                        )
-                    )
         return fee_cash
 
     def _process_reduction_orders(self, session: date, fee_cash: Decimal) -> Decimal:
@@ -1261,14 +1440,25 @@ class _TargetAccount(_SharedAccount):
                 )
                 continue
             lot = state.lot
-            quantity = min(state.reduction_remaining_quantity, lot.quantity) // 100 * 100
+            requested = min(state.reduction_remaining_quantity, lot.quantity)
+            sellable = self._sellable_quantity(state, session)
+            quantity = min(requested, sellable) // 100 * 100
             if quantity <= 0:
+                if requested > 0 and sellable < requested:
+                    self.orders[position] = order.model_copy(
+                        update={
+                            "scheduled_for": self._next_session(session),
+                            "status": "unfilled",
+                            "reason": "day30_reduction_shares_not_listed",
+                        }
+                    )
+                    continue
                 self.orders[position] = order.model_copy(
                     update={"status": "expired", "scheduled_for": None,
                             "reason": "day30_reduction_non_lot_quantity"}
                 )
                 continue
-            fill = quote_open_fill(
+            fill = _quote_open_fill(
                 self._bar(order.symbol, session),
                 self.snapshot.state_at(order.symbol, session),
                 "sell",
@@ -1277,6 +1467,7 @@ class _TargetAccount(_SharedAccount):
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             if fill.quantity:
                 costs = self._record_fill(fill, order)
@@ -1298,21 +1489,33 @@ class _TargetAccount(_SharedAccount):
                 state.reduction_filled_quantity += fill.quantity
                 released_lower = state.reduction_lower_reserved
                 released_upper = state.reduction_upper_reserved
-                state.reduction_lower_reserved = 0
-                state.reduction_upper_reserved = 0
-                state.reduction_remaining_quantity = 0
-                state.reduction_done = True
+                state.reduction_done = state.reduction_remaining_quantity <= 0
+                if state.reduction_done:
+                    state.reduction_lower_reserved = 0
+                    state.reduction_upper_reserved = 0
                 self._sync_reserved_target_orders(state)
                 if not lot.quantity:
                     lot.exit_date = session
+                    state.reduction_remaining_quantity = 0
+                    state.reduction_lower_reserved = 0
+                    state.reduction_upper_reserved = 0
+                    state.reduction_done = True
                 fee_cash += min(Decimal(0), cash_amount(fill.cash_delta))
                 self.orders[position] = order.model_copy(
                     update={
-                        "requested_quantity": quantity,
+                        "requested_quantity": order.filled_quantity + quantity,
                         "filled_quantity": order.filled_quantity + fill.quantity,
-                        "scheduled_for": None,
-                        "status": "filled",
-                        "reason": "day30_reduction_filled_stop",
+                        "scheduled_for": (
+                            None
+                            if state.reduction_done
+                            else self._next_session(session)
+                        ),
+                        "status": "filled" if state.reduction_done else "partial",
+                        "reason": (
+                            "day30_reduction_filled_stop"
+                            if state.reduction_done
+                            else "day30_reduction_partial_retry"
+                        ),
                         "attempt_count": order.attempt_count + 1,
                         "submitted_quantity": fill.submitted_quantity,
                         "unsubmitted_quantity": fill.unsubmitted_quantity,
@@ -1330,10 +1533,15 @@ class _TargetAccount(_SharedAccount):
                         session=session,
                         quantity=fill.quantity,
                         fill_price=fill.price,
-                        reason="first_positive_reduction_fill_stops",
+                        reason=(
+                            "reduction_complete"
+                            if state.reduction_done
+                            else "partial_reduction_retry_scheduled"
+                        ),
                         detail=(
                             f"requested={quantity}; released_lower={released_lower}; "
-                            f"released_upper={released_upper}"
+                            f"released_upper={released_upper}; "
+                            f"remaining={state.reduction_remaining_quantity}"
                         ),
                     )
                 )
@@ -1381,14 +1589,22 @@ class _TargetAccount(_SharedAccount):
                 or order.scheduled_for > session
             ):
                 continue
+            state = self.targets.get(order.signal_id)
             lot = self.lots[order.signal_id]
-            quantity = lot.quantity
+            quantity = min(
+                lot.quantity,
+                self._sellable_quantity(state, session) if state is not None else lot.quantity,
+            )
             if quantity <= 0:
                 self.orders[position] = order.model_copy(
-                    update={"status": "filled", "scheduled_for": session}
+                    update={
+                        "status": "unfilled",
+                        "scheduled_for": self._next_session(session),
+                        "reason": "backstop_shares_not_listed",
+                    }
                 )
                 continue
-            fill = quote_open_fill(
+            fill = _quote_open_fill(
                 self._bar(order.symbol, session),
                 self.snapshot.state_at(order.symbol, session),
                 "sell",
@@ -1397,14 +1613,16 @@ class _TargetAccount(_SharedAccount):
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             costs = self._record_fill(fill, order)
             lot.exit_cash += cash_amount(fill.cash_delta)
             fee_cash += min(Decimal(0), cash_amount(fill.cash_delta))
             lot.costs += costs
+            before_quantity = lot.quantity
             lot.quantity -= fill.quantity
             lot.last_market_value = cash_amount(
-                lot.last_market_value * lot.quantity / quantity
+                lot.last_market_value * lot.quantity / before_quantity
             )
             if not lot.quantity:
                 lot.exit_date = session
@@ -1415,7 +1633,13 @@ class _TargetAccount(_SharedAccount):
                     "requested_quantity": order.filled_quantity + quantity,
                     "filled_quantity": order.filled_quantity + fill.quantity,
                     "scheduled_for": (self._next_session(session) if lot.quantity else session),
-                    "status": fill.status,
+                    "status": (
+                        "filled"
+                        if not lot.quantity
+                        else "partial"
+                        if fill.quantity
+                        else "unfilled"
+                    ),
                     "reason": fill.reason,
                     "attempt_count": order.attempt_count + 1,
                     "submitted_quantity": fill.submitted_quantity,
@@ -1470,7 +1694,6 @@ class _TargetAccount(_SharedAccount):
                 0 if item[1].order_id.endswith(":lower") else 1,
             ),
         )
-        session_filled: dict[str, set[str]] = {}
         for position, order in due_targets:
             state = self.targets.get(order.signal_id)
             tier: Literal["lower", "upper"] = (
@@ -1541,6 +1764,7 @@ class _TargetAccount(_SharedAccount):
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
                 fee_cash=float(fee_cash),
+                opening_fill_basis=self.opening_fill_basis,
             )
             state.attempt_counts[tier] = state.attempt_counts.get(tier, 0) + 1
             if fill.quantity:
@@ -1559,7 +1783,6 @@ class _TargetAccount(_SharedAccount):
                     state.upper_remaining_quantity -= fill.quantity
                     state.upper_filled_quantity += fill.quantity
                 state.target_fill_sessions.add(session)
-                session_filled.setdefault(order.signal_id, set()).add(tier)
                 fee_cash += min(Decimal(0), cash_amount(fill.cash_delta))
                 if not lot.quantity:
                     lot.exit_date = session
@@ -1620,22 +1843,6 @@ class _TargetAccount(_SharedAccount):
                 }
             )
 
-        for signal_id, tiers in session_filled.items():
-            if tiers == {"lower", "upper"}:
-                state = self.targets[signal_id]
-                if not state.same_day_two_tier:
-                    state.same_day_two_tier = True
-                    self.target_events.append(
-                        TargetEvent(
-                            event="same_day_two_tier",
-                            trade_id=state.lot.trade_id,
-                            signal_id=signal_id,
-                            symbol=state.lot.signal.symbol,
-                            session=session,
-                            quantity=state.lower_filled_quantity + state.upper_filled_quantity,
-                        )
-                    )
-
         for position, order in enumerate(self.orders):
             if (
                 order.side != "sell"
@@ -1647,12 +1854,19 @@ class _TargetAccount(_SharedAccount):
                 continue
             lot = self.lots[order.signal_id]
             quantity = lot.quantity
+            state = self.targets.get(order.signal_id)
+            if state is not None:
+                quantity = min(quantity, self._sellable_quantity(state, session))
             if quantity <= 0:
                 self.orders[position] = order.model_copy(
-                    update={"status": "filled", "scheduled_for": session}
+                    update={
+                        "status": "unfilled",
+                        "scheduled_for": self._next_session(session),
+                        "reason": "backstop_shares_not_listed",
+                    }
                 )
                 continue
-            fill = quote_open_fill(
+            fill = _quote_open_fill(
                 self._bar(order.symbol, session),
                 self.snapshot.state_at(order.symbol, session),
                 "sell",
@@ -1661,13 +1875,17 @@ class _TargetAccount(_SharedAccount):
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             costs = self._record_fill(fill, order)
             lot.exit_cash += cash_amount(fill.cash_delta)
             fee_cash += min(Decimal(0), cash_amount(fill.cash_delta))
             lot.costs += costs
+            before_quantity = lot.quantity
             lot.quantity -= fill.quantity
-            lot.last_market_value = cash_amount(lot.last_market_value * lot.quantity / quantity)
+            lot.last_market_value = cash_amount(
+                lot.last_market_value * lot.quantity / before_quantity
+            )
             if not lot.quantity:
                 lot.exit_date = session
             else:
@@ -1677,7 +1895,13 @@ class _TargetAccount(_SharedAccount):
                     "requested_quantity": order.filled_quantity + quantity,
                     "filled_quantity": order.filled_quantity + fill.quantity,
                     "scheduled_for": (self._next_session(session) if lot.quantity else session),
-                    "status": fill.status,
+                    "status": (
+                        "filled"
+                        if not lot.quantity
+                        else "partial"
+                        if fill.quantity
+                        else "unfilled"
+                    ),
                     "reason": fill.reason,
                     "attempt_count": order.attempt_count + 1,
                     "submitted_quantity": fill.submitted_quantity,

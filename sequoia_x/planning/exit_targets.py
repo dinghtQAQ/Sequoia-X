@@ -172,9 +172,15 @@ def compute_flag_exit_target(
     lot_size: int,
     lower_floor: Decimal = Decimal("1.03"),
     upper_floor: Decimal = Decimal("1.06"),
+    lower_target_scale: Decimal = Decimal("1"),
 ) -> FlagExitTarget:
     """冻结实际买入后的两档目标。reason 有值时沿用原定期退出。"""
-    if not lower_floor > 1 or not upper_floor > lower_floor:
+    if (
+        not lower_floor > 1
+        or not upper_floor > lower_floor
+        or not lower_target_scale.is_finite()
+        or not lower_target_scale > 0
+    ):
         return FlagExitTarget(reason="invalid_target_floor")
     if acquired_on not in snapshot.calendar:
         return FlagExitTarget(reason="entry_date_outside_calendar")
@@ -194,9 +200,12 @@ def compute_flag_exit_target(
     if not above:
         return FlagExitTarget(reason="no_resistance_above_entry")
 
-    raw_lower = max(reference * lower_floor, _quantile(above, Decimal("0.75")))
+    original_lower = max(reference * lower_floor, _quantile(above, Decimal("0.75")))
+    raw_lower = reference + (original_lower - reference) * lower_target_scale
     raw_upper = max(
-        raw_lower + QUOTE_TICK, reference * upper_floor, _quantile(above, Decimal("0.95"))
+        original_lower + QUOTE_TICK,
+        reference * upper_floor,
+        _quantile(above, Decimal("0.95")),
     )
     lower = _ceil_cent(raw_lower)
     upper = max(lower + QUOTE_TICK, _ceil_cent(raw_upper))

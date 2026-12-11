@@ -10,7 +10,13 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from .protocol import FrozenModel
 
@@ -70,6 +76,7 @@ class CorporateAction(FrozenModel):
     cash_per_share: float = Field(default=0, ge=0)
     withholding_tax_per_share: float = Field(default=0, ge=0)
     share_multiplier: float = Field(default=1, gt=0)
+    share_available_on: Date | None = None
     pay_date: Date | None = None
 
     @property
@@ -83,7 +90,19 @@ class CorporateAction(FrozenModel):
         if self.cash_per_share or self.withholding_tax_per_share:
             if self.pay_date is None or self.pay_date < self.ex_date:
                 raise ValueError("分红必须有不早于除息日的实际入账日")
+        if self.share_available_on is not None:
+            if self.share_available_on < self.ex_date:
+                raise ValueError("新增股份上市日不能早于除权日")
+            if self.share_multiplier == 1:
+                raise ValueError("没有送转股时不能设置新增股份上市日")
         return self
+
+    @model_serializer(mode="wrap")
+    def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
+        payload = serialize(self)
+        if self.share_available_on is None:
+            payload.pop("share_available_on", None)
+        return payload
 
 
 class DatasetManifest(FrozenModel):

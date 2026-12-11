@@ -285,8 +285,6 @@ class MarketInput:
                 if not announcement or (net or tax) and (not pay or pay < ex):
                     action_gaps.append((symbol, ex, "missing_implementation_or_payment_date"))
                     continue
-                if share_rate and shares_list and shares_list > ex:
-                    action_gaps.append((symbol, ex, "share_listing_after_ex_date"))
                 if net or tax or share_rate:
                     actions.append(
                         CorporateAction(
@@ -296,6 +294,11 @@ class MarketInput:
                             cash_per_share=net,
                             withholding_tax_per_share=tax,
                             share_multiplier=1 + share_rate,
+                            share_available_on=(
+                                as_date(shares_list)
+                                if share_rate and shares_list
+                                else None
+                            ),
                             pay_date=as_date(pay),
                         )
                     )

@@ -245,10 +245,21 @@ def test_top_five_selection_orders_only_selected_signal_ids_without_revival(
     assert rows[rejected.signal_id]["symbol_order"]["top_five"] is True
 
     prior = code_result.daily_nav[0]
-    divergent_code_result = code_result.model_copy(update={
+    prior_day_changed = code_result.model_copy(update={
         "daily_nav": (
             prior.model_copy(update={"cash": prior.cash + 1}),
             *code_result.daily_nav[1:],
+        ),
+    })
+    prior_day, = compare_flag_rankings(width_result, prior_day_changed)
+    assert prior_day["same_account_state"] is True
+
+    confirmation_close = code_result.daily_nav[1]
+    divergent_code_result = code_result.model_copy(update={
+        "daily_nav": (
+            code_result.daily_nav[0],
+            confirmation_close.model_copy(update={"cash": confirmation_close.cash + 1}),
+            *code_result.daily_nav[2:],
         ),
     })
     divergent_day, = compare_flag_rankings(width_result, divergent_code_result)

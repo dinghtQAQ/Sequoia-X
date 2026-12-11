@@ -16,13 +16,13 @@ from statistics import mean, median
 import market_input
 from market_input import OUT, RANK, MarketInput, log, write_json
 
-from sequoia_x.paper.settlement import quote_target_sell
 from sequoia_x.planning.exit_targets import adjust_flag_exit_target, compute_flag_exit_target
 from sequoia_x.planning.operator_selection import FLAG_REBOUND_CLOSE_V2
 from sequoia_x.research import exit_target_portfolio as target_portfolio
 from sequoia_x.research.entry_portfolio import _LimitedEntryRuleAccount
 from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.exit_target_portfolio import (
+    OpeningFillBasis,
     TargetActionAdjustment,
     TargetEvent,
     _TargetAccount,
@@ -89,9 +89,18 @@ class EntryInit(_LimitedEntryRuleAccount):
 
 
 def production_quote(
-    bar, state, quantity, target, execution, *, acquired_on, used_volume, fee_cash
+    bar,
+    state,
+    quantity,
+    target,
+    execution,
+    *,
+    acquired_on,
+    used_volume,
+    fee_cash,
+    opening_fill_basis="daily_range",
 ):
-    fill = quote_target_sell(
+    fill = target_portfolio._quote_day_target_sell(
         bar,
         state,
         quantity,
@@ -100,6 +109,7 @@ def production_quote(
         acquired_on=acquired_on,
         used_volume=used_volume,
         fee_cash=Decimal(str(fee_cash)),
+        opening_fill_basis=opening_fill_basis,
     )
     return fill.model_copy(update={"session": state.effective_date, "symbol": state.symbol})
 
@@ -116,6 +126,8 @@ class FinalFlagAccount(_TargetAccount, EntryInit):
         method=METHOD,
         lower_floor=None,
         upper_floor=None,
+        lower_target_scale=None,
+        opening_fill_basis: OpeningFillBasis = "daily_range",
     ):
         self.exact_targets = {}
         self.target_initial = {}
@@ -123,11 +135,14 @@ class FinalFlagAccount(_TargetAccount, EntryInit):
         self.method = method
         self.lower_floor = lower_floor or Decimal(str(method.lower_floor))
         self.upper_floor = upper_floor or Decimal(str(method.upper_floor))
+        self.lower_target_scale = lower_target_scale or Decimal("1")
+        self.opening_fill_basis = opening_fill_basis
         super().__init__(
             *args,
             method=method,
             target_matching=target_matching,
             day30_reduce=day30_reduce,
+            opening_fill_basis=opening_fill_basis,
         )
 
     def _init_targets(self, lot, session):
@@ -144,6 +159,7 @@ class FinalFlagAccount(_TargetAccount, EntryInit):
             lot_size=100,
             lower_floor=self.lower_floor,
             upper_floor=self.upper_floor,
+            lower_target_scale=self.lower_target_scale,
         )
         self.exact_targets[signal_id] = target
         self.target_initial[signal_id] = target
@@ -171,7 +187,15 @@ class FinalFlagAccount(_TargetAccount, EntryInit):
         )
 
     def _adjust_target_for_actions(self, state, session, old_lot_quantity, old_lower, old_upper):
-        if state.fallback or state.target_orders_expired or not state.lot.quantity:
+        if state.fallback:
+            return super()._adjust_target_for_actions(
+                state,
+                session,
+                old_lot_quantity,
+                old_lower,
+                old_upper,
+            )
+        if state.target_orders_expired or not state.lot.quantity:
             return
         signal_id = state.lot.signal.signal_id
         symbol = state.lot.signal.symbol
@@ -340,23 +364,34 @@ def rolling_12m_min(daily_rows):
     return min(values) if values else None
 
 
+def _weak_position_flags(item, index, lower_fills):
+    entry_date = item.get("entry_date")
+    if entry_date is None or item["date"] not in index or entry_date not in index:
+        return False, False
+    holding = index[item["date"]] - index[entry_date] + 1
+    if holding < 30:
+        return False, False
+    first_lower = lower_fills.get(item["signal_id"])
+    if first_lower is not None and first_lower <= item["date"]:
+        return False, False
+    if item.get("valuation_status") != "current" or item.get("price") is None:
+        return False, False
+    entry_price = item.get("entry_price_adjusted", item.get("entry_price"))
+    if entry_price is None:
+        return False, False
+    entry = Decimal(str(entry_price))
+    price = Decimal(str(item["price"]))
+    decimal_weak = price < entry
+    legacy_mixed_weak = item["price"] < entry
+    return decimal_weak, legacy_mixed_weak
+
+
 def average_weak_capital(days, positions, index, lower_fills):
     """Average share of NAV in weak positions over every trading day."""
     by_day = defaultdict(Decimal)
     for item in positions:
-        entry_date = item.get("entry_date")
-        if entry_date is None or item["date"] not in index or entry_date not in index:
-            continue
-        holding = index[item["date"]] - index[entry_date] + 1
-        if holding < 30:
-            continue
-        first_lower = lower_fills.get(item["signal_id"])
-        if first_lower is not None and first_lower <= item["date"]:
-            continue
-        if item.get("valuation_status") != "current" or item.get("price") is None:
-            continue
-        entry_price = item.get("entry_price")
-        if entry_price is None or item["price"] >= entry_price:
+        decimal_weak, _ = _weak_position_flags(item, index, lower_fills)
+        if not decimal_weak:
             continue
         by_day[item["date"]] += Decimal(str(item["market_value_cny"])) / Decimal(
             str(item["nav_cny"])
@@ -411,6 +446,7 @@ def calculate(
     prior = capital
     daily_rows = []
     positions_daily = []
+    weak_precision_rows = []
     for day in days:
         nav = Decimal(str(day.nav))
         cash = Decimal(str(day.cash))
@@ -452,23 +488,44 @@ def calculate(
                 if entry_date is not None and raw_entry_price is not None
                 else None
             )
-            positions_daily.append(
-                {
-                    "date": day.date,
-                    "signal_id": position.signal_id,
-                    "symbol": position.symbol,
-                    "quantity": position.quantity,
-                    "market_value_cny": position.market_value,
-                    "price": position.price,
-                    "price_as_of": position.price_as_of,
-                    "valuation_status": position.valuation_status,
-                    "nav_cny": day.nav,
-                    "entry_date": entry_date,
-                    "entry_price_raw": raw_entry_price,
-                    "entry_price_adjusted": adjusted_entry,
-                    "entry_price": adjusted_entry,
-                }
+            position_row = {
+                "date": day.date,
+                "signal_id": position.signal_id,
+                "symbol": position.symbol,
+                "quantity": position.quantity,
+                "market_value_cny": position.market_value,
+                "price": position.price,
+                "price_as_of": position.price_as_of,
+                "valuation_status": position.valuation_status,
+                "nav_cny": day.nav,
+                "entry_date": entry_date,
+                "entry_price_raw": raw_entry_price,
+                "entry_price_adjusted": adjusted_entry,
+                "entry_price": adjusted_entry,
+            }
+            decimal_weak, legacy_mixed_weak = _weak_position_flags(
+                position_row,
+                index,
+                lower_fill_by_signal,
             )
+            position_row.update(
+                weak_decimal=decimal_weak,
+                weak_legacy_mixed=legacy_mixed_weak,
+            )
+            positions_daily.append(position_row)
+            if decimal_weak != legacy_mixed_weak:
+                weak_precision_rows.append(
+                    {
+                        "date": day.date,
+                        "symbol": position.symbol,
+                        "signal_id": position.signal_id,
+                        "close": position.price,
+                        "entry": adjusted_entry,
+                        "market_value": position.market_value,
+                        "decimal_weak": decimal_weak,
+                        "driver_mixed_type_weak": legacy_mixed_weak,
+                    }
+                )
         prior = nav
     assert abs(float(maximum_drawdown) - account.metrics.max_drawdown) < 1e-12
     assert len(closed) == account.metrics.closed_trades
@@ -633,6 +690,7 @@ def calculate(
     ]
     write_csv("daily_nav.csv", daily_rows)
     write_csv("positions_daily.csv", positions_daily)
+    write_csv("weak_precision_reconciliation.csv", weak_precision_rows)
     write_csv("monthly_nav.csv", monthly)
     write_csv("annual_summary.csv", annual + [full])
     write_csv(
@@ -685,6 +743,7 @@ def calculate(
         raise ArithmeticError(f"资金去向不能重算期末净值: {reconciled_nav} != {ending_nav}")
     summary = {
         "strategy_version": account.strategy_version,
+        "lower_target_scale": float(runner.lower_target_scale),
         "source_commit": "77758efd8e480bc4725569304f4efdb248fc33dd",
         "archived_order_loop": "c810b85",
         "data_snapshot_id": account.data_snapshot_id,
@@ -708,6 +767,7 @@ def calculate(
         "average_weak_capital_ratio": float(
             average_weak_capital(days, positions_daily, index, lower_fill_by_signal)
         ),
+        "weak_precision_reconciliation_rows": len(weak_precision_rows),
         "entry_price_basis": "raw_as_of_corporate_action_adjusted",
         "missed_big_winner_count": sum(item["missed_big_winner"] for item in candidate_diagnostics),
         "rejected_reason_counts": dict(
@@ -846,6 +906,8 @@ def run_variant(
     require_up_close=False,
     lower_floor=None,
     upper_floor=None,
+    lower_target_scale=None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
     strategy_version=None,
     comparison_version="none-descriptive-replay",
     study_id="flag-2020-2026-actual-market",
@@ -926,6 +988,8 @@ def run_variant(
         method=method,
         lower_floor=Decimal(str(method.lower_floor)),
         upper_floor=Decimal(str(method.upper_floor)),
+        lower_target_scale=Decimal(str(lower_target_scale or 1)),
+        opening_fill_basis=opening_fill_basis,
     )
     log(
         "starting continuous account",
@@ -949,6 +1013,7 @@ def run_variant(
     summary["scan_mode"] = "rescan" if rescan else "persisted"
     summary["scan_start"] = scan_start or CALENDAR_START
     summary["target_matching"] = target_matching
+    summary["opening_fill_basis"] = opening_fill_basis
     summary["signal_filter"] = {
         "raw_scan_signals": len(all_signals),
         "preheat_signals_excluded": len(preheat_signals),
@@ -982,6 +1047,12 @@ if __name__ == "__main__":
     parser.add_argument("--require-up-close", action="store_true")
     parser.add_argument("--lower-floor", type=float, default=None)
     parser.add_argument("--upper-floor", type=float, default=None)
+    parser.add_argument("--lower-target-scale", type=float, default=None)
+    parser.add_argument(
+        "--opening-fill-basis",
+        choices=("daily_range", "open_known"),
+        default="daily_range",
+    )
     parser.add_argument("--strategy-version", default=None)
     parser.add_argument("--comparison-version", default="none-descriptive-replay")
     parser.add_argument("--study-id", default="flag-2020-2026-actual-market")
@@ -999,6 +1070,8 @@ if __name__ == "__main__":
         require_up_close=args.require_up_close,
         lower_floor=args.lower_floor,
         upper_floor=args.upper_floor,
+        lower_target_scale=args.lower_target_scale,
+        opening_fill_basis=args.opening_fill_basis,
         strategy_version=args.strategy_version,
         comparison_version=args.comparison_version,
         study_id=args.study_id,

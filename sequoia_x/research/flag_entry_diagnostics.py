@@ -162,18 +162,18 @@ def compare_flag_rankings(
     if width.keys() != code.keys():
         raise ValueError("账本的确认日期不一致")
 
-    def pre_decision_state(account: PortfolioResult, session: date) -> tuple:
-        prior = next(
-            (day for day in reversed(account.daily_nav) if day.date < session),
+    def confirmation_close_state(account: PortfolioResult, session: date) -> tuple:
+        close = next(
+            (day for day in reversed(account.daily_nav) if day.date <= session),
             None,
         )
         positions = (
             ()
-            if prior is None
+            if close is None
             else tuple(
                 sorted(
                     (position.symbol, position.quantity)
-                    for position in prior.positions
+                    for position in close.positions
                     if position.quantity
                 )
             )
@@ -193,7 +193,7 @@ def compare_flag_rankings(
                 if order.created_on < session and order.status == "pending"
             )
         )
-        if prior is None:
+        if close is None:
             return (
                 Decimal(str(account.initial_capital)),
                 Decimal(str(account.initial_capital)),
@@ -202,9 +202,9 @@ def compare_flag_rankings(
                 pending,
             )
         return (
-            Decimal(str(prior.cash)),
-            Decimal(str(prior.available_cash)),
-            Decimal(str(prior.frozen_cash)),
+            Decimal(str(close.cash)),
+            Decimal(str(close.available_cash)),
+            Decimal(str(close.frozen_cash)),
             positions,
             pending,
         )
@@ -216,8 +216,8 @@ def compare_flag_rankings(
             width_orders=width[day],
             code_orders=code[day],
             same_account_state=(
-                pre_decision_state(width_account, day)
-                == pre_decision_state(code_account, day)
+                confirmation_close_state(width_account, day)
+                == confirmation_close_state(code_account, day)
             ),
         )
         for day in sorted(width)
