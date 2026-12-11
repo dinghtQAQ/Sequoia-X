@@ -47,6 +47,10 @@ def main(argv: list[str] | None = None) -> None:
     generate.add_argument(
         "--observation-start", type=date.fromisoformat, help="FLAG 反弹的手工账户启用日"
     )
+    generate.add_argument(
+        "--operator-version",
+        help="明确选择 FLAG 用户选用版本；省略时按原启用日期选择",
+    )
     generate.add_argument("--market", type=Path)
     generate.add_argument("--account", type=Path)
     generate.add_argument("--submission-account", type=Path, help="开盘集合竞价前的最新账户快照")
@@ -107,10 +111,13 @@ def main(argv: list[str] | None = None) -> None:
                 data_cutoff=args.cutoff or (market.as_of if market else datetime.now(MARKET_ZONE)),
                 revision_reason=args.revision_reason,
                 observation_start=args.observation_start,
+                operator_version=args.operator_version,
             )
             operator = args.study_id == FLAG_REBOUND_STUDY
             if request.observation_start and not operator:
                 raise ValueError("--observation-start 只用于 flag-rebound")
+            if request.operator_version and not operator:
+                raise ValueError("--operator-version 只用于 flag-rebound")
             closing_plan = previous_signal_plan = None
             if operator and account and market:
                 on = request.signal_date

@@ -35,6 +35,7 @@ from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_plan
 from .exit_targets import (
     FlagExitTarget,
     adjust_flag_exit_target,
+    adjust_reference_price,
     adjusted_reduction_quantity,
     reduction_allocations,
 )
@@ -51,7 +52,12 @@ from .models import (
     PlanRequest,
     TargetTier,
 )
-from .operator_selection import FLAG_REBOUND, OperatorReference, operator_transition_allowed
+from .operator_selection import (
+    FLAG_OPERATOR_CANDIDATES,
+    FLAG_REBOUND,
+    OperatorReference,
+    operator_transition_allowed,
+)
 from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
 from .revisions import frozen_order_conflicts, signal_input_id
 
@@ -476,10 +482,50 @@ def _frozen_target_tiers(
             or close_target.fallback_reason != target.fallback_reason
             or close_target.lower is not None
             or close_target.upper is not None
-            or close_target.reference_price != target.reference_price
-            or close_target.reduction_remaining != target.reduction_remaining
         ):
-            return (), ("目标卖出回退：无目标价参考价或减仓状态未与收盘冻结一致",)
+            return (), (
+                "目标卖出回退：无目标价参考价或减仓状态未与收盘冻结一致",
+            )
+        assert close_position is not None
+        if close_target.reference_price is None:
+            return (), ("目标卖出回退：缺少收盘参考价",)
+        expected_reference = Decimal(str(close_target.reference_price))
+        expected_reduction = close_target.reduction_remaining
+        if market and session and any(
+            action.symbol == position.symbol and action.ex_date == session
+            for action in market.snapshot.actions
+        ):
+            state = market.snapshot.state_at(position.symbol, position.acquired_on)
+            change = apply_corporate_actions(
+                market.snapshot,
+                position.symbol,
+                session,
+                close_position.quantity,
+            )
+            try:
+                expected_reference = adjust_reference_price(
+                    market.snapshot,
+                    symbol=position.symbol,
+                    session=session,
+                    reference_price=expected_reference,
+                )
+            except ValueError:
+                return (), ("目标卖出回退：公司行动后的参考价不可用",)
+            if state is None or change.quantity != position.quantity or change.reasons:
+                return (), ("目标卖出回退：公司行动后的持仓数量不可核对",)
+            expected_reduction = adjusted_reduction_quantity(
+                close_target.reduction_remaining,
+                close_position.quantity,
+                position.quantity,
+                state.lot_size,
+            )
+        if (
+            Decimal(str(target.reference_price)) != expected_reference
+            or target.reduction_remaining != expected_reduction
+        ):
+            return (), (
+                "目标卖出回退：盘前参考价或减仓数量与公司行动不一致",
+            )
         return (), ()
     if close_target and close_target.fallback_reason:
         return (), ("目标卖出回退：" + close_target.fallback_reason,)
@@ -565,7 +611,9 @@ def _target_exit_conditions(
         return []
     orders = []
     reduction = position.target_exit.reduction_remaining if position.target_exit else 0
-    if reduction and not tiers:
+    if not tiers:
+        if not reduction:
+            return []
         requested = min(remaining, reduction) // 100 * 100
         if requested:
             condition, reasons = _exit_condition(
@@ -797,6 +845,13 @@ def generate_plan(
             submission_account.model_dump_json()
         )
     active, approval_reasons = resolve_plan_strategy(registry, request, report)
+    if (
+        isinstance(active, OperatorReference)
+        and active in FLAG_OPERATOR_CANDIDATES
+        and request.operator_version is not None
+        and request.target_matching != active.target_matching
+    ):
+        request = request.model_copy(update={"target_matching": active.target_matching})
     on = request.signal_date
     next_session = _next_market_session(market, on)
     clock_reasons = _market_time_reasons(request, market)

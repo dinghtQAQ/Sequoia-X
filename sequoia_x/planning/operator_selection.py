@@ -14,13 +14,20 @@ from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, mod
 from sequoia_x.research.entry_rules import EntryRule
 from sequoia_x.research.portfolio import PortfolioPolicy
 from sequoia_x.research.protocol import FrozenModel, TradingPolicy
-from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule
+from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule, TargetMatching
+
+OpeningFillBasis = Literal["daily_range", "open_known"]
 
 FLAG_REBOUND_STUDY = "flag-rebound"
 FLAG_REBOUND_SOURCE_ISSUE_18 = "https://github.com/dinghtQAQ/Sequoia-X/issues/18"
 FLAG_REBOUND_SOURCE_ISSUE_19 = "https://github.com/dinghtQAQ/Sequoia-X/issues/19"
 FLAG_REBOUND_ENTRY_OBSERVATION_START = date(2026, 12, 1)
 FLAG_REBOUND_SELL_SELECTION_DATE = date(2026, 12, 7)
+FLAG_REBOUND_CANDIDATE_SELECTION_DATE = date(2026, 12, 11)
+FLAG_REBOUND_CANDIDATE_VERSION = (
+    "flag-rebound-close-v2+flag_consolidation_10d_asc+"
+    "day_strict+day30_reduce+up_close"
+)
 
 
 class ResistanceSellRule(FrozenModel):
@@ -62,13 +69,22 @@ class OperatorPolicy(FrozenModel):
     selection: PortfolioPolicy
     entry_rule: EntryRule
     sell_rule: ResistanceSellRule | None = None
+    target_matching: TargetMatching = "open_only"
+    day30_reduce: bool = False
+    opening_fill_basis: OpeningFillBasis = "daily_range"
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
-        # v1 没有卖出规则字段，旧 JSON 和原指纹必须保持逐字节兼容。
+        # 旧版本没有这些字段，旧 JSON 和原指纹必须保持逐字节兼容。
         if payload.get("sell_rule") is None:
             payload.pop("sell_rule", None)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
+        if not self.day30_reduce:
+            payload.pop("day30_reduce", None)
+        if self.opening_fill_basis == "daily_range":
+            payload.pop("opening_fill_basis", None)
         return payload
 
 
@@ -156,9 +172,70 @@ FLAG_REBOUND_RESISTANCE = FLAG_REBOUND_CLOSE_V2
 
 FLAG_OPERATOR_REFERENCES = (FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2)
 
+_CANDIDATE_SELECTION = PortfolioPolicy(
+    daily_entry_slots=_SELECTION.daily_entry_slots,
+    selection="flag_consolidation_10d_asc",
+    seed=_SELECTION.seed,
+)
+_CANDIDATE_ENTRY = EntryRule(
+    kind="rebound_close",
+    wait_sessions=3,
+    rebound_bps=200,
+    require_up_close=True,
+)
+_POLICY_CANDIDATE = OperatorPolicy(
+    **{
+        **_POLICY_V2.model_dump(),
+        "source_issue": FLAG_REBOUND_SOURCE_ISSUE_19,
+        "effective_from": FLAG_REBOUND_CANDIDATE_SELECTION_DATE,
+        "strategy_version": FLAG_REBOUND_CANDIDATE_VERSION,
+        "trading": _POLICY_V2.trading.model_copy(
+            update={
+                "entry_order_time": _CANDIDATE_ENTRY.entry_order_time,
+                "capacity": f"selection_policy:{_CANDIDATE_SELECTION.policy_id}",
+            }
+        ),
+        "selection": _CANDIDATE_SELECTION,
+        "entry_rule": _CANDIDATE_ENTRY,
+        "target_matching": "day_strict",
+        "day30_reduce": True,
+        "opening_fill_basis": "open_known",
+    }
+)
+FLAG_REBOUND_CLOSE_CANDIDATE = OperatorReference(
+    **_POLICY_CANDIDATE.model_dump(),
+    strategy_fingerprint=(
+        "sha256:" + sha256(_POLICY_CANDIDATE.model_dump_json().encode()).hexdigest()
+    ),
+)
 
-def select_operator_reference(trading_date: date) -> OperatorReference | None:
-    """按新买入决定的收盘日选择当时生效的版本；启用前返回 None。"""
+FLAG_OPERATOR_CANDIDATES = (FLAG_REBOUND_CLOSE_CANDIDATE,)
+FLAG_OPERATOR_VERSIONS = FLAG_OPERATOR_REFERENCES + FLAG_OPERATOR_CANDIDATES
+
+
+def operator_reference_for_version(strategy_version: str) -> OperatorReference:
+    """返回明确点名的 FLAG 版本；未知名称直接拒绝。"""
+    reference = next(
+        (
+            candidate
+            for candidate in FLAG_OPERATOR_VERSIONS
+            if candidate.strategy_version == strategy_version
+        ),
+        None,
+    )
+    if reference is None:
+        raise ValueError(f"未知的 FLAG 用户选用版本：{strategy_version}")
+    return reference
+
+
+def select_operator_reference(
+    trading_date: date,
+    strategy_version: str | None = None,
+) -> OperatorReference | None:
+    """默认按收盘日选择旧版本；点名候选版本时只按明确选择启用。"""
+    if strategy_version is not None:
+        reference = operator_reference_for_version(strategy_version)
+        return reference if reference.effective_from <= trading_date else None
     eligible = [
         reference
         for reference in FLAG_OPERATOR_REFERENCES
@@ -170,11 +247,12 @@ def select_operator_reference(trading_date: date) -> OperatorReference | None:
 def resolve_operator_reference(
     stored_reference: OperatorReference | None,
     trading_date: date,
+    strategy_version: str | None = None,
 ) -> OperatorReference | None:
     """冻结计划保留原引用；只有新买入缺少引用时才按收盘日选择。"""
     if stored_reference is not None:
         return stored_reference
-    return select_operator_reference(trading_date)
+    return select_operator_reference(trading_date, strategy_version)
 
 
 def operator_migration(reference: OperatorReference) -> OperatorMigration | None:
@@ -194,8 +272,13 @@ def operator_transition_allowed(previous: OperatorReference, current: OperatorRe
 
 
 __all__ = [
+    "FLAG_OPERATOR_CANDIDATES",
     "FLAG_OPERATOR_REFERENCES",
+    "FLAG_OPERATOR_VERSIONS",
     "FLAG_REBOUND",
+    "FLAG_REBOUND_CANDIDATE_SELECTION_DATE",
+    "FLAG_REBOUND_CANDIDATE_VERSION",
+    "FLAG_REBOUND_CLOSE_CANDIDATE",
     "FLAG_REBOUND_CLOSE_V1",
     "FLAG_REBOUND_CLOSE_V2",
     "FLAG_REBOUND_ENTRY_OBSERVATION_START",
@@ -207,8 +290,10 @@ __all__ = [
     "OperatorMigration",
     "OperatorPolicy",
     "OperatorReference",
+    "OpeningFillBasis",
     "ResistanceSellRule",
     "operator_migration",
+    "operator_reference_for_version",
     "operator_transition_allowed",
     "resolve_operator_reference",
     "select_operator_reference",

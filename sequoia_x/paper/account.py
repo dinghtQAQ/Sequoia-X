@@ -21,8 +21,10 @@ from sequoia_x.planning.daily import (
 )
 from sequoia_x.planning.models import DailyPlan, MarketSnapshot, PlanRequest
 from sequoia_x.planning.operator_selection import (
+    FLAG_OPERATOR_CANDIDATES,
     FLAG_REBOUND,
     FLAG_REBOUND_STUDY,
+    OpeningFillBasis,
     OperatorReference,
     operator_transition_allowed,
     select_operator_reference,
@@ -203,6 +205,24 @@ def _paper_reference(
     if isinstance(active, OperatorReference):
         return active
     return _baseline(active, report_file_sha256)
+
+
+def _paper_profile(
+    config: PaperConfig,
+    reference: PaperBaseline | OperatorReference | None,
+) -> tuple[str, bool, OpeningFillBasis]:
+    if isinstance(reference, OperatorReference) and reference in FLAG_OPERATOR_CANDIDATES:
+        return (
+            reference.target_matching,
+            reference.day30_reduce,
+            reference.opening_fill_basis,
+        )
+    return (
+        config.target_matching,
+        config.day30_reduce,
+        config.opening_fill_basis,
+    )
+
 
 def _can_exit_original(
     registry: ResearchRegistry,
@@ -397,13 +417,24 @@ class PaperAccount:
                 raise ValueError("首个市场会话不能回填")
             reference = None
             if config.study_id == FLAG_REBOUND_STUDY:
-                reference = select_operator_reference(config.first_session)
+                reference = select_operator_reference(
+                    config.first_session,
+                    config.operator_version,
+                )
                 if reference is None:
-                    raise ValueError(f"FLAG 反弹纸面起始会话须自 {FLAG_REBOUND.effective_from} 起")
+                    if config.operator_version:
+                        raise ValueError(
+                            f"FLAG 用户选用版本尚未生效：{config.operator_version}"
+                        )
+                    raise ValueError(
+                        f"FLAG 反弹纸面起始会话须自 {FLAG_REBOUND.effective_from} 起"
+                    )
                 if cash_amount(config.initial_cash) != cash_amount(
                     reference.trading.initial_capital
                 ):
                     raise ValueError("FLAG 反弹纸面账户的起始资金须为 100000 元")
+            elif config.operator_version is not None:
+                raise ValueError("operator_version 只用于 flag-rebound 纸面账户")
             started = PaperStarted(recorded_at=now, config=config, operator_reference=reference)
             self._journal.append(connection, started)
             return started
@@ -491,6 +522,10 @@ class PaperAccount:
                 )
 
             frozen_reference = last.strategy_reference if last else started.operator_reference
+            target_matching, day30_reduce, opening_fill_basis = _paper_profile(
+                config,
+                frozen_reference,
+            )
             if (
                 isinstance(frozen_reference, PaperBaseline)
                 and frozen_reference.research_fingerprint != implementation_fingerprint()
@@ -556,7 +591,8 @@ class PaperAccount:
                         else None
                     ),
                     adjust_exit_targets=adjust_exit_targets,
-                    day30_reduce=config.day30_reduce,
+                    day30_reduce=day30_reduce,
+                    opening_fill_basis=opening_fill_basis,
                 )
             except ReconciliationError as error:
                 return alert("reconciliation_failed", (str(error),))
@@ -613,10 +649,11 @@ class PaperAccount:
                 using_operator = config.study_id == FLAG_REBOUND_STUDY
                 request = PlanRequest(
                     study_id=config.study_id,
-                    target_matching=config.target_matching,
+                    target_matching=target_matching,
                     signal_date=on,
                     data_cutoff=now,
                     observation_start=config.first_session if using_operator else None,
+                    operator_version=config.operator_version,
                 )
                 active, _ = resolve_plan_strategy(registry, request, report)
                 reference = None
@@ -785,6 +822,7 @@ class PaperAccount:
                 return alert("missing_close_plan", ("缺少与该会话相连的已登记收盘计划",))
             close_plan = plans.get(last.plan_id)
             frozen_reference = last.strategy_reference
+            target_matching, _, _ = _paper_profile(config, frozen_reference)
             if frozen_reference is None or not _usable_plan(close_plan.plan, last.exit_only):
                 return alert("blocked_close_plan", close_plan.plan.reasons or ("没有冻结策略",))
             if input_errors:
@@ -801,11 +839,12 @@ class PaperAccount:
                 return alert("close_account_mismatch", ("冻结计划未使用该日纸面账户快照",))
             request = PlanRequest(
                 study_id=config.study_id,
-                target_matching=config.target_matching,
+                target_matching=target_matching,
                 signal_date=last.session,
                 data_cutoff=now,
                 revision_reason="纸面申报前核对",
                 observation_start=config.first_session if using_operator else None,
+                operator_version=config.operator_version,
             )
             if is_pre_target_operator_plan(close_plan.plan) and frozen_reference == FLAG_REBOUND:
                 active, reasons = FLAG_REBOUND, ()

@@ -9,10 +9,17 @@ from pathlib import Path
 
 import pytest
 
+import sequoia_x.paper.account as paper_account_module
 from sequoia_x.paper import PaperAccount, PaperConfig
 from sequoia_x.paper.models import PaperAlert, PaperDay, PaperSubmission
 from sequoia_x.planning.daily import generate_plan
 from sequoia_x.planning.models import MarketSnapshot, PlanRequest
+from sequoia_x.planning.operator_selection import (
+    FLAG_REBOUND_CANDIDATE_SELECTION_DATE,
+    FLAG_REBOUND_CANDIDATE_VERSION,
+    FLAG_REBOUND_CLOSE_CANDIDATE,
+    FLAG_REBOUND_CLOSE_V2,
+)
 from sequoia_x.planning.reporting import render_plan
 from sequoia_x.planning.store import PlanStore
 from sequoia_x.research.dataset import (
@@ -39,6 +46,7 @@ CALENDAR = tuple(
     if (day := START + timedelta(days=offset)).weekday() < 5
 )
 SIGNAL = CALENDAR.index(START)
+ROOT = Path(__file__).parents[1]
 
 
 def market_for(index: int, **bar_changes) -> MarketSnapshot:
@@ -126,6 +134,135 @@ def test_flag_waits_without_reserving_cash_or_creating_an_order(tmp_path):
     assert candidate.entry_observation.status == "waiting"
     assert candidate.order is None
     assert not registry.decisions(STUDY)
+
+
+def test_cli_explicitly_freezes_the_candidate_combination(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sequoia_x.planning",
+            "generate",
+            "--study-id",
+            STUDY,
+            "--date",
+            FLAG_REBOUND_CANDIDATE_SELECTION_DATE.isoformat(),
+            "--cutoff",
+            f"{FLAG_REBOUND_CANDIDATE_SELECTION_DATE.isoformat()}T18:00:00+08:00",
+            "--operator-version",
+            FLAG_REBOUND_CANDIDATE_VERSION,
+            "--store",
+            str(tmp_path / "plans.sqlite"),
+            "--json",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)["plan"]
+    assert plan["request"]["operator_version"] == FLAG_REBOUND_CANDIDATE_VERSION
+    assert plan["request"]["target_matching"] == "day_strict"
+    assert plan["operator_reference"] == FLAG_REBOUND_CLOSE_CANDIDATE.model_dump(mode="json")
+
+
+def test_explicit_old_version_keeps_the_callers_target_matching():
+    market = market_for(SIGNAL + 4)
+    plan = generate_plan(
+        None,
+        PlanRequest(
+            study_id=STUDY,
+            signal_date=market.as_of.date(),
+            data_cutoff=market.as_of,
+            target_matching="day_strict",
+            operator_version=FLAG_REBOUND_CLOSE_V2.strategy_version,
+        ),
+        market=market,
+        account=account_for(as_of=market.as_of),
+    )
+
+    assert plan.request.target_matching == "day_strict"
+    assert plan.operator_reference == FLAG_REBOUND_CLOSE_V2
+
+
+def test_paper_config_explicitly_selects_the_candidate_and_old_payload_stays_old(tmp_path):
+    first = FLAG_REBOUND_CANDIDATE_SELECTION_DATE
+    clock = Clock(first)
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=clock)
+    config = PaperConfig(
+        account_id="flag-candidate",
+        study_id=STUDY,
+        first_session=first,
+        initial_cash=Decimal("100000.00"),
+        input_kind="synthetic_fixture",
+        review_dates=(first + timedelta(days=29),),
+        operator_version=FLAG_REBOUND_CANDIDATE_VERSION,
+    )
+
+    started = account.start(config)
+
+    assert started.operator_reference == FLAG_REBOUND_CLOSE_CANDIDATE
+    assert started.config.operator_version == FLAG_REBOUND_CANDIDATE_VERSION
+    assert started.operator_reference.opening_fill_basis == "open_known"
+    legacy = PaperConfig(
+        account_id="flag-old",
+        study_id=STUDY,
+        first_session=START,
+        initial_cash=Decimal("100000.00"),
+        input_kind="synthetic_fixture",
+        review_dates=(START + timedelta(days=29),),
+    )
+    assert "operator_version" not in legacy.model_dump()
+    assert "opening_fill_basis" not in legacy.model_dump()
+
+
+@pytest.mark.parametrize(
+    ("operator_version", "expected_basis"),
+    [
+        (None, "daily_range"),
+        (FLAG_REBOUND_CANDIDATE_VERSION, "open_known"),
+    ],
+)
+def test_paper_passes_the_frozen_opening_fill_basis_to_settlement(
+    tmp_path,
+    monkeypatch,
+    operator_version,
+    expected_basis,
+):
+    first = (
+        FLAG_REBOUND_CANDIDATE_SELECTION_DATE
+        if operator_version
+        else START
+    )
+    account = PaperAccount(tmp_path / "paper.sqlite", clock=Clock(first))
+    account.start(
+        PaperConfig(
+            account_id="flag-fill-basis",
+            study_id=STUDY,
+            first_session=first,
+            initial_cash=Decimal("100000.00"),
+            input_kind="synthetic_fixture",
+            review_dates=(first + timedelta(days=29),),
+            operator_version=operator_version,
+        )
+    )
+    seen = {}
+
+    class SettlementProbe(Exception):
+        pass
+
+    def probe(*args, **kwargs):
+        seen["opening_fill_basis"] = kwargs["opening_fill_basis"]
+        raise SettlementProbe
+
+    monkeypatch.setattr(paper_account_module, "settle", probe)
+    market = market_for(CALENDAR.index(first))
+    with pytest.raises(SettlementProbe):
+        account.close(PlanStore(tmp_path / "plans.sqlite"), None, market)
+
+    assert seen["opening_fill_basis"] == expected_basis
 
 
 def paper_run(tmp_path, *, first_index=SIGNAL, **config):

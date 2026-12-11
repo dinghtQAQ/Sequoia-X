@@ -65,6 +65,31 @@ class _Fallback(Exception):
     pass
 
 
+def adjust_reference_price(
+    snapshot: DatasetSnapshot,
+    *,
+    symbol: str,
+    session: date,
+    reference_price: Decimal,
+) -> Decimal:
+    """只把已调整参考价换算到 session 当天的原始行情口径。"""
+    actions = [
+        action
+        for action in snapshot.actions
+        if action.symbol == symbol and action.ex_date == session
+    ]
+    if any(action.available_on > session for action in actions):
+        raise ValueError("corporate_action_not_known_at_session")
+    try:
+        cash, multiplier = _action_terms(actions)
+    except _Fallback as error:
+        raise ValueError(str(error)) from error
+    adjusted = (reference_price - cash) / multiplier
+    if not adjusted.is_finite() or adjusted <= 0:
+        raise ValueError("invalid_corporate_action_reference_price")
+    return adjusted
+
+
 def _ceil_cent(value: Decimal) -> Decimal:
     return value.quantize(QUOTE_TICK, rounding=ROUND_CEILING)
 

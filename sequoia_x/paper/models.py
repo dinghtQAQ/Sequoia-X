@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from sequoia_x.planning.models import AccountSnapshot, ConditionalOrder, DailyPlan
-from sequoia_x.planning.operator_selection import OperatorReference
+from sequoia_x.planning.operator_selection import OpeningFillBasis, OperatorReference
 from sequoia_x.research.dataset import DailyBar, SecurityState
 from sequoia_x.research.protocol import DateWindow, FrozenModel
 from sequoia_x.research.replay import (
@@ -44,6 +44,8 @@ class PaperConfig(FrozenModel):
     minimum_mature_signal_dates: int | None = Field(default=None, ge=1)
     target_matching: TargetMatching = "open_only"
     day30_reduce: bool = False
+    opening_fill_basis: OpeningFillBasis = "daily_range"
+    operator_version: str | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
@@ -52,6 +54,10 @@ class PaperConfig(FrozenModel):
             payload.pop("day30_reduce", None)
         if self.target_matching == "open_only":
             payload.pop("target_matching", None)
+        if self.operator_version is None:
+            payload.pop("operator_version", None)
+        if self.opening_fill_basis == "daily_range":
+            payload.pop("opening_fill_basis", None)
         return payload
 
     @model_validator(mode="after")

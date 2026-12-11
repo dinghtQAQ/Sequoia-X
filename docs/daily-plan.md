@@ -43,12 +43,34 @@ MA 和 flag 分别通过不能组合为共享资金策略。账户中存在其�
 执行参数和工单来源。启动时可省略 `--report`、`--report-sha256` 和 `--registry`。
 FLAG 使用独立账户和计划存档。 [#18](https://github.com/dinghtQAQ/Sequoia-X/issues/18) [#19](https://github.com/dinghtQAQ/Sequoia-X/issues/19)
 
+同一入口还登记了一个只供明确选择的冻结候选。候选版本把全天严格止盈、
+第 30 日弱势减半、确认日收盘必须高于前一日，以及 FLAG 十日整理宽度升序放在同一份
+内容指纹中：
+
+```text
+flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce+up_close
+```
+
+该候选从 2026-12-11 起可以显式选择，但不会自动替换默认的 v1/v2 选择。日报用
+`--operator-version` 点名版本，paper 在账户配置中写 `operator_version`。未写这个字段的
+旧配置继续按原启用日期选择 v1/v2。
+
 ```sh
 python main.py --study-id flag-rebound --date 2026-12-01 \
   --cutoff 2026-12-01T18:00:00+08:00 \
   --observation-start 2026-12-01 \
   --market /path/to/close-market.json --account /path/to/flag-close-account.json \
   --store /path/to/flag-rebound-plans.sqlite
+```
+
+候选版本的日报命令只需在原命令上增加明确版本：
+
+```sh
+python main.py --study-id flag-rebound --date 2026-12-11 \
+  --cutoff 2026-12-11T18:00:00+08:00 \
+  --operator-version 'flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce+up_close' \
+  --market /path/to/close-market.json --account /path/to/candidate-close-account.json \
+  --store /path/to/flag-candidate-plans.sqlite
 ```
 
 手工账户的 `--observation-start` 填该账户首次观察的市场交易日。连续使用同一账户标识、

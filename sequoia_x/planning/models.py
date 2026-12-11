@@ -32,6 +32,7 @@ class PlanRequest(FrozenModel):
     revision_reason: str = "日常计算"
     observation_start: date | None = None
     target_matching: TargetMatching = "open_only"
+    operator_version: str | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
@@ -40,6 +41,8 @@ class PlanRequest(FrozenModel):
             payload.pop("target_matching", None)
         if self.observation_start is None:
             payload.pop("observation_start", None)
+        if self.operator_version is None:
+            payload.pop("operator_version", None)
         return payload
 
     @field_validator("data_cutoff")

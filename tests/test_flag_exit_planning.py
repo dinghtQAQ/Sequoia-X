@@ -19,6 +19,7 @@ from sequoia_x.planning.models import (
 )
 from sequoia_x.planning.operator_selection import FLAG_REBOUND, OperatorPolicy, OperatorReference
 from sequoia_x.planning.reporting import render_plan
+from sequoia_x.research.dataset import CorporateAction
 from tests.test_flag_rebound_operation import CALENDAR, SIGNAL, STUDY, SYMBOL, market_for
 from tests.test_planning import ZONE, account_for
 
@@ -279,6 +280,123 @@ def test_fallback_reference_can_schedule_day30_reduction_without_fake_tiers():
     assert order.day30_reduction is True
     assert order.target_tier is None
     assert order.target_price is None
+    assert order.planned_quantity == 100
+
+
+def test_fallback_with_no_day30_reduction_does_not_index_missing_tiers():
+    position = position_for(
+        quantity=100,
+        available_quantity=100,
+        target_exit=TargetExitProjection(
+            fallback_reason="历史高点不完整",
+            reference_price=10.0,
+            exact_reference_price=Decimal("10.00"),
+            reduction_remaining=0,
+        ),
+    )
+
+    closing, revised = plans_for(position)
+
+    assert closing.status == revised.status == "ready"
+    assert not exits(closing)
+    assert not exits(revised)
+    assert any(item.kind == "position" and item.state == "holding" for item in revised.items)
+
+
+def test_known_split_on_reduction_day_adjusts_reference_and_keeps_opening_order():
+    fallback = TargetExitProjection(
+        fallback_reason="历史高点不完整",
+        reference_price=10.0,
+        exact_reference_price=Decimal("10.00"),
+        reduction_remaining=100,
+    )
+    position = position_for(
+        quantity=100,
+        available_quantity=100,
+        target_exit=fallback,
+    )
+    market = market_for(SIGNAL + 1)
+    session = CALENDAR[SIGNAL + 2]
+    action = CorporateAction(
+        symbol=SYMBOL,
+        ex_date=session,
+        available_on=market.as_of.date(),
+        share_multiplier=2,
+    )
+    market = market.model_copy(
+        update={"snapshot": market.snapshot.model_copy(update={"actions": (action,)})}
+    )
+    adjusted = fallback.model_copy(
+        update={
+            "reference_price": 5.0,
+            "exact_reference_price": Decimal("5.00"),
+            "reduction_remaining": 200,
+        }
+    )
+    submission_position = position.model_copy(
+        update={
+            "quantity": 200,
+            "available_quantity": 200,
+            "target_exit": adjusted,
+        }
+    )
+
+    _, revised = plans_for(
+        position,
+        market=market,
+        submission_position=submission_position,
+    )
+
+    ((item, order),) = exits(revised)
+    assert item.item_id == "position-target:reduce:lot"
+    assert order.day30_reduction is True
+    assert order.target_tier is None
+    assert order.target_matching == "open_only"
+    assert order.session == session
+    assert order.planned_quantity == 200
+
+
+def test_known_cash_dividend_on_reduction_day_keeps_all_frozen_shares():
+    fallback = TargetExitProjection(
+        fallback_reason="历史高点不完整",
+        reference_price=10.0,
+        exact_reference_price=Decimal("10.00"),
+        reduction_remaining=100,
+    )
+    position = position_for(
+        quantity=100,
+        available_quantity=100,
+        target_exit=fallback,
+    )
+    market = market_for(SIGNAL + 1)
+    session = CALENDAR[SIGNAL + 2]
+    action = CorporateAction(
+        symbol=SYMBOL,
+        ex_date=session,
+        available_on=market.as_of.date(),
+        cash_per_share=0.20,
+        pay_date=session,
+    )
+    market = market.model_copy(
+        update={"snapshot": market.snapshot.model_copy(update={"actions": (action,)})}
+    )
+    adjusted = fallback.model_copy(
+        update={
+            "reference_price": 9.8,
+            "exact_reference_price": Decimal("9.80"),
+        }
+    )
+    submission_position = position.model_copy(update={"target_exit": adjusted})
+
+    _, revised = plans_for(
+        position,
+        market=market,
+        submission_position=submission_position,
+    )
+
+    ((_, order),) = exits(revised)
+    assert order.day30_reduction is True
+    assert order.session == session
     assert order.planned_quantity == 100
 
 
