@@ -20,6 +20,7 @@ from .replay import (
     DividendReceivable,
     ExecutionPolicy,
     FillAttempt,
+    OpeningFillBasis,
     Signal,
     apply_corporate_actions,
     mark_position,
@@ -32,16 +33,29 @@ IMPLEMENTATION_VERSION = "shared-account-limit-v1"
 
 
 class PortfolioPolicy(FrozenModel):
-    """每日名额和中性选择必须在看结果前通过哈希绑定研究协议。"""
+    """每日名额和排序规则在看结果前通过哈希绑定。"""
 
     daily_entry_slots: int = Field(gt=0)
-    selection: Literal["symbol_order", "seeded_shuffle"]
+    selection: Literal["symbol_order", "seeded_shuffle", "flag_consolidation_10d_asc"]
     seed: int = Field(ge=0)
 
     def ordered_signals(self, signals: Iterable[Signal], session: date) -> list[Signal]:
         candidates = sorted(signals, key=lambda signal: (signal.symbol, signal.signal_id))
         if self.selection == "seeded_shuffle":
             random.Random(f"{self.seed}:{session.isoformat()}").shuffle(candidates)
+        elif self.selection == "flag_consolidation_10d_asc":
+            def width(signal: Signal) -> float:
+                if signal.strategy != "flag" or signal.signal_date > session:
+                    raise ValueError("十日窄幅排序只接受截至当日已形成的 FLAG 信号")
+                ratio = signal.features.get("consolidation_ratio")
+                return (
+                    ratio
+                    if ratio is not None and isfinite(ratio) and ratio >= 1
+                    else float("inf")
+                )
+
+            # 分数并列或缺数时保留预先确定的代码、信号 ID 顺序。
+            candidates.sort(key=width)
         return candidates
 
     @property
@@ -219,6 +233,7 @@ def run_portfolio(
     signals: tuple[Signal, ...] | None = None,
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> PortfolioResult:
     """重放公开信号；默认使用恢复版 MA，所有金额为元、数量为股。"""
     protocol = frozen_protocol.protocol
@@ -256,6 +271,7 @@ def run_portfolio(
         calendar,
         signals,
         reference,
+        opening_fill_basis,
     ).run()
 
 
@@ -329,6 +345,7 @@ class _SharedAccount:
         calendar: tuple[date, ...],
         signals: tuple[Signal, ...],
         benchmark: tuple[BenchmarkDay, ...],
+        opening_fill_basis: OpeningFillBasis = "daily_range",
     ) -> None:
         self.snapshot, self.frozen, self.execution, self.selection = (
             snapshot,
@@ -338,6 +355,7 @@ class _SharedAccount:
         )
         self.window, self.calendar, self.signals = window, calendar, signals
         self.benchmark = benchmark
+        self.opening_fill_basis = opening_fill_basis
         self.cash = _amount(frozen.protocol.trading.initial_capital)
         self.lots = {signal.signal_id: _Lot(signal) for signal in signals}
         self.orders: list[PortfolioOrder] = []
@@ -486,6 +504,7 @@ class _SharedAccount:
                 float(budget),
                 self.execution,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             if (
                 fill.submitted_quantity != submission.submitted_quantity
@@ -584,6 +603,7 @@ class _SharedAccount:
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             costs = self._record_fill(fill, order)
             lot.exit_cash += _amount(fill.cash_delta)
@@ -618,6 +638,14 @@ class _SharedAccount:
             )
 
         return fee_cash
+
+    def _sell_due_opening(self, session: date, pre_auction_cash: Decimal) -> Decimal:
+        """Opening-batch sells run before buys and may release opening cash."""
+        return self._sell_due(session, pre_auction_cash)
+
+    def _sell_due_intraday(self, session: date, pre_auction_cash: Decimal) -> Decimal:
+        """Intraday sells run after buys; proceeds cannot fund the same opening."""
+        return pre_auction_cash
 
     def _schedule_exits(self, session: date, index: int) -> None:
         for lot in self.lots.values():
@@ -743,6 +771,7 @@ class _SharedAccount:
                 self.execution,
                 acquired_on=lot.entry_date,
                 used_volume=used_volume.get(symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             self._record_execution_support(
                 fill, f"holding:{session.isoformat()}:{lot.signal.signal_id}"
@@ -805,8 +834,9 @@ class _SharedAccount:
             prepared = self._prepare_opening_buys(
                 session, opening_cash, previous_nav - self.day_costs
             )
-            exit_fee_cash = self._sell_due(session, opening_cash)
+            exit_fee_cash = self._sell_due_opening(session, opening_cash)
             self._buy_pending(session, index, prepared)
+            exit_fee_cash = self._sell_due_intraday(session, exit_fee_cash)
             positions, flags = self._mark(session)
             unexitable_value = self._unexitable_value(session, exit_fee_cash)
             market = sum((_amount(position.market_value) for position in positions), Decimal(0))

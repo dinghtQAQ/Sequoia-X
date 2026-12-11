@@ -138,6 +138,24 @@ def test_source_record_order_does_not_change_dataset_identity() -> None:
     assert DatasetSnapshot.model_validate(data).snapshot_id == original.snapshot_id
 
 
+def test_share_listing_date_round_trips_without_changing_legacy_action_payload() -> None:
+    from datetime import date
+
+    from sequoia_x.research.dataset import CorporateAction
+
+    legacy = CorporateAction(
+        symbol="603110",
+        ex_date=date(2021, 6, 4),
+        available_on=date(2021, 5, 31),
+        share_multiplier=1.4,
+    )
+    listed = legacy.model_copy(update={"share_available_on": date(2021, 6, 7)})
+
+    assert "share_available_on" not in legacy.model_dump(mode="json")
+    assert listed.model_dump(mode="json")["share_available_on"] == "2021-06-07"
+    assert CorporateAction.model_validate(listed.model_dump(mode="json")) == listed
+
+
 def test_existing_adjusted_cache_is_sampled_read_only_and_remains_unqualified(tmp_path) -> None:
     import sqlite3
     from datetime import date

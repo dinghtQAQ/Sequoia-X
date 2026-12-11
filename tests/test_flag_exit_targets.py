@@ -160,6 +160,31 @@ def test_buy_floor_rounds_up_to_cent_and_requires_whole_lots() -> None:
     assert odd_lot.reason == "non_lot_entry_quantity"
 
 
+def test_lower08_scales_the_complete_first_tier_and_keeps_second_tier() -> None:
+    snapshot = _snapshot((10.0,) * 40 + (11.0,) * 20)
+
+    original = compute_flag_exit_target(
+        snapshot,
+        symbol=SYMBOL,
+        acquired_on=ACQUIRED_ON,
+        entry_price=10,
+        quantity=200,
+        lot_size=100,
+    )
+    scaled = compute_flag_exit_target(
+        snapshot,
+        symbol=SYMBOL,
+        acquired_on=ACQUIRED_ON,
+        entry_price=10,
+        quantity=200,
+        lot_size=100,
+        lower_target_scale=Decimal("0.8"),
+    )
+
+    assert (original.lower_price, original.upper_price) == (11.00, 11.01)
+    assert (scaled.lower_price, scaled.upper_price) == (10.80, 11.01)
+
+
 def test_ex_date_adjusts_only_unfilled_tiers() -> None:
     snapshot = _snapshot((12.0,) * 60)
     target = compute_flag_exit_target(

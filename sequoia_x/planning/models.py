@@ -15,7 +15,7 @@ from pydantic import (
 
 from sequoia_x.research.dataset import DatasetManifest, DatasetSnapshot, SecurityState
 from sequoia_x.research.protocol import FrozenModel
-from sequoia_x.research.replay import Signal
+from sequoia_x.research.replay import Signal, TargetMatching
 
 from .operator_selection import OperatorReference
 
@@ -31,12 +31,18 @@ class PlanRequest(FrozenModel):
     data_cutoff: datetime
     revision_reason: str = "日常计算"
     observation_start: date | None = None
+    target_matching: TargetMatching = "open_only"
+    operator_version: str | None = None
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
         if self.observation_start is None:
             payload.pop("observation_start", None)
+        if self.operator_version is None:
+            payload.pop("operator_version", None)
         return payload
 
     @field_validator("data_cutoff")
@@ -117,9 +123,13 @@ class TargetExitProjection(FrozenModel):
     reference_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     exact_reference_price: Decimal | None = Field(default=None, gt=0)
 
+    reduction_remaining: int = Field(default=0, ge=0, multiple_of=100)
+
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if not self.reduction_remaining:
+            payload.pop("reduction_remaining", None)
         if self.reference_price is None:
             payload.pop("reference_price", None)
         if self.exact_reference_price is None:
@@ -129,15 +139,16 @@ class TargetExitProjection(FrozenModel):
     @model_validator(mode="after")
     def complete(self) -> "TargetExitProjection":
         if self.fallback_reason:
-            if any(
-                value is not None
-                for value in (
-                    self.lower, self.upper, self.reference_price, self.exact_reference_price
-                )
-            ):
+            if self.lower is not None or self.upper is not None:
                 raise ValueError("回退的持仓不能同时提供目标档位")
+            if self.reduction_remaining and self.reference_price is None:
+                raise ValueError("回退持仓的减仓余量须同时提供参考买入价")
         elif self.lower is None or self.upper is None or self.lower.price >= self.upper.price:
             raise ValueError("须提供按目标价升序的两档卖出状态")
+        elif self.reduction_remaining > (
+            self.lower.remaining_quantity + self.upper.remaining_quantity
+        ):
+            raise ValueError("减仓余量不能超过两档余量之和")
         elif self.reference_price is not None and self.reference_price >= self.lower.price:
             raise ValueError("目标卖价须高于买入参考价")
         return self
@@ -264,10 +275,17 @@ class ConditionalOrder(FrozenModel):
     submission_reserved_cash: float | None = Field(default=None, ge=0)
     target_tier: TargetTier | None = None
     target_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    target_matching: TargetMatching = "open_only"
+
+    day30_reduction: bool = False
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
         payload = serialize(self)
+        if not self.day30_reduction:
+            payload.pop("day30_reduction", None)
+        if self.target_matching == "open_only":
+            payload.pop("target_matching", None)
         # 从旧档案读取时保留原先参与内容哈希的字段集合。
         for name in (
             "strategy_buy_limit", "close_reserved_cash", "submission_reserved_cash",
@@ -279,6 +297,10 @@ class ConditionalOrder(FrozenModel):
 
     @model_validator(mode="after")
     def buy_limit_only_for_buys(self) -> "ConditionalOrder":
+        if self.day30_reduction and (self.side != "sell" or self.target_tier is not None):
+            raise ValueError("减仓单只适用于独立的开盘卖单")
+        if self.target_matching != "open_only" and self.target_tier is None:
+            raise ValueError("全天撮合只适用于目标卖单")
         if self.strategy_buy_limit is not None and self.side != "buy":
             raise ValueError("策略买入上限只适用于买单")
         if (self.target_tier is None) != (self.target_price is None) or (

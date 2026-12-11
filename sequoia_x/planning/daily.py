@@ -23,6 +23,7 @@ from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import (
     ExecutionPolicy,
     Signal,
+    TargetMatching,
     apply_corporate_actions,
     quote_open_fill,
     replay_ma_signals,
@@ -31,7 +32,13 @@ from sequoia_x.research.replay import (
 from sequoia_x.research.statistics import BaselineReport
 
 from .approval import ApprovedExit, ApprovedStrategy, resolve_exit, resolve_plan_strategy
-from .exit_targets import FlagExitTarget, adjust_flag_exit_target
+from .exit_targets import (
+    FlagExitTarget,
+    adjust_flag_exit_target,
+    adjust_reference_price,
+    adjusted_reduction_quantity,
+    reduction_allocations,
+)
 from .models import (
     SELL_FEE_RULE,
     AccountOrder,
@@ -45,7 +52,12 @@ from .models import (
     PlanRequest,
     TargetTier,
 )
-from .operator_selection import FLAG_REBOUND, OperatorReference, operator_transition_allowed
+from .operator_selection import (
+    FLAG_OPERATOR_CANDIDATES,
+    FLAG_REBOUND,
+    OperatorReference,
+    operator_transition_allowed,
+)
 from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
 from .revisions import frozen_order_conflicts, signal_input_id
 
@@ -53,6 +65,9 @@ MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 OPENING_AUCTION_START = time(9, 15)  # 当前仅支持 SSE_MAIN 的开盘集合竞价。
 EXIT_RULE = "实际入场为第1个市场交易日；第60日收盘后，下一交易日开盘限价退出；受阻逐日重试，遵守T+1"
 TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖出；第60日收盘后余仓按原规则退出"
+REDUCTION_EXIT_RULE = "第30日收盘冻结减仓量，下一交易日开盘卖出，未成交余量逐日重试"
+DAY_TARGET_EXIT_RULE = "开盘前冻结两档限价与数量，当日有效；第60日收盘后余仓按原规则退出"
+PRE_DAY_LIMIT_PLANNER = "dfd65fbd78966c1c99808b2a69aebb276906f81b07e9671838e5f084b3b0306e"
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
 OPERATOR_EXIT_VERSIONS = frozenset({FLAG_REBOUND.strategy_version})
 PRE_TARGET_OPERATOR_PLANNER = "5e8325b1576af301d00492aef739e4619eaf20ef54fa633d8d1831f91d7a4503"
@@ -384,6 +399,7 @@ def _exit_condition(
     acquired_on: date | None = None,
     target: tuple[TargetTier, float] | None = None,
     liquidating: bool = False,
+    target_matching: TargetMatching = "open_only",
 ) -> tuple[ConditionalOrder, tuple[str, ...]]:
     state = _next_session_rules(market, session).get(symbol) if market else None
     reasons = []
@@ -422,7 +438,8 @@ def _exit_condition(
     return ConditionalOrder(
         side="sell",
         session=session,
-        trigger=TARGET_EXIT_RULE if target else EXIT_RULE,
+        trigger=(DAY_TARGET_EXIT_RULE if target_matching != "open_only" else TARGET_EXIT_RULE)
+        if target else EXIT_RULE,
         valid_until=session,
         minimum_price=price_low,
         maximum_price=price_high,
@@ -435,6 +452,7 @@ def _exit_condition(
         invalidation=(*INVALIDATION, SELL_FEE_INVALIDATION),
         target_tier=target_tier,
         target_price=target_price,
+        target_matching=target_matching,
     ), tuple(reasons)
 
 
@@ -457,7 +475,66 @@ def _frozen_target_tiers(
     ):
         close_target = close_position.target_exit
     if target and target.fallback_reason:
-        return (), ("目标卖出回退：" + target.fallback_reason,)
+        if target.reference_price is None:
+            return (), ("目标卖出回退：" + target.fallback_reason,)
+        if (
+            close_target is None
+            or close_target.fallback_reason != target.fallback_reason
+            or close_target.lower is not None
+            or close_target.upper is not None
+        ):
+            return (), (
+                "目标卖出回退：无目标价参考价或减仓状态未与收盘冻结一致",
+            )
+        assert close_position is not None
+        if close_target.reference_price is None:
+            return (), ("目标卖出回退：缺少收盘参考价",)
+        close_exact_reference = close_target.exact_reference_price
+        expected_reference = close_exact_reference or Decimal(str(close_target.reference_price))
+        expected_reduction = close_target.reduction_remaining
+        if market and session and any(
+            action.symbol == position.symbol and action.ex_date == session
+            for action in market.snapshot.actions
+        ):
+            state = market.snapshot.state_at(position.symbol, position.acquired_on)
+            change = apply_corporate_actions(
+                market.snapshot,
+                position.symbol,
+                session,
+                close_position.quantity,
+            )
+            try:
+                expected_reference = adjust_reference_price(
+                    market.snapshot,
+                    symbol=position.symbol,
+                    session=session,
+                    reference_price=expected_reference,
+                )
+            except ValueError:
+                return (), ("目标卖出回退：公司行动后的参考价不可用",)
+            if state is None or change.quantity != position.quantity or change.reasons:
+                return (), ("目标卖出回退：公司行动后的持仓数量不可核对",)
+            expected_reduction = adjusted_reduction_quantity(
+                close_target.reduction_remaining,
+                close_position.quantity,
+                position.quantity,
+                state.lot_size,
+            )
+        public_reference_matches = target.reference_price == float(expected_reference)
+        exact_reference_matches = (
+            close_exact_reference is None
+            or target.exact_reference_price is None
+            or target.exact_reference_price == expected_reference
+        )
+        if (
+            not public_reference_matches
+            or not exact_reference_matches
+            or target.reduction_remaining != expected_reduction
+        ):
+            return (), (
+                "目标卖出回退：盘前参考价或减仓数量与公司行动不一致",
+            )
+        return (), ()
     if close_target and close_target.fallback_reason:
         return (), ("目标卖出回退：" + close_target.fallback_reason,)
     if not (
@@ -480,6 +557,7 @@ def _frozen_target_tiers(
         lower_unrounded_price=close_lower.unrounded_price,
         upper_unrounded_price=close_upper.unrounded_price,
     )
+    pending_reduction = close_target.reduction_remaining
     if market and session and any(
         action.symbol == position.symbol and action.ex_date == session
         for action in market.snapshot.actions
@@ -497,6 +575,12 @@ def _frozen_target_tiers(
         )
         if expected.reason:
             return (), ("目标卖出回退：" + expected.reason,)
+        assert close_position is not None and state is not None
+        pending_reduction = adjusted_reduction_quantity(
+            pending_reduction, close_position.quantity, position.quantity, state.lot_size
+        )
+    if target.reduction_remaining != pending_reduction:
+        return (), ("减仓余量与收盘冻结数量或公司行动不一致",)
     if (target.lower.price, target.upper.price, target.reference_price) != (
         expected.lower_price, expected.upper_price, expected.reference_price
     ):
@@ -524,17 +608,57 @@ def _target_exit_conditions(
     *,
     session: date | None,
     fee_cash: float,
+    target_matching: TargetMatching = "open_only",
 ) -> list[tuple[ConditionalOrder, tuple[str, ...]]]:
     uncovered = max(0, position.quantity - sum(order.quantity for order in pending_exits))
     remaining = min(uncovered, position.available_quantity) if market else uncovered
     pending_by_tier: dict[TargetTier | None, int] = defaultdict(int)
     for order in pending_exits:
         pending_by_tier[order.target_tier] += order.quantity
-    if pending_by_tier[None]:
+    if pending_by_tier[None] and tiers:
         return []
     orders = []
-    for tier, price, shares in tiers:
-        requested = max(0, min(remaining, shares - pending_by_tier[tier]))
+    reduction = position.target_exit.reduction_remaining if position.target_exit else 0
+    if not tiers:
+        if not reduction:
+            return []
+        requested = min(remaining, reduction) // 100 * 100
+        if requested:
+            condition, reasons = _exit_condition(
+                market,
+                execution,
+                symbol=position.symbol,
+                session=session,
+                quantity=requested,
+                fee_cash=fee_cash,
+                acquired_on=position.acquired_on,
+            )
+            orders.append((
+                condition.model_copy(update={
+                    "trigger": REDUCTION_EXIT_RULE,
+                    "day30_reduction": True,
+                }),
+                reasons,
+            ))
+        return orders
+    lower_reserved, upper_reserved = reduction_allocations(reduction, tiers[0][2], tiers[1][2])
+    if reduction:
+        available = sum(
+            min(reserved, max(0, shares - pending_by_tier[tier]))
+            for (tier, _, shares), reserved in zip(tiers, (lower_reserved, upper_reserved))
+        )
+        requested = min(remaining, available) // 100 * 100
+        if requested:
+            condition, reasons = _exit_condition(
+                market, execution, symbol=position.symbol, session=session, quantity=requested,
+                fee_cash=fee_cash, acquired_on=position.acquired_on,
+            )
+            orders.append((condition.model_copy(update={
+                "trigger": REDUCTION_EXIT_RULE, "day30_reduction": True,
+            }), reasons))
+            remaining -= requested
+    for (tier, price, shares), reserved in zip(tiers, (lower_reserved, upper_reserved)):
+        requested = max(0, min(remaining, shares - reserved - pending_by_tier[tier]))
         if requested:
             condition, reasons = _exit_condition(
                 market,
@@ -545,6 +669,7 @@ def _target_exit_conditions(
                 fee_cash=fee_cash,
                 acquired_on=position.acquired_on,
                 target=(tier, price),
+                target_matching=target_matching,
                 liquidating=requested == position.quantity,
             )
             if condition.session != session:
@@ -728,6 +853,13 @@ def generate_plan(
             submission_account.model_dump_json()
         )
     active, approval_reasons = resolve_plan_strategy(registry, request, report)
+    if (
+        isinstance(active, OperatorReference)
+        and active in FLAG_OPERATOR_CANDIDATES
+        and request.operator_version is not None
+        and request.target_matching != active.target_matching
+    ):
+        request = request.model_copy(update={"target_matching": active.target_matching})
     on = request.signal_date
     next_session = _next_market_session(market, on)
     clock_reasons = _market_time_reasons(request, market)
@@ -789,7 +921,9 @@ def generate_plan(
             closing_plan
             and closing_plan.operator_reference == operator
             and closing_plan.target_exit_strategy_version == frozen_target_exit_version
-            and (closing_plan.planner_fingerprint == fingerprint or legacy_operator_close)
+            and (closing_plan.planner_fingerprint in (fingerprint, PRE_DAY_LIMIT_PLANNER)
+                 or legacy_operator_close)
+            and closing_plan.request.target_matching == request.target_matching
             and closing_plan.request.study_id == request.study_id
             and closing_plan.request.signal_date == on
             and closing_plan.request.observation_start == request.observation_start
@@ -818,7 +952,7 @@ def generate_plan(
         operator
         and previous_signal_plan
         and (
-            previous_signal_plan.planner_fingerprint == fingerprint
+            previous_signal_plan.planner_fingerprint in (fingerprint, PRE_DAY_LIMIT_PLANNER)
             or is_pre_target_operator_plan(previous_signal_plan)
         )
         and previous_signal_plan.operator_reference
@@ -845,11 +979,16 @@ def generate_plan(
     version = active.strategy_version if active else None
     trading = active.trading if active else None
     selection = active.selection if active else None
-    ordering = (
-        f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
-        if selection
-        else "无通过策略，不提供收益排序"
-    )
+    if selection and selection.selection == "flag_consolidation_10d_asc":
+        ordering = (
+            f"已冻结 FLAG 十日整理宽度升序（seed={selection.seed}），未验证收益排序"
+        )
+    elif selection:
+        ordering = (
+            f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
+        )
+    else:
+        ordering = "无通过策略，不提供收益排序"
     parts = _split_snapshot(market.snapshot) if market else {}
     bars: dict[str, DailyBar] = {}
     observations: dict[str, Observation] = {}
@@ -1072,7 +1211,7 @@ def generate_plan(
             tiers, target_reasons = _frozen_target_tiers(
                 position, prior_position, market if pre_open else None, next_session
             )
-            if not reasons and execution and tiers:
+            if not reasons and execution and not target_reasons:
                 target_orders = _target_exit_conditions(
                     tiers,
                     position,
@@ -1080,6 +1219,7 @@ def generate_plan(
                     market if pre_open else None,
                     execution,
                     session=next_session,
+                    target_matching=request.target_matching,
                     fee_cash=float(sell_fee_deficit_cash),
                 )
         if not reasons and execution and market and due and remaining > 0:
@@ -1121,11 +1261,14 @@ def generate_plan(
             for target_order, target_order_reasons in target_orders:
                 items.append(
                     item(
-                        item_id=f"position-target:{target_order.target_tier}:{position.position_id}",
+                        item_id=(
+                            f"position-target:{target_order.target_tier or 'reduce'}:"
+                            f"{position.position_id}"
+                        ),
                         state="pending_exit",
                         reasons=(*reasons, *target_order_reasons),
                         order=target_order,
-                        exit_rule=TARGET_EXIT_RULE,
+                        exit_rule=target_order.trigger,
                         exit_not_before=next_session,
                         **position_fields,
                     )

@@ -7,8 +7,12 @@ import pytest
 from pydantic import ValidationError
 
 from sequoia_x.planning.operator_selection import (
+    FLAG_OPERATOR_CANDIDATES,
     FLAG_OPERATOR_REFERENCES,
     FLAG_REBOUND,
+    FLAG_REBOUND_CANDIDATE_SELECTION_DATE,
+    FLAG_REBOUND_CANDIDATE_VERSION,
+    FLAG_REBOUND_CLOSE_CANDIDATE,
     FLAG_REBOUND_CLOSE_V1,
     FLAG_REBOUND_CLOSE_V2,
     FLAG_REBOUND_ENTRY_OBSERVATION_START,
@@ -20,6 +24,7 @@ from sequoia_x.planning.operator_selection import (
     OperatorReference,
     ResistanceSellRule,
     operator_migration,
+    operator_reference_for_version,
     resolve_operator_reference,
     select_operator_reference,
 )
@@ -165,6 +170,40 @@ def test_migration_only_identifies_the_known_old_reference():
 
     loaded_old = OperatorReference.model_validate_json(OLD_REFERENCE_JSON)
     assert operator_migration(loaded_old) == migration
+
+
+def test_explicit_candidate_combines_all_review_components_without_auto_activation():
+    candidate = FLAG_REBOUND_CLOSE_CANDIDATE
+
+    assert candidate.strategy_version == FLAG_REBOUND_CANDIDATE_VERSION
+    assert candidate.effective_from == FLAG_REBOUND_CANDIDATE_SELECTION_DATE
+    assert candidate.target_matching == "day_strict"
+    assert candidate.day30_reduce is True
+    assert candidate.opening_fill_basis == "open_known"
+    assert candidate.entry_rule.require_up_close is True
+    assert candidate.selection.selection == "flag_consolidation_10d_asc"
+    assert candidate.sell_rule == FLAG_REBOUND_CLOSE_V2.sell_rule
+    assert candidate.strategy_fingerprint not in {
+        FLAG_REBOUND_CLOSE_V1.strategy_fingerprint,
+        FLAG_REBOUND_CLOSE_V2.strategy_fingerprint,
+    }
+    assert FLAG_OPERATOR_CANDIDATES == (candidate,)
+    assert candidate not in FLAG_OPERATOR_REFERENCES
+
+    assert select_operator_reference(FLAG_REBOUND_CANDIDATE_SELECTION_DATE) == (
+        FLAG_REBOUND_CLOSE_V2
+    )
+    assert select_operator_reference(
+        FLAG_REBOUND_CANDIDATE_SELECTION_DATE,
+        FLAG_REBOUND_CANDIDATE_VERSION,
+    ) == candidate
+    assert select_operator_reference(
+        FLAG_REBOUND_CANDIDATE_SELECTION_DATE.replace(day=10),
+        FLAG_REBOUND_CANDIDATE_VERSION,
+    ) is None
+    assert operator_reference_for_version(FLAG_REBOUND_CANDIDATE_VERSION) == candidate
+    with pytest.raises(ValueError, match="未知"):
+        operator_reference_for_version("flag-rebound-close-v99")
 
 
 @pytest.mark.parametrize(

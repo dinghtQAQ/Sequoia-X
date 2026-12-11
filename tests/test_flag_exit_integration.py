@@ -3,9 +3,16 @@ from decimal import Decimal
 
 import pytest
 
+import sequoia_x.paper.account as paper_account
+import sequoia_x.paper.settlement as paper_settlement
+from sequoia_x.paper.journal import PaperJournal
 from sequoia_x.paper.models import PaperAlert, PaperDay, PaperSubmission
 from sequoia_x.planning import daily
-from sequoia_x.planning.operator_selection import FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2
+from sequoia_x.planning.operator_selection import (
+    FLAG_REBOUND_CLOSE_CANDIDATE,
+    FLAG_REBOUND_CLOSE_V1,
+    FLAG_REBOUND_CLOSE_V2,
+)
 from sequoia_x.research.dataset import CorporateAction
 from tests.test_flag_rebound_operation import (
     CALENDAR,
@@ -247,6 +254,100 @@ def test_ex_date_resubmits_both_tiers_from_unrounded_prices(tmp_path):
         ("lower", "filled"), ("upper", "filled"),
     ]
     assert sold.account.positions == ()
+
+
+@pytest.mark.parametrize("legacy", [None, "buy", "shares"])
+def test_candidate_account_carries_unlisted_shares_across_submission_and_close(
+    tmp_path, monkeypatch, legacy,
+):
+    candidate = FLAG_REBOUND_CLOSE_CANDIDATE
+    signal = CALENDAR.index(candidate.effective_from)
+    entry = signal + 2
+    ex = CALENDAR[entry + 2]
+    listing_index = entry + (4 if legacy == "shares" else 3)
+    listing = CALENDAR[listing_index]
+    bars = {
+        CALENDAR[signal]: {"volume": 100},
+        CALENDAR[entry - 1]: {"close": 18.02},
+        CALENDAR[entry]: {"open": 17.8, "volume": 40_000},
+        CALENDAR[entry + 1]: {"high": 18.3},
+        ex: {"open": 9.6, "high": 9.7, "low": 9.5, "close": 9.6, "volume": 30_000},
+        listing: {"open": 9.6, "high": 9.7, "low": 9.5, "close": 9.6, "volume": 100_000},
+    }
+    if legacy == "shares":
+        bars[CALENDAR[entry + 3]] = {"open": 9.1, "high": 9.2, "low": 9.05, "close": 9.1}
+    action = CorporateAction(
+        symbol=SYMBOL, ex_date=ex, available_on=CALENDAR[entry + 1],
+        share_multiplier=2, share_available_on=listing, cash_per_share=0.01, pay_date=ex,
+    )
+    account, clock, plans = paper_run(tmp_path, first_index=signal, operator_version=candidate.strategy_version)
+    for index in range(signal, entry):
+        market = market_history(index, bars, {})
+        close(account, clock, plans, market)
+        submit(account, clock, plans, market)
+
+    market = market_history(entry, bars, {})
+    with monkeypatch.context() as old_installation:
+        if legacy == "buy":
+            old_installation.setattr(paper_account, "initialize_exit_targets", lambda *args, **kwargs: None)
+        bought, _ = close(account, clock, plans, market)
+    assert bought.orders[0].fill.quantity == bought.lots[0].quantity == 400
+    assert (bought.lots[0].exit_targets is None) == (legacy == "buy")
+    before_ex_batch = submit(account, clock, plans, market)
+    if legacy == "buy":
+        assert before_ex_batch.orders == ()
+
+    market = market_history(entry + 1, bars, {})
+    before_ex, _ = close(account, clock, plans, market)
+    assert before_ex.lots[0].exit_targets is not None
+    assert before_ex.lots[0].exit_targets.day30_lower_filled is False
+
+    opening = market.model_copy(update={"snapshot": market.snapshot.model_copy(update={"actions": (action,)})})
+    batch = submit(account, clock, plans, opening)
+    opening_position, = batch.account.positions
+    assert (opening_position.quantity, opening_position.available_quantity) == (800, 400)
+    assert sum(order.terms.planned_quantity for order in batch.orders) == 400
+    assert batch.account.available_cash == float(before_ex.cash)
+
+    market = market_history(entry + 2, bars, {}, actions=(action,))
+    with monkeypatch.context() as old_installation:
+        if legacy == "shares":
+            old_installation.setattr(paper_settlement, "_share_releases", lambda *args: ())
+        partial, _ = close(account, clock, plans, market)
+    assert sum(result.fill.quantity for result in partial.orders if result.fill) == 300
+    assert partial.lots[0].quantity == 500
+    assert partial.account.positions[0].available_quantity == (500 if legacy == "shares" else 100)
+    assert partial.actions[0].cash_delta == Decimal("4.00")
+
+    journal = PaperJournal(tmp_path / "paper.sqlite")
+    history = journal.history()
+    assert bought in history and before_ex_batch in history
+    if legacy == "shares":
+        assert not partial.lots[0].unlisted_shares
+        with pytest.raises(paper_settlement.ReconciliationError, match="旧账本缺少可核对的公司行动"):
+            paper_settlement.restore_unlisted_shares(
+                partial.lots, tuple(event for event in history if isinstance(event, PaperDay)),
+                market.snapshot.model_copy(update={"actions": ()}), CALENDAR[entry + 3],
+            )
+        waiting = submit(account, clock, plans, market)
+        assert waiting.account.positions[0].available_quantity == 100
+        assert sum(order.terms.planned_quantity for order in waiting.orders) == 100
+        market = market_history(entry + 3, bars, {}, actions=(action,))
+        partial, _ = close(account, clock, plans, market)
+        assert partial.lots[0].quantity == 500
+    archived_partial = next(
+        event for event in journal.history() if isinstance(event, PaperDay) and event.session == partial.session
+    )
+    release, = archived_partial.lots[0].unlisted_shares
+    assert (release.listed_on, release.quantity) == (listing, 400)
+
+    listing_batch = submit(account, clock, plans, market)
+    assert listing_batch.account.positions[0].available_quantity == 500
+    assert sum(order.terms.planned_quantity for order in listing_batch.orders) == 500
+    sold, _ = close(account, clock, plans, market_history(listing_index, bars, {}, actions=(action,)))
+    assert sum(result.fill.quantity for result in sold.orders if result.fill) == 500
+    assert sold.lots[0].unlisted_shares == () and sold.account.positions == ()
+    assert journal.history()[:len(history)] == history
 
 
 def test_day_sixty_expires_targets_even_if_next_auction_is_suspended(tmp_path):

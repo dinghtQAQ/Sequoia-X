@@ -192,8 +192,10 @@ def resolve_plan_strategy(
     report: BaselineReport | None,
 ) -> tuple[ApprovedStrategy | OperatorReference | None, tuple[str, ...]]:
     if request.study_id == FLAG_REBOUND_STUDY:
-        operator = select_operator_reference(request.signal_date)
+        operator = select_operator_reference(request.signal_date, request.operator_version)
         if operator is None:
+            if request.operator_version:
+                return None, (f"用户选用的 FLAG 版本尚未生效：{request.operator_version}",)
             return None, (f"FLAG 收盘反弹自 {FLAG_REBOUND.effective_from} 起观察新信号",)
         return operator, ()
     if registry is None:

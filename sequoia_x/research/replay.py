@@ -13,6 +13,11 @@ from .dataset import DailyBar, DatasetSnapshot, SecurityState, audit_dataset
 from .protocol import FrozenModel, FrozenProtocol
 
 Side = Literal["buy", "sell"]
+TargetMatching = Literal["open_only", "day_strict", "day_touch"]
+OpeningFillBasis = Literal["daily_range", "open_known"]
+TARGET_ABOVE_LIMIT_UP = "sell_target_above_session_limit_up_not_submitted"
+DAY_LIMIT_NOT_REACHED = "day_sell_limit_not_reached"
+DAY_LIMIT_ONLY_TOUCHED = "day_sell_limit_only_touched"
 
 
 def _decimal(value: float | int) -> Decimal:
@@ -101,12 +106,45 @@ def quote_open_fill(
     *,
     acquired_on: date | None = None,
     used_volume: int = 0,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> FillAttempt:
-    """事前边界限价 DAY 单；先核申报冻结，再用日线作保守的事后匹配。"""
+    """事前边界限价 DAY 单；先核申报冻结，再按选定口径匹配开盘成交。"""
+    return _quote_limit_fill(
+        bar, state, side, quantity, available_cash, policy,
+        acquired_on=acquired_on, used_volume=used_volume,
+        opening_fill_basis=opening_fill_basis,
+    )
+
+
+def quote_day_limit_sell(
+    bar: DailyBar | None, state: SecurityState | None, quantity: int, limit_price: Decimal,
+    available_cash: float, policy: ExecutionPolicy, *, acquired_on: date | None,
+    used_volume: int = 0, fill_on_touch: bool = False,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
+) -> FillAttempt:
+    """开盘前冻结限价和股数，再用当日原始日线核对卖单。"""
+    if not limit_price.is_finite() or limit_price <= 0 or _money(limit_price) != limit_price:
+        raise ValueError("卖出限价须为正数且按分报价")
+    return _quote_limit_fill(
+        bar, state, "sell", quantity, available_cash, policy,
+        acquired_on=acquired_on, used_volume=used_volume,
+        day_sell_limit=limit_price, fill_on_touch=fill_on_touch,
+        opening_fill_basis=opening_fill_basis,
+    )
+
+
+def _quote_limit_fill(
+    bar: DailyBar | None, state: SecurityState | None, side: Side, quantity: int,
+    available_cash: float, policy: ExecutionPolicy, *, acquired_on: date | None,
+    used_volume: int, opening_fill_basis: OpeningFillBasis = "daily_range",
+    day_sell_limit: Decimal | None = None, fill_on_touch: bool = False,
+) -> FillAttempt:
     if side not in ("buy", "sell") or not isinstance(quantity, int) or quantity <= 0:
         raise ValueError("订单方向或数量无效")
     if used_volume < 0 or available_cash < 0:
         raise ValueError("已使用成交量或可用现金不能为负")
+    if opening_fill_basis not in ("daily_range", "open_known"):
+        raise ValueError("未知开盘成交口径")
     session = bar.date if bar else (state.effective_date if state else None)
     base = FillAttempt(
         session=session,
@@ -151,6 +189,14 @@ def quote_open_fill(
     limit = _decimal(state.limit_up if side == "buy" else state.limit_down)
     if _money(limit) != limit:
         return reject("unsupported_limit_price_tick")
+
+    if day_sell_limit is not None:
+        assert state.limit_up is not None
+        if day_sell_limit > _decimal(state.limit_up):
+            return reject(TARGET_ABOVE_LIMIT_UP).model_copy(
+                update={"limit_price": float(day_sell_limit)}
+            )
+        limit = max(day_sell_limit, limit)
 
     def amounts(price: Decimal, shares: int) -> tuple[Decimal, Decimal, Decimal, Decimal, Decimal]:
         gross = _money(price * shares)
@@ -199,23 +245,54 @@ def quote_open_fill(
         return reject("not_tradable")
     if bar.price_basis != "raw":
         return reject("execution_requires_raw_price")
-    if bar.open is None or bar.high is None or bar.low is None or bar.volume is None:
+    if bar.open is None or bar.volume is None:
         return reject("missing_execution_data")
-    if bar.volume <= 0 or not bar.low <= bar.open <= bar.high:
+    market_price = _decimal(bar.open)
+    opening_sell_improvement = day_sell_limit is not None and market_price > limit
+    # 全天目标单先判定是否开盘越价，再决定是否需要盘中日线证据。
+    check_daily_range = opening_fill_basis == "daily_range" or (
+        day_sell_limit is not None and not opening_sell_improvement
+    )
+    if check_daily_range and (bar.high is None or bar.low is None):
+        return reject("missing_execution_data")
+    if (
+        bar.volume < 0
+        or ((opening_fill_basis == "daily_range" or side == "buy") and bar.volume == 0)
+        or (check_daily_range and not bar.low <= bar.open <= bar.high)
+    ):
         return reject("invalid_execution_data")
+    prices = (bar.open, bar.high, bar.low, bar.close) if check_daily_range else (bar.open,)
     if any(
-        value is not None and not state.limit_down <= value <= state.limit_up
-        for value in (bar.open, bar.high, bar.low, bar.close)
+        value is not None and not state.limit_down <= value <= state.limit_up for value in prices
     ):
         return reject("raw_prices_outside_verified_price_limits")
     if side == "buy" and bar.open >= state.limit_up:
         return reject("open_at_limit_up")
-    if side == "sell" and bar.open <= state.limit_down:
+    if side == "sell" and bar.open <= state.limit_down and (
+        not check_daily_range or day_sell_limit is None or bar.high <= state.limit_down
+    ):
         return reject("open_at_limit_down")
-    market_price = _decimal(bar.open)
     slip = _decimal(policy.slippage_bps) / 10000
     price = _money(market_price * (1 + slip if side == "buy" else 1 - slip))
-    if price <= 0 or price < _decimal(bar.low) or price > _decimal(bar.high):
+    if opening_sell_improvement:
+        price = max(limit, price)
+    elif day_sell_limit is not None:
+        high = _decimal(bar.high)
+        if high > limit or (fill_on_touch and high == limit):
+            # 日线只证明穿过限价，不能用日高估算更好的盘中成交价。
+            market_price = price = limit
+        elif high == limit:
+            return reject(DAY_LIMIT_ONLY_TOUCHED)
+        else:
+            return reject(DAY_LIMIT_NOT_REACHED)
+    if price <= 0:
+        return reject("slipped_price_outside_observed_range")
+    if (
+        check_daily_range
+        and (price > _decimal(bar.high) or (
+            not opening_sell_improvement and price < _decimal(bar.low)
+        ))
+    ):
         return reject("slipped_price_outside_observed_range")
     if price > _decimal(state.limit_up) or price < _decimal(state.limit_down):
         return reject("slipped_price_outside_price_limits")
@@ -646,6 +723,7 @@ def replay_trade(
     *,
     through: date | None = None,
     cancel_entry_on: date | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> TradeReplay:
     """重放外部明确提供的一笔信号；MA 信号应来自 replay_ma_signals。"""
     validate_execution_policy(frozen, policy)
@@ -737,6 +815,7 @@ def replay_trade(
                 float(available),
                 policy,
                 acquired_on=entry_date,
+                opening_fill_basis=opening_fill_basis,
             )
             orders.append(
                 ReplayOrder(

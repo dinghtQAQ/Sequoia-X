@@ -103,6 +103,22 @@ python -m sequoia_x.paper --paper-store /path/to/flag-rebound-paper.sqlite repor
 第 60 个市场交易日收盘后，剩余股数按原规则退出。已有 v1 持仓沿用原退出，原账本和
 计划存档可继续使用。 [规则与历史回放](research-issue19-flag-quantile.md)
 
+要观察明确选择的冻结候选，在独立账户配置中增加：
+
+```json
+{
+  "operator_version": "flag-rebound-close-v2+flag_consolidation_10d_asc+day_strict+day30_reduce+up_close",
+  "opening_fill_basis": "open_known"
+}
+```
+
+这项选择把全天严格止盈、第 30 日弱势减半、确认日严格收涨和十日整理宽度升序
+一起冻结，并把纸面开盘成交固定为当时已知开盘价的 `open_known`。旧配置未写
+`opening_fill_basis` 时仍使用原来的 `daily_range`，冻结 JSON 也不会多出该字段。
+候选自 2026-12-11 起可启用，但不会自动替换旧账户。原有配置不写
+`operator_version` 时仍按 v1/v2 的日期规则运行。候选账户应从自己的
+`first_session` 重新开始观察，不要改写已冻结的旧账户配置。
+
 ## 暂停、重跑与人工干预
 
 `close` 和 `submit` 的返回为 JSON。退出码 `2` 表示账本已记录暂停或告警，
