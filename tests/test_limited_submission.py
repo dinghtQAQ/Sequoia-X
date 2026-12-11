@@ -465,6 +465,75 @@ def test_limited_buy_open_known_ignores_later_range_and_keeps_strategy_limit():
     assert open_known.price == 9.9
 
 
+def test_paper_open_known_keeps_603277_fill_when_only_later_high_changes():
+    symbol = "603277"
+    state = _state(symbol, limit_up=17.11, limit_down=14.00)
+    terms = _terms(
+        state,
+        strategy_limit=15.55,
+        limit=15.55,
+        requested=1400,
+        planned=1400,
+        reserved="21776.75",
+    ).model_copy(
+        update={"cash_budget": 21776.75, "close_reserved_cash": 21776.75}
+    )
+    order = _order(terms, symbol)
+    execution = _execution(slippage_bps=10)
+
+    def replay(high: float, opening_fill_basis: str | None):
+        snapshot = _snapshot(
+            state=state,
+            bars=(
+                _bar(
+                    symbol,
+                    open_=15.20,
+                    high=high,
+                    low=15.00,
+                    close=15.10,
+                ),
+            ),
+        )
+        kwargs = {} if opening_fill_basis is None else {
+            "opening_fill_basis": opening_fill_basis,
+        }
+        return settle(
+            Decimal("110000"),
+            (),
+            (order,),
+            snapshot,
+            SESSION,
+            execution,
+            cancellations=set(),
+            excluded=False,
+            **kwargs,
+        )
+
+    cold_original = replay(15.20, None)
+    cold_later_high = replay(15.23, None)
+    open_known_original = replay(15.20, "open_known")
+    open_known_later_high = replay(15.23, "open_known")
+
+    cold_attempt = cold_original.orders[0].fill
+    assert cold_attempt is not None
+    assert cold_attempt.reason == "slipped_price_outside_observed_range"
+    assert cold_attempt.quantity == 0
+    assert cold_later_high.orders[0].fill is not None
+    assert cold_later_high.orders[0].fill.quantity == 1400
+    for result in (open_known_original, open_known_later_high):
+        fill = result.orders[0].fill
+        assert fill is not None
+        assert fill.quantity == 1400
+        assert fill.market_price == 15.2
+        assert fill.price == 15.22
+        assert fill.gross == 21308.0
+        assert fill.commission == 6.39
+        assert fill.transfer_fee == 0.21
+        assert fill.slippage_cost == 28.0
+        assert fill.cash_delta == -21314.60
+        assert result.cash == Decimal("88685.40")
+
+
 def test_paper_matches_capped_buy_at_the_open_and_releases_the_remainder():
     state = _state()
     order = _order(_terms(state))

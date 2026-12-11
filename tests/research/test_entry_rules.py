@@ -107,6 +107,8 @@ def _frozen(
     *,
     entry_order_time: str,
     fees: tuple[str, ...] | None = None,
+    initial_capital: float = 10000,
+    max_position_fraction: float = 0.6,
 ):
     from sequoia_x.research.protocol import FrozenProtocol, ResearchProtocol
 
@@ -116,8 +118,8 @@ def _frozen(
         "universe": sample.manifest.universe_id,
         "trading": {
             **protocol_data["trading"],
-            "initial_capital": 10000,
-            "max_position_fraction": 0.6,
+            "initial_capital": initial_capital,
+            "max_position_fraction": max_position_fraction,
             "max_positions": 2,
             "repeat_signal_policy": "ignore_while_open",
             "entry_order_time": entry_order_time,
@@ -363,6 +365,96 @@ def test_account_enforces_fixed_limit_at_the_open(
     assert result.daily_nav[1].frozen_cash == 0
     assert result.daily_nav[1].cash == 10000 - (600 * price if price else 0)
     assert result.trades[0].entry_date == (sample.calendar[1] if price else None)
+
+
+def test_entry_account_open_known_keeps_603277_fill_when_only_later_high_changes(
+    protocol_data: dict,
+) -> None:
+    from sequoia_x.research.entry_portfolio import run_entry_portfolio
+    from sequoia_x.research.entry_rules import EntryRule
+    from sequoia_x.research.replay import FeeSchedule, Signal
+
+    symbol = "603277"
+    sample = _sample(
+        sessions=3,
+        symbols=(symbol,),
+        changes={
+            (0, symbol): {"open": 15.00, "high": 15.10, "low": 14.90, "close": 15.00},
+            (1, symbol): {"open": 15.20, "low": 15.00, "close": 15.10},
+        },
+        state_changes={
+            (0, symbol): {"limit_up": 17.11, "limit_down": 14.00},
+            (1, symbol): {"limit_up": 17.11, "limit_down": 14.00},
+        },
+    )
+    fee = FeeSchedule(
+        effective_from=date(2000, 1, 1),
+        commission_rate=0.0003,
+        min_commission=5,
+        stamp_tax_rate=0.0005,
+        transfer_fee_rate=0.00001,
+    )
+    execution = _execution().model_copy(update={"fees": (fee,), "slippage_bps": 10})
+    selection = _policy()
+    rule = EntryRule(
+        kind="next_open_limit",
+        wait_sessions=1,
+        limit_price_cny=Decimal("15.55"),
+    )
+    signal = Signal(symbol=symbol, signal_date=sample.calendar[0])
+
+    def replay(high: float, opening_fill_basis: str | None):
+        changed = sample.model_copy(
+            update={
+                "bars": tuple(
+                    bar.model_copy(update={"high": high})
+                    if bar.symbol == symbol and bar.date == sample.calendar[1]
+                    else bar
+                    for bar in sample.bars
+                )
+            }
+        )
+        frozen = _frozen(
+            protocol_data,
+            changed,
+            execution,
+            selection,
+            entry_order_time=rule.entry_order_time,
+            initial_capital=110000,
+            max_position_fraction=0.2,
+        )
+        kwargs = {} if opening_fill_basis is None else {
+            "opening_fill_basis": opening_fill_basis,
+        }
+        return run_entry_portfolio(
+            changed,
+            frozen,
+            execution,
+            selection,
+            entry_rule=rule,
+            signals=(signal,),
+            **kwargs,
+        )
+
+    cold_original = replay(15.20, None)
+    cold_later_high = replay(15.23, None)
+    open_known_original = replay(15.20, "open_known")
+    open_known_later_high = replay(15.23, "open_known")
+
+    cold_attempt = cold_original.fills[0]
+    assert cold_attempt.reason == "slipped_price_outside_observed_range"
+    assert cold_attempt.quantity == 0
+    assert cold_later_high.fills[0].quantity == 1400
+    for result in (open_known_original, open_known_later_high):
+        attempt = result.fills[0]
+        assert attempt.quantity == 1400
+        assert attempt.market_price == 15.2
+        assert attempt.price == 15.22
+        assert attempt.gross == 21308.0
+        assert attempt.commission == 6.39
+        assert attempt.transfer_fee == 0.21
+        assert attempt.slippage_cost == 28.0
+        assert attempt.cash_delta == -21314.60
 
 
 @pytest.mark.parametrize(

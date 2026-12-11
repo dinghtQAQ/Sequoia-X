@@ -22,7 +22,7 @@ from .portfolio import (
     _SharedAccount,
 )
 from .protocol import DateWindow, FrozenProtocol
-from .replay import ExecutionPolicy, FillAttempt, Signal
+from .replay import ExecutionPolicy, FillAttempt, OpeningFillBasis, Signal
 
 
 def _validate_execution_policy(
@@ -46,6 +46,7 @@ def run_entry_portfolio(
     signals: tuple[Signal, ...],
     benchmark: Mapping[date, float] | None = None,
     window: DateWindow | None = None,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> PortfolioResult:
     """Replay research entry decisions in one shared account."""
     protocol = frozen_protocol.protocol
@@ -87,6 +88,7 @@ def run_entry_portfolio(
         signals,
         reference,
         entry_rule,
+        opening_fill_basis=opening_fill_basis,
     ).run()
 
 
@@ -102,6 +104,7 @@ class _EntryRuleAccount(_SharedAccount):
         signals: tuple[Signal, ...],
         benchmark: tuple[BenchmarkDay, ...],
         entry_rule: EntryRule,
+        opening_fill_basis: OpeningFillBasis = "daily_range",
     ) -> None:
         super().__init__(
             snapshot,
@@ -112,6 +115,7 @@ class _EntryRuleAccount(_SharedAccount):
             calendar,
             signals,
             benchmark,
+            opening_fill_basis,
         )
         self.entry_cancellations: dict[date, list[tuple[Signal, str]]] = {}
         self.entry_triggers: dict[date, list[tuple[Signal, EntryRuleObservation]]] = {}
@@ -328,6 +332,7 @@ class _LimitedEntryRuleAccount(_EntryRuleAccount):
                 matching_cash,
                 self.execution,
                 used_volume=self.used_volume.get(order.symbol, 0),
+                opening_fill_basis=self.opening_fill_basis,
             )
             if fill.session is None:
                 fill = fill.model_copy(update={"session": session, "symbol": order.symbol})

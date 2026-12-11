@@ -109,6 +109,129 @@ def test_cold_driver_entry_defaults_to_daily_range() -> None:
     assert parameter.default == "daily_range"
 
 
+def test_final_account_open_known_keeps_603277_fill_when_only_later_high_changes() -> None:
+    from sequoia_x.research.dataset import DatasetSnapshot
+
+    symbol = "603277"
+    calendar = (date(2024, 12, 9), date(2024, 12, 10))
+    rule = DRIVER.EntryRule(
+        kind="next_open_limit",
+        wait_sessions=1,
+        limit_price_cny=Decimal("15.55"),
+    )
+    selection = DRIVER.PortfolioPolicy(
+        daily_entry_slots=1,
+        selection="symbol_order",
+        seed=7,
+    )
+
+    def replay(high: float, opening_fill_basis: str | None):
+        snapshot = DatasetSnapshot.model_validate(
+            {
+                "manifest": {
+                    "source": "controlled-603277-opening-basis",
+                    "source_version": "1",
+                    "universe_id": "controlled-603277-opening-basis",
+                    "symbols": (symbol,),
+                    "start": calendar[0],
+                    "end": calendar[-1],
+                    "as_of": calendar[-1],
+                    "evidence_kind": "synthetic",
+                    "universe_complete": True,
+                    "states_complete": True,
+                    "actions_complete": True,
+                    "calendar_complete": True,
+                },
+                "calendar": calendar,
+                "bars": (
+                    {
+                        "symbol": symbol,
+                        "date": calendar[0],
+                        "available_on": calendar[0],
+                        "open": 15.00,
+                        "high": 15.10,
+                        "low": 14.90,
+                        "close": 15.00,
+                        "volume": 1_000_000,
+                    },
+                    {
+                        "symbol": symbol,
+                        "date": calendar[1],
+                        "available_on": calendar[1],
+                        "open": 15.20,
+                        "high": high,
+                        "low": 15.00,
+                        "close": 15.10,
+                        "volume": 1_000_000,
+                    },
+                ),
+                "states": tuple(
+                    {
+                        "symbol": symbol,
+                        "effective_date": session,
+                        "available_on": session,
+                        "listed": True,
+                        "suspended": False,
+                        "is_st": False,
+                        "board": "SSE_MAIN",
+                        "lot_size": 100,
+                        "limit_rule": "bounded",
+                        "limit_up": 17.11,
+                        "limit_down": 14.00,
+                    }
+                    for session in calendar
+                ),
+                "actions": (),
+            }
+        )
+        frozen = DRIVER.make_protocol(
+            snapshot,
+            selection,
+            entry_rule=rule,
+            comparison_version="none-descriptive-baseline",
+        )
+        trading = frozen.protocol.trading.model_copy(
+            update={"initial_capital": 110000, "max_position_fraction": 0.2}
+        )
+        protocol = frozen.protocol.model_copy(update={"trading": trading})
+        frozen = frozen.model_copy(update={"protocol": protocol})
+        kwargs = {} if opening_fill_basis is None else {
+            "opening_fill_basis": opening_fill_basis,
+        }
+        return DRIVER.FinalFlagAccount(
+            snapshot,
+            frozen,
+            DRIVER.EXECUTION,
+            selection,
+            DRIVER.DateWindow(start=calendar[0], end=calendar[-1]),
+            calendar,
+            (DRIVER.Signal(symbol=symbol, signal_date=calendar[0]),),
+            (),
+            entry_rule=rule,
+            **kwargs,
+        ).run()
+
+    cold_original = replay(15.20, None)
+    cold_later_high = replay(15.23, None)
+    open_known_original = replay(15.20, "open_known")
+    open_known_later_high = replay(15.23, "open_known")
+
+    cold_attempt = cold_original.fills[0]
+    assert cold_attempt.reason == "slipped_price_outside_observed_range"
+    assert cold_attempt.quantity == 0
+    assert cold_later_high.fills[0].quantity == 1400
+    for result in (open_known_original, open_known_later_high):
+        attempt = result.fills[0]
+        assert attempt.quantity == 1400
+        assert attempt.market_price == 15.2
+        assert attempt.price == 15.22
+        assert attempt.gross == 21308.0
+        assert attempt.commission == 6.39
+        assert attempt.transfer_fee == 0.21
+        assert attempt.slippage_cost == 28.0
+        assert attempt.cash_delta == -21314.60
+
+
 def test_h2_comparison_forces_open_known_and_day_strict_label() -> None:
     assert COMPARE.H2_OPENING_FILL_BASIS == "open_known"
     assert COMPARE.H2_COMPARISON_VERSION.endswith("+day_strict")

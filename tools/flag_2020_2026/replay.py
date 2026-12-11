@@ -136,7 +136,6 @@ class FinalFlagAccount(_TargetAccount, EntryInit):
         self.lower_floor = lower_floor or Decimal(str(method.lower_floor))
         self.upper_floor = upper_floor or Decimal(str(method.upper_floor))
         self.lower_target_scale = lower_target_scale or Decimal("1")
-        self.opening_fill_basis = opening_fill_basis
         super().__init__(
             *args,
             method=method,

@@ -467,6 +467,7 @@ class _TargetAccount(_SharedAccount):
             calendar,
             signals,
             benchmark,
+            opening_fill_basis=opening_fill_basis,
         )
         self.method = method
         self.target_matching = target_matching
