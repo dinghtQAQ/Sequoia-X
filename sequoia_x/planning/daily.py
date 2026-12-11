@@ -489,7 +489,8 @@ def _frozen_target_tiers(
         assert close_position is not None
         if close_target.reference_price is None:
             return (), ("目标卖出回退：缺少收盘参考价",)
-        expected_reference = Decimal(str(close_target.reference_price))
+        close_exact_reference = close_target.exact_reference_price
+        expected_reference = close_exact_reference or Decimal(str(close_target.reference_price))
         expected_reduction = close_target.reduction_remaining
         if market and session and any(
             action.symbol == position.symbol and action.ex_date == session
@@ -519,8 +520,15 @@ def _frozen_target_tiers(
                 position.quantity,
                 state.lot_size,
             )
+        public_reference_matches = target.reference_price == float(expected_reference)
+        exact_reference_matches = (
+            close_exact_reference is None
+            or target.exact_reference_price is None
+            or target.exact_reference_price == expected_reference
+        )
         if (
-            Decimal(str(target.reference_price)) != expected_reference
+            not public_reference_matches
+            or not exact_reference_matches
             or target.reduction_remaining != expected_reduction
         ):
             return (), (

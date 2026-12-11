@@ -356,6 +356,87 @@ def test_known_split_on_reduction_day_adjusts_reference_and_keeps_opening_order(
     assert order.planned_quantity == 200
 
 
+def _split_reduction_plan(multiplier: str, **target_changes):
+    fallback = TargetExitProjection(
+        fallback_reason="历史高点不完整",
+        reference_price=10.0,
+        exact_reference_price=Decimal("10.00"),
+        reduction_remaining=200,
+    )
+    position = position_for(
+        quantity=500,
+        available_quantity=500,
+        target_exit=fallback,
+    )
+    market = market_for(SIGNAL + 1)
+    session = CALENDAR[SIGNAL + 2]
+    action = CorporateAction(
+        symbol=SYMBOL,
+        ex_date=session,
+        available_on=market.as_of.date(),
+        share_multiplier=float(multiplier),
+    )
+    market = market.model_copy(
+        update={"snapshot": market.snapshot.model_copy(update={"actions": (action,)})}
+    )
+    exact_reference = Decimal("10") / Decimal(multiplier)
+    adjusted_quantity = int(Decimal("500") * Decimal(multiplier))
+    adjusted = fallback.model_copy(
+        update={
+            "reference_price": float(exact_reference),
+            "exact_reference_price": exact_reference,
+            "reduction_remaining": adjusted_quantity // 500 * 200,
+            **target_changes,
+        }
+    )
+    submission_position = position.model_copy(
+        update={
+            "quantity": adjusted_quantity,
+            "available_quantity": adjusted_quantity,
+            "target_exit": adjusted,
+        }
+    )
+    _, revised = plans_for(
+        position,
+        market=market,
+        submission_position=submission_position,
+    )
+    return revised
+
+
+@pytest.mark.parametrize(
+    ("multiplier", "planned_quantity"),
+    [("2", 400), ("1.3", 200)],
+)
+def test_fallback_reduction_uses_exact_reference_across_fractional_split(
+    multiplier, planned_quantity
+):
+    revised = _split_reduction_plan(multiplier)
+
+    ((_, order),) = exits(revised)
+    assert order.day30_reduction is True
+    assert order.planned_quantity == planned_quantity
+
+
+@pytest.mark.parametrize(
+    "target_changes",
+    [
+        {"reference_price": 7.69},
+        {"exact_reference_price": Decimal("7.702307692307692307692307692")},
+        {"reduction_remaining": 300},
+    ],
+)
+def test_fallback_reduction_still_rejects_real_split_mismatch(target_changes):
+    revised = _split_reduction_plan("1.3", **target_changes)
+
+    assert not exits(revised)
+    assert any(
+        "盘前参考价或减仓数量与公司行动不一致" in reason
+        for item in revised.items
+        for reason in item.reasons
+    )
+
+
 def test_known_cash_dividend_on_reduction_day_keeps_all_frozen_shares():
     fallback = TargetExitProjection(
         fallback_reason="历史高点不完整",
