@@ -45,6 +45,10 @@ def write_json(name, data, out_dir=None):
     tmp.replace(path)
 
 
+def valid_price(value):
+    return isinstance(value, (int, float)) and isfinite(value) and value > 0
+
+
 def unique(rows, label):
     values = {}
     for key, *items in rows:
@@ -153,28 +157,31 @@ class MarketInput:
                 continue
             if not listing[0] <= current <= listing[1]:
                 continue
-            prices = (opening, high, low, close)
-            normalized = volume * 100 if volume is not None else None
-            status = "trading"
-            if current in suspension or volume == 0:
-                status = "suspended"
-                suspension.add(current)
-            elif (
-                not all(isinstance(v, (int, float)) and isfinite(v) and v > 0 for v in prices)
-                or not low <= min(opening, close) <= max(opening, close) <= high
-                or normalized is None
-                or normalized < 0
-            ):
-                status = "anomalous"
-                prices = (None,) * 4
+            opening = opening if valid_price(opening) else None
+            normalized = volume * 100 if isinstance(volume, (int, float)) else None
+            if normalized is not None and (not isfinite(normalized) or normalized < 0):
                 normalized = None
+            if (
+                opening is None
+                or normalized is None
+                or not all(valid_price(value) for value in (high, low, close))
+                or not low <= min(opening, close) <= max(opening, close) <= high
+            ):
+                # 开盘价独立保留，盘中撮合与收盘策略仍看到日线缺口。
+                high = low = close = None
+            if current in suspension:
+                status = "suspended"
+            elif opening is None or normalized is None:
+                status = "anomalous"
+            else:
+                status = "trading"
             values = dict(
                 date=current,
                 available_on=current,
-                open=prices[0],
-                high=prices[1],
-                low=prices[2],
-                close=prices[3],
+                open=opening,
+                high=high,
+                low=low,
+                close=close,
                 volume=normalized,
                 status=status,
                 indicator_available_on=None,

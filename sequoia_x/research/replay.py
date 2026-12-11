@@ -120,6 +120,7 @@ def quote_day_limit_sell(
     bar: DailyBar | None, state: SecurityState | None, quantity: int, limit_price: Decimal,
     available_cash: float, policy: ExecutionPolicy, *, acquired_on: date | None,
     used_volume: int = 0, fill_on_touch: bool = False,
+    opening_fill_basis: OpeningFillBasis = "daily_range",
 ) -> FillAttempt:
     """开盘前冻结限价和股数，再用当日原始日线核对卖单。"""
     if not limit_price.is_finite() or limit_price <= 0 or _money(limit_price) != limit_price:
@@ -128,6 +129,7 @@ def quote_day_limit_sell(
         bar, state, "sell", quantity, available_cash, policy,
         acquired_on=acquired_on, used_volume=used_volume,
         day_sell_limit=limit_price, fill_on_touch=fill_on_touch,
+        opening_fill_basis=opening_fill_basis,
     )
 
 
@@ -243,52 +245,50 @@ def _quote_limit_fill(
         return reject("not_tradable")
     if bar.price_basis != "raw":
         return reject("execution_requires_raw_price")
-    if opening_fill_basis == "open_known":
-        if bar.open is None or bar.volume is None:
-            return reject("missing_execution_data")
-        if bar.volume <= 0:
-            return reject("invalid_execution_data")
-        if not state.limit_down <= bar.open <= state.limit_up:
-            return reject("raw_prices_outside_verified_price_limits")
-    else:
-        if bar.open is None or bar.high is None or bar.low is None or bar.volume is None:
-            return reject("missing_execution_data")
-        if bar.volume <= 0 or not bar.low <= bar.open <= bar.high:
-            return reject("invalid_execution_data")
-        if any(
-            value is not None and not state.limit_down <= value <= state.limit_up
-            for value in (bar.open, bar.high, bar.low, bar.close)
-        ):
-            return reject("raw_prices_outside_verified_price_limits")
+    if bar.open is None or bar.volume is None:
+        return reject("missing_execution_data")
+    market_price = _decimal(bar.open)
+    opening_sell_improvement = day_sell_limit is not None and market_price > limit
+    # 全天目标单先判定是否开盘越价，再决定是否需要盘中日线证据。
+    check_daily_range = opening_fill_basis == "daily_range" or (
+        day_sell_limit is not None and not opening_sell_improvement
+    )
+    if check_daily_range and (bar.high is None or bar.low is None):
+        return reject("missing_execution_data")
+    if (
+        bar.volume < 0
+        or ((opening_fill_basis == "daily_range" or side == "buy") and bar.volume == 0)
+        or (check_daily_range and not bar.low <= bar.open <= bar.high)
+    ):
+        return reject("invalid_execution_data")
+    prices = (bar.open, bar.high, bar.low, bar.close) if check_daily_range else (bar.open,)
+    if any(
+        value is not None and not state.limit_down <= value <= state.limit_up for value in prices
+    ):
+        return reject("raw_prices_outside_verified_price_limits")
     if side == "buy" and bar.open >= state.limit_up:
         return reject("open_at_limit_up")
     if side == "sell" and bar.open <= state.limit_down and (
-        opening_fill_basis == "open_known"
-        or day_sell_limit is None
-        or bar.high <= state.limit_down
+        not check_daily_range or day_sell_limit is None or bar.high <= state.limit_down
     ):
         return reject("open_at_limit_down")
-    market_price = _decimal(bar.open)
     slip = _decimal(policy.slippage_bps) / 10000
     price = _money(market_price * (1 + slip if side == "buy" else 1 - slip))
-    opening_sell_improvement = False
-    if day_sell_limit is not None:
-        if market_price > limit:
-            # 开盘已高于委托价时，成交只能由开盘价和滑点决定。日线高低点只用于
-            # 验证 bar 是否合法，不能把后出现的低点带入开盘成交价。
-            opening_sell_improvement = True
-            price = max(limit, price)
-        elif _decimal(bar.high) > limit or (fill_on_touch and _decimal(bar.high) == limit):
+    if opening_sell_improvement:
+        price = max(limit, price)
+    elif day_sell_limit is not None:
+        high = _decimal(bar.high)
+        if high > limit or (fill_on_touch and high == limit):
             # 日线只证明穿过限价，不能用日高估算更好的盘中成交价。
             market_price = price = limit
-        elif _decimal(bar.high) == limit:
+        elif high == limit:
             return reject(DAY_LIMIT_ONLY_TOUCHED)
         else:
             return reject(DAY_LIMIT_NOT_REACHED)
     if price <= 0:
         return reject("slipped_price_outside_observed_range")
     if (
-        opening_fill_basis == "daily_range"
+        check_daily_range
         and (price > _decimal(bar.high) or (
             not opening_sell_improvement and price < _decimal(bar.low)
         ))

@@ -446,6 +446,7 @@ def quote_target_sell(
         fill = quote_day_limit_sell(
             bar, state, quantity, target_price, float(fee_cash), execution,
             acquired_on=acquired_on, used_volume=used_volume, fill_on_touch=matching == "day_touch",
+            opening_fill_basis=opening_fill_basis,
         )
         return fill.model_copy(update={
             "requested_quantity": requested,
