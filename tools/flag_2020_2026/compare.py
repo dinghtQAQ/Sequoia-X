@@ -49,6 +49,7 @@ VARIANTS = (
         "name": "open_baseline",
         "role": "original_reproduction",
         "target_matching": "open_only",
+        "opening_fill_basis": "daily_range",
         "day30_reduce": False,
         "require_up_close": False,
         "selection": RANK,
@@ -431,6 +432,7 @@ def main() -> None:
             "day_strict_reduce_up",
             "day_strict_reduce_up_code",
         }
+        opening_fill_basis = variant.get("opening_fill_basis", H2_OPENING_FILL_BASIS)
         result = replay.run_variant(
             args.data_dir,
             variant_out,
@@ -441,7 +443,7 @@ def main() -> None:
             require_up_close=variant["require_up_close"],
             lower_floor=variant["lower_floor"],
             lower_target_scale=variant["lower_target_scale"],
-            opening_fill_basis=H2_OPENING_FILL_BASIS,
+            opening_fill_basis=opening_fill_basis,
             strategy_version=variant["strategy_version"],
             comparison_version=H2_COMPARISON_VERSION,
             study_id="flag-2020-2026-r1-r4-comparison",
@@ -528,13 +530,14 @@ def main() -> None:
     if not comparison_scan.exists():
         raise SystemExit("找不到本次比较使用的 scan.json")
 
+    opening_bases = {summary["opening_fill_basis"] for summary in results.values()}
     payload = {
         "window": {"start": "2020-01-02", "end": args.end.isoformat()},
         "scan_start": args.scan_start.isoformat(),
         "rescan": args.rescan,
         "input_mode": "preheated_rescan" if args.rescan else "persisted_scan",
         "baseline": baseline_name,
-        "opening_fill_basis": H2_OPENING_FILL_BASIS,
+        "opening_fill_basis": opening_bases.pop() if len(opening_bases) == 1 else "mixed",
         "weak_precision_reconciliation_rows": len(weak_precision_rows),
         "ranking": ranking,
         "variants": {name: results[name] for name in results},

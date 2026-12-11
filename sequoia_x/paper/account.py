@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, time
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -53,6 +55,7 @@ from .models import (
     PaperDay,
     PaperEvent,
     PaperExclusion,
+    PaperFallbackExitTargets,
     PaperLot,
     PaperOrder,
     PaperReport,
@@ -68,7 +71,9 @@ from .settlement import (
     account_orders,
     account_snapshot,
     adjust_lots,
+    initialize_lot_exit_state,
     outstanding,
+    restore_unlisted_shares,
     settle,
     submission_gaps,
     uncovered_reason,
@@ -222,6 +227,80 @@ def _paper_profile(
         config.day30_reduce,
         config.opening_fill_basis,
     )
+
+
+def _recover_candidate_exit(
+    lot: PaperLot,
+    days: tuple[PaperDay, ...],
+    market: MarketSnapshot,
+    session: date,
+    reference: OperatorReference,
+) -> PaperLot:
+    """补记旧候选批次的退出状态，给下一份收盘计划使用。"""
+    snapshot = market.snapshot
+    acquired = bisect_left(snapshot.calendar, lot.acquired_on)
+    assert reference.sell_rule is not None
+    held = bisect_right(snapshot.calendar, session) - acquired
+    if (
+        not lot.quantity or lot.acquired_on == session
+        or lot.strategy_version != reference.strategy_version
+        or lot.exit_targets is not None or lot.exit_target_fallback is not None
+        or lot.exit_target_fallback_reason is not None
+        or held >= reference.sell_rule.backstop_sessions
+    ):
+        return lot
+
+    history = tuple(day for day in days if day.session >= lot.acquired_on)
+    if not history or history[0].session != lot.acquired_on:
+        raise ReconciliationError(f"{lot.symbol}: 旧候选持仓缺少买入日流水")
+    bought_day = history[0]
+    fills = tuple(
+        (result.order, result.fill) for result in bought_day.orders
+        if result.order.signal_id == lot.signal_id and result.fill is not None
+        and result.fill.side == "buy" and result.fill.quantity
+    )
+    if (
+        len(fills) != 1 or bought_day.operator_reference != reference
+        or fills[0][0].terms.rules is None or fills[0][1].price is None
+    ):
+        raise ReconciliationError(f"{lot.symbol}: 旧候选持仓缺少可核对的冻结买入成交")
+    order, fill = fills[0]
+    previous = None
+    adjust = partial(adjust_exit_targets, reference=reference)
+    for day in history:
+        recorded = next((item for item in day.lots if item.signal_id == lot.signal_id), None)
+        if recorded is None or _session_data_id(market, day.session) != day.session_data_id:
+            raise ReconciliationError(f"{lot.symbol}: 旧候选持仓缺少可核对的 {day.session} 日结输入")
+        if previous is None:
+            if recorded.quantity != fill.quantity:
+                raise ReconciliationError(f"{lot.symbol}: 旧候选买入日股数与实际成交不符")
+            update = initialize_exit_targets(recorded, order, fill, snapshot, reference=reference)
+            if isinstance(update, PaperFallbackExitTargets) and update.reason in {
+                "insufficient_history", "missing_history", "invalid_history",
+                "corporate_action_not_known_at_entry", "entry_date_outside_calendar",
+            }:
+                raise ReconciliationError(
+                    f"{lot.symbol}: 旧候选买入时的目标输入无法核对 ({update.reason})"
+                )
+            previous = initialize_lot_exit_state(recorded, update, reference.day30_reduce)
+        else:
+            (adjusted,), _ = adjust_lots((previous,), snapshot, day.session, adjust_exit_targets=adjust)
+            previous = _carry_recovered_exit(adjusted, recorded)
+        previous, = close_exit_targets((previous,), snapshot, day.session, reference=reference)
+
+    assert previous is not None
+    (adjusted,), _ = adjust_lots((previous,), snapshot, session, adjust_exit_targets=adjust)
+    return _carry_recovered_exit(adjusted, lot)
+
+
+def _carry_recovered_exit(adjusted: PaperLot, recorded: PaperLot) -> PaperLot:
+    if adjusted.quantity != recorded.quantity:
+        raise ReconciliationError(f"{recorded.symbol}: 旧候选持仓股数变化无法核对退出状态")
+    return recorded.model_copy(update={
+        "exit_targets": adjusted.exit_targets,
+        "exit_target_fallback_reason": adjusted.exit_target_fallback_reason,
+        "exit_target_fallback": adjusted.exit_target_fallback,
+    })
 
 
 def _can_exit_original(
@@ -522,6 +601,7 @@ class PaperAccount:
                 )
 
             frozen_reference = last.strategy_reference if last else started.operator_reference
+            operator = frozen_reference if isinstance(frozen_reference, OperatorReference) else None
             target_matching, day30_reduce, opening_fill_basis = _paper_profile(
                 config,
                 frozen_reference,
@@ -575,6 +655,7 @@ class PaperAccount:
                 if isinstance(event, PaperCancellation) and event.session == on
             }
             try:
+                prior_lots = restore_unlisted_shares(prior_lots, days, market.snapshot, on)
                 account = settle(
                     opening_cash,
                     prior_lots,
@@ -585,20 +666,24 @@ class PaperAccount:
                     cancellations=cancellations,
                     excluded=exclusion is not None,
                     initialize_exit_targets=(
-                        initialize_exit_targets
-                        if isinstance(frozen_reference, OperatorReference)
-                        and frozen_reference.sell_rule is not None
+                        partial(initialize_exit_targets, reference=operator)
+                        if operator is not None and operator.sell_rule is not None
                         else None
                     ),
-                    adjust_exit_targets=adjust_exit_targets,
+                    adjust_exit_targets=partial(adjust_exit_targets, reference=operator),
                     day30_reduce=day30_reduce,
                     opening_fill_basis=opening_fill_basis,
                 )
+                if operator is not None and operator in FLAG_OPERATOR_CANDIDATES:
+                    account = replace(account, lots=tuple(
+                        _recover_candidate_exit(lot, days, market, on, operator) for lot in account.lots
+                    ))
             except ReconciliationError as error:
                 return alert("reconciliation_failed", (str(error),))
             if config.study_id == FLAG_REBOUND_STUDY:
                 account = replace(
-                    account, lots=close_exit_targets(account.lots, market.snapshot, on)
+                    account,
+                    lots=close_exit_targets(account.lots, market.snapshot, on, reference=operator),
                 )
 
             snapshot = account_snapshot(
@@ -892,8 +977,11 @@ class PaperAccount:
             ):
                 return alert("future_submission_input", ("公司行动或申报规则在截止时间尚不可知",))
             try:
+                prior_lots = restore_unlisted_shares(prior_lots, days, market.snapshot, on)
+                operator = frozen_reference if isinstance(frozen_reference, OperatorReference) else None
                 opening, actions = adjust_lots(
-                    prior_lots, market.snapshot, on, adjust_exit_targets=adjust_exit_targets
+                    prior_lots, market.snapshot, on,
+                    adjust_exit_targets=partial(adjust_exit_targets, reference=operator),
                 )
             except ReconciliationError as error:
                 return alert("pre_auction_reconciliation_failed", (str(error),))

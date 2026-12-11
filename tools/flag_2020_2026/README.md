@@ -4,7 +4,7 @@
 
 ## 原库开盘基准复现
 
-不重新扫描，直接使用输入目录中的 `scan.json`：
+直接使用输入目录中的 `scan.json`，开盘撮合沿用原版的 `daily_range`。
 
 ```sh
 PYTHONPATH=. python tools/flag_2020_2026/compare.py \
@@ -18,7 +18,7 @@ PYTHONPATH=. python tools/flag_2020_2026/compare.py \
 
 ## 正式预热比较
 
-必须用含 2019 行情的完整库重新扫描，不能复用旧 `scan.json`：
+使用含 2019 行情的完整库重新扫描。正式 H2 八组的开盘撮合统一使用 `open_known`。
 
 ```sh
 PYTHONPATH=. python tools/flag_2020_2026/compare.py \
@@ -41,6 +41,8 @@ PYTHONPATH=. python tools/flag_2020_2026/compare.py \
 ## 输出
 
 每个变体目录包含 `daily_nav.csv`、`trades.csv`、`fills.csv`、`positions_daily.csv`、`candidate_diagnostics.csv`、`summary.json` 等。顶层包含 `comparison_summary.csv`、`comparison_summary.json`、`report.md` 和 `ranking_diagnostics.json`。
+
+`comparison_summary.json` 记录全组和各变体的 `opening_fill_basis`。同次运行采用多种口径时，顶层写 `mixed`，各变体保留实际口径。
 
 `positions_daily.csv` 同时保存 `entry_price_raw`、`entry_price_adjusted` 和统一口径的 `entry_price`。弱势资金只对持有满 30 日、第一档尚未实际成交、当日估值有效的持仓计入，并只用 `available_on` 已到达的现金分红和送转调整买入价。排序报告分别列出多候选、五仓约束、资金约束、账户路径相同/分叉日，单候选但账户状态不同不会算成排序竞争。
 

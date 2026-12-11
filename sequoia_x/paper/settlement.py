@@ -16,7 +16,7 @@ from sequoia_x.planning.models import (
     AccountSnapshot,
     TargetExitProjection,
 )
-from sequoia_x.research.dataset import DailyBar, DatasetSnapshot, SecurityState
+from sequoia_x.research.dataset import CorporateAction, DailyBar, DatasetSnapshot, SecurityState
 from sequoia_x.research.entry_allocation import cash_amount
 from sequoia_x.research.entry_limit_execution import (
     BELOW_SESSION_LIMIT_DOWN,
@@ -43,11 +43,13 @@ from .models import (
     ExitTargetTier,
     PaperAction,
     PaperConfig,
+    PaperDay,
     PaperExitTargets,
     PaperFallbackExitTargets,
     PaperLot,
     PaperOrder,
     PaperOrderResult,
+    PaperShareRelease,
 )
 
 PAPER_SOURCE = "sequoia-x-paper"
@@ -70,6 +72,7 @@ _COVERED_EXECUTION = {
     "daily_volume_is_simulation_upper_bound",
     "not_tradable",
     "t_plus_one",
+    "shares_not_yet_listed",
     "insufficient_cash_at_limit_or_lot",
     "open_at_limit_up",
     "open_at_limit_down",
@@ -137,7 +140,7 @@ def account_snapshot(
             signal_date=lot.signal_date,
             acquired_on=lot.acquired_on,
             quantity=lot.quantity,
-            available_quantity=lot.quantity if lot.acquired_on < at.date() else 0,
+            available_quantity=lot.sellable_quantity(at.date()),
         )
         if project_exit_targets is not None and lot.exit_targets is not None:
             position = project_exit_targets(position, lot.exit_targets)
@@ -226,6 +229,95 @@ def _validated_fallback(
     return fallback
 
 
+def initialize_lot_exit_state(
+    lot: PaperLot, update: ExitTargetUpdate, day30_reduce: bool,
+) -> PaperLot:
+    targets = update if isinstance(update, PaperExitTargets) else None
+    fallback = update if isinstance(update, PaperFallbackExitTargets) else None
+    if targets is not None and day30_reduce:
+        targets = targets.model_copy(update={"day30_lower_filled": False})
+    if fallback is not None and day30_reduce:
+        fallback = fallback.model_copy(update={"day30_lower_filled": False})
+    return lot.model_copy(update={
+        "exit_targets": _validated_targets(lot, targets, lot.quantity),
+        "exit_target_fallback_reason": fallback.reason if fallback else (
+            update if isinstance(update, str) else None
+        ),
+        "exit_target_fallback": _validated_fallback(lot, fallback, lot.quantity),
+    })
+
+
+def _share_releases(
+    releases: tuple[PaperShareRelease, ...],
+    session: date,
+    before: int,
+    after: int,
+    action: CorporateAction | None,
+) -> tuple[PaperShareRelease, ...]:
+    pending = tuple(release for release in releases if release.listed_on > session)
+    if after == before:
+        return pending
+    if action is None or Decimal(str(action.share_multiplier)) * before != after:
+        raise ReconciliationError("持仓股数变动缺少可核对的公司行动")
+    if after > before:
+        if action.share_available_on is not None and action.share_available_on > session:
+            return (*pending, PaperShareRelease(
+                listed_on=action.share_available_on, quantity=after - before,
+            ))
+        return pending
+    adjusted = []
+    for release in pending:
+        quantity, fraction = divmod(release.quantity * after, before)
+        if fraction:
+            raise ReconciliationError("公司行动后的待上市股份含未核实零股")
+        if quantity:
+            adjusted.append(release.model_copy(update={"quantity": quantity}))
+    return tuple(adjusted)
+
+
+def restore_unlisted_shares(
+    lots: tuple[PaperLot, ...], days: tuple[PaperDay, ...], market: DatasetSnapshot, session: date,
+) -> tuple[PaperLot, ...]:
+    """从已入账的股数变动和同一行动 ID 补回旧批次仍未上市的股份。"""
+    actions_by_event = {
+        f"corporate_action:{action.action_id}": action
+        for action in market.actions if action.share_multiplier != 1
+    }
+    restored = []
+    for lot in lots:
+        if not lot.quantity or lot.unlisted_shares:
+            restored.append(lot)
+            continue
+        pending = ()
+        changes = []
+        for day in reversed(days):
+            if day.session <= lot.acquired_on:
+                break
+            previous = next((item for item in day.lots if item.signal_id == lot.signal_id), None)
+            if previous is not None and previous.unlisted_shares:
+                pending = previous.unlisted_shares
+                break
+            changes.extend((day.session, action) for action in day.actions if (
+                action.signal_id == lot.signal_id and action.quantity_before != action.quantity_after
+            ))
+        for on, change in reversed(changes):
+            matching = tuple(
+                action for event in change.events
+                if (action := actions_by_event.get(event)) is not None
+                and action.ex_date == on and action.available_on <= on and action.symbol == lot.symbol
+            )
+            if len(matching) != 1:
+                raise ReconciliationError(f"{lot.symbol}: 旧账本缺少可核对的公司行动 {on}")
+            pending = _share_releases(
+                pending, on, change.quantity_before, change.quantity_after, matching[0],
+            )
+        pending = tuple(release for release in pending if release.listed_on > session)
+        if sum(release.quantity for release in pending) > lot.quantity:
+            raise ReconciliationError(f"{lot.symbol}: 旧账本剩余持仓不足以覆盖待上市股份")
+        restored.append(lot.model_copy(update={"unlisted_shares": pending}) if pending else lot)
+    return tuple(restored)
+
+
 def adjust_lots(
     lots: tuple[PaperLot, ...],
     market: DatasetSnapshot,
@@ -236,6 +328,10 @@ def adjust_lots(
     """对已启用的档位传入调整前批次与公司行动结果，回调可返回 None 结束档位。"""
     updated = []
     actions = []
+    share_actions = {
+        action.symbol: action for action in market.actions
+        if action.ex_date == session and action.share_multiplier != 1
+    }
     for lot in lots:
         before = lot.quantity
         change = apply_corporate_actions(market, lot.symbol, session, before, lot.receivables)
@@ -288,6 +384,10 @@ def adjust_lots(
             lot.model_copy(
                 update={
                     "quantity": change.quantity,
+                    "unlisted_shares": _share_releases(
+                        lot.unlisted_shares, session, before, change.quantity,
+                        share_actions.get(lot.symbol),
+                    ),
                     "receivables": change.receivables,
                     "distributions": lot.distributions + distribution,
                     "costs": lot.costs + withholding,
@@ -468,7 +568,9 @@ def submission_gaps(
     return tuple(dict.fromkeys(gaps))
 
 
-def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperLot]) -> None:
+def _validate_sell_orders(
+    orders: tuple[PaperOrder, ...], lots: dict[str, PaperLot], session: date,
+) -> None:
     quantities: dict[str, int] = defaultdict(int)
     seen_tiers: set[tuple[str, ExitTargetTier]] = set()
     seen_reductions: set[str] = set()
@@ -518,9 +620,9 @@ def _validate_sell_orders(orders: tuple[PaperOrder, ...], lots: dict[str, PaperL
             raise ReconciliationError(f"{order.symbol}: 原期限卖单须先结束止盈档位")
         quantities[order.signal_id] += terms.planned_quantity
         if terms.planned_quantity and (
-            lot is None or quantities[order.signal_id] > lot.quantity
+            lot is None or quantities[order.signal_id] > lot.sellable_quantity(session)
         ):
-            raise ReconciliationError(f"{order.symbol}: 申报卖出数量超过该信号批次")
+            raise ReconciliationError(f"{order.symbol}: 申报卖出数量超过该信号批次可卖股数")
 
 
 def _matching_priority(order: PaperOrder, bars: dict[str, DailyBar]) -> tuple[int, str, int]:
@@ -732,12 +834,17 @@ def _mark(
             )
         elif mark.status == "unreliable":
             values.update(price=None, price_as_of=mark.as_of)
-        if execution is not None:
+        sellable = lot.sellable_quantity(session)
+        if not sellable and lot.acquired_on < session:
+            values.update(
+                unavailable_to_exit=lot.quantity, exit_preview_reason="shares_not_yet_listed",
+            )
+        elif execution is not None:
             preview = quote_open_fill(
                 bars.get(lot.symbol),
                 market.state_at(lot.symbol, session),
                 "sell",
-                lot.quantity,
+                sellable if lot.acquired_on < session else lot.quantity,
                 float(fee_cash),
                 execution,
                 acquired_on=lot.acquired_on,
@@ -778,7 +885,7 @@ def settle(
     lots = {lot.signal_id: lot for lot in opening}
     if not excluded:
         _validate_sell_orders(
-            tuple(order for order in orders if order.order_id not in cancellations), lots
+            tuple(order for order in orders if order.order_id not in cancellations), lots, session,
         )
     cash = previous_cash + sum((action.cash_delta for action in actions), ZERO)
     costs = sum((action.withholding_tax for action in actions), ZERO)
@@ -868,27 +975,8 @@ def settle(
                 market_value=cash_amount(Decimal(str(fill.market_price)) * fill.quantity),
             )
             if initialize_exit_targets is not None:
-                update = initialize_exit_targets(bought, order, fill, market)
-                fallback = update if isinstance(update, str) else None
-                targets = update if isinstance(update, PaperExitTargets) else None
-                fallback_targets = (
-                    update if isinstance(update, PaperFallbackExitTargets) else None
-                )
-                if targets is not None and day30_reduce:
-                    targets = targets.model_copy(update={"day30_lower_filled": False})
-                if fallback_targets is not None and day30_reduce:
-                    fallback_targets = fallback_targets.model_copy(
-                        update={"day30_lower_filled": False}
-                    )
-                    fallback = fallback_targets.reason
-                bought = bought.model_copy(
-                    update={
-                        "exit_targets": _validated_targets(bought, targets, bought.quantity),
-                        "exit_target_fallback_reason": fallback,
-                        "exit_target_fallback": _validated_fallback(
-                            bought, fallback_targets, bought.quantity
-                        ),
-                    }
+                bought = initialize_lot_exit_state(
+                    bought, initialize_exit_targets(bought, order, fill, market), day30_reduce,
                 )
             lots[signal_id] = bought
         else:

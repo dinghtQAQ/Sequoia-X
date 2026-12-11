@@ -2,12 +2,15 @@
 
 import importlib.util
 import inspect
+import json
 import sys
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools" / "flag_2020_2026"
@@ -109,3 +112,43 @@ def test_cold_driver_entry_defaults_to_daily_range() -> None:
 def test_h2_comparison_forces_open_known_and_day_strict_label() -> None:
     assert COMPARE.H2_OPENING_FILL_BASIS == "open_known"
     assert COMPARE.H2_COMPARISON_VERSION.endswith("+day_strict")
+
+
+@pytest.mark.parametrize(("selection", "expected", "count"), [
+    ("original", "daily_range", 1), ("h2", "open_known", 8), ("both", "mixed", 9),
+])
+def test_compare_passes_and_records_the_opening_basis_for_each_variant(
+    tmp_path, monkeypatch, selection, expected, count,
+):
+    (tmp_path / "market.sqlite").touch()
+    (tmp_path / "scan.json").touch()
+    output = tmp_path / "out"
+    names = [
+        variant["name"] for variant in COMPARE.VARIANTS
+        if selection == "both" or (variant["name"] == "open_baseline") == (selection == "original")
+    ]
+    monkeypatch.setattr(sys, "argv", [
+        "compare.py", "--data-dir", str(tmp_path), "--out-root", str(output), "--only", ",".join(names),
+    ])
+    opening_bases = {}
+
+    def run_variant(data_dir, variant_out, *, opening_fill_basis, return_context, **kwargs):
+        opening_bases[variant_out.name] = opening_fill_basis
+        summary = {"opening_fill_basis": opening_fill_basis}
+        return (summary, None, None, None) if return_context else summary
+
+    monkeypatch.setattr(COMPARE.replay, "run_variant", run_variant)
+    monkeypatch.setattr(COMPARE, "compare_flag_rankings", lambda *args: [])
+    monkeypatch.setattr(COMPARE, "summary_row", lambda variant, *args: {"name": variant["name"]})
+    monkeypatch.setattr(COMPARE, "acceptance", lambda *args: {})
+    monkeypatch.setattr(COMPARE, "write_report", lambda *args, **kwargs: None)
+
+    COMPARE.main()
+
+    assert len(names) == count
+    assert opening_bases == {
+        name: "daily_range" if name == "open_baseline" else "open_known" for name in names
+    }
+    manifest = json.loads((output / "comparison_summary.json").read_text())
+    assert manifest["opening_fill_basis"] == expected
+    assert {name: row["opening_fill_basis"] for name, row in manifest["variants"].items()} == opening_bases

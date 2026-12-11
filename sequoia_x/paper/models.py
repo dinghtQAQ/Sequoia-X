@@ -213,6 +213,11 @@ class PaperFallbackExitTargets(FrozenModel):
         return self
 
 
+class PaperShareRelease(FrozenModel):
+    listed_on: date
+    quantity: int = Field(gt=0)
+
+
 class PaperLot(FrozenModel):
     signal_id: str
     symbol: str
@@ -235,6 +240,7 @@ class PaperLot(FrozenModel):
     exit_targets: PaperExitTargets | None = None
     exit_target_fallback_reason: str | None = Field(default=None, min_length=1)
     exit_target_fallback: PaperFallbackExitTargets | None = None
+    unlisted_shares: tuple[PaperShareRelease, ...] = ()
 
     @model_serializer(mode="wrap")
     def archive_payload(self, serialize: SerializerFunctionWrapHandler) -> dict:
@@ -245,10 +251,16 @@ class PaperLot(FrozenModel):
             payload.pop("exit_target_fallback_reason", None)
         if self.exit_target_fallback is None:
             payload.pop("exit_target_fallback", None)
+        if not self.unlisted_shares:
+            payload.pop("unlisted_shares", None)
         return payload
 
     @model_validator(mode="after")
     def target_quantity_matches_position(self) -> "PaperLot":
+        if sum(release.quantity for release in self.unlisted_shares) > self.quantity or any(
+            release.listed_on <= self.acquired_on for release in self.unlisted_shares
+        ):
+            raise ValueError("待上市股份与持仓批次不一致")
         if (
             self.exit_targets is not None
             and (
@@ -260,11 +272,18 @@ class PaperLot(FrozenModel):
         if self.exit_target_fallback is not None:
             if (
                 self.exit_targets is not None
-                or self.exit_target_fallback_reason != self.exit_target_fallback.reason
+                or self.exit_target_fallback_reason not in (None, self.exit_target_fallback.reason)
                 or self.exit_target_fallback.reduction_remaining > self.quantity
             ):
                 raise ValueError("无目标价退出状态与持仓或回退原因不一致")
         return self
+
+    def sellable_quantity(self, session: date) -> int:
+        if session <= self.acquired_on:
+            return 0
+        return self.quantity - sum(
+            release.quantity for release in self.unlisted_shares if release.listed_on > session
+        )
 
     @property
     def position_id(self) -> str:

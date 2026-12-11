@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from sequoia_x.paper.flag_exits import adjust_exit_targets, close_exit_targets, initialize_exit_targets
 from sequoia_x.paper.journal import PaperJournal
 from sequoia_x.paper.models import (
     ExitTargetTier,
@@ -26,6 +27,7 @@ from sequoia_x.paper.settlement import (
     uncovered_reason,
 )
 from sequoia_x.planning.models import ConditionalOrder
+from sequoia_x.planning.operator_selection import FLAG_REBOUND_CLOSE_CANDIDATE
 from sequoia_x.research.dataset import CorporateAction
 from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule, quote_open_fill
 from tests.test_planning import ON, ZONE, market_for
@@ -170,6 +172,83 @@ def buy_order(market, *, quantity=400, cash_budget=10000):
             invalidation=(),
         ),
     )
+
+
+@pytest.mark.parametrize("has_resistance", [True, False])
+def test_candidate_fill_freezes_exit_state_and_makes_the_day30_decision(has_resistance):
+    market = opening_market(high=16.02, volume=100_000)
+    if has_resistance:
+        market = market.model_copy(update={"bars": (
+            market.bars[0],
+            *(bar.model_copy(update={"high": 17.0}) for bar in market.bars[1:-1]),
+            market.bars[-1],
+        )})
+    candidate = FLAG_REBOUND_CLOSE_CANDIDATE
+    order = buy_order(market).model_copy(update={"strategy_version": candidate.strategy_version})
+    bought = settle(
+        Decimal(100000), (), (order,), market, ON, EXECUTION,
+        cancellations=set(), excluded=False, initialize_exit_targets=initialize_exit_targets,
+        day30_reduce=candidate.day30_reduce, opening_fill_basis=candidate.opening_fill_basis,
+    )
+    lot, = bought.lots
+    assert lot.quantity == 400
+    state = lot.exit_targets if has_resistance else lot.exit_target_fallback
+    assert state is not None and state.day30_lower_filled is False
+    assert (lot.exit_target_fallback_reason == "no_resistance_above_entry") is not has_resistance
+
+    day30 = ON + timedelta(days=29)
+    market = market.model_copy(update={
+        "calendar": (*market.calendar, *(ON + timedelta(days=i) for i in range(2, 31))),
+        "manifest": market.manifest.model_copy(update={"end": day30, "as_of": day30}),
+        "states": (*market.states, market.states[-1].model_copy(update={
+            "effective_date": day30, "available_on": day30,
+        })),
+    })
+    underwater = lot.model_copy(update={"price": 15.0, "price_as_of": day30})
+    decided, = close_exit_targets((underwater,), market, day30)
+    state = decided.exit_targets if has_resistance else decided.exit_target_fallback
+    assert state is not None and state.day30_decided_on == day30
+    assert state.reduction_remaining == 200
+
+
+@pytest.mark.parametrize(("volume", "filled"), [(100_000, 400), (30_000, 300), (0, 0)])
+def test_split_listing_caps_both_tiers_and_carries_unsold_and_unlisted_shares(volume, filled):
+    listing = ON + timedelta(days=1)
+    action = CorporateAction(
+        symbol=SYMBOL, ex_date=ON, available_on=ON, share_multiplier=2, share_available_on=listing,
+    )
+    market = opening_market(volume=volume).model_copy(update={"actions": (action,)})
+    lot = position().model_copy(update={"strategy_version": "flag-rebound-close-v2"})
+    opening, _ = adjust_lots((lot,), market, ON, adjust_exit_targets=adjust_exit_targets)
+    start = datetime.combine(ON, time(9), ZONE)
+    snapshot = account_snapshot(paper_config(), start, opening, (), Decimal(10000), Decimal(16400))
+    assert snapshot.positions[0].quantity == 800
+    assert snapshot.positions[0].available_quantity == 400
+
+    oversell = tuple(sell_order(opening[0], market, tier) for tier in ("lower", "upper"))
+    with pytest.raises(ReconciliationError, match="申报卖出数量超过"):
+        settle(
+            Decimal(10000), (lot,), oversell, market, ON, EXECUTION,
+            cancellations=set(), excluded=False, adjust_exit_targets=adjust_exit_targets,
+        )
+    orders = tuple(sell_order(opening[0], market, tier, quantity=200) for tier in ("lower", "upper"))
+    settled = settle(
+        Decimal(10000), (lot,), orders, market, ON, EXECUTION,
+        cancellations=set(), excluded=False, adjust_exit_targets=adjust_exit_targets,
+    )
+    assert sum(result.fill.submitted_quantity for result in settled.orders if result.fill) == 400
+    assert sum(result.fill.quantity for result in settled.orders if result.fill) == filled
+    remaining, = settled.lots
+    assert remaining.quantity == 800 - filled
+    assert remaining.unavailable_to_exit >= 400
+    restored = PaperLot.model_validate_json(remaining.model_dump_json())
+    snapshot = account_snapshot(paper_config(), start, (restored,), (), settled.cash, settled.nav)
+    assert snapshot.positions[0].available_quantity == 400 - filled
+    listed, _ = adjust_lots((restored,), market, listing, adjust_exit_targets=adjust_exit_targets)
+    snapshot = account_snapshot(
+        paper_config(), datetime.combine(listing, time(9), ZONE), listed, (), settled.cash, settled.nav,
+    )
+    assert snapshot.positions[0].available_quantity == 800 - filled
 
 
 def test_paper_open_known_routes_candidate_buy_through_new_matching():

@@ -14,7 +14,11 @@ from sequoia_x.planning.exit_targets import (
     day30_reduction_quantity,
 )
 from sequoia_x.planning.models import AccountPosition, TargetExitProjection, TargetExitTier
-from sequoia_x.planning.operator_selection import FLAG_OPERATOR_REFERENCES, ResistanceSellRule
+from sequoia_x.planning.operator_selection import (
+    OperatorReference,
+    ResistanceSellRule,
+    operator_reference_for_version,
+)
 from sequoia_x.research.dataset import DatasetSnapshot
 from sequoia_x.research.exit_targets import adjusted_entry_price
 from sequoia_x.research.replay import ActionAdjustment, FillAttempt
@@ -29,11 +33,13 @@ from .models import (
 from .settlement import ExitTargetUpdate
 
 
-def _sell_rule(version: str) -> ResistanceSellRule | None:
-    return next(
-        (ref.sell_rule for ref in FLAG_OPERATOR_REFERENCES if ref.strategy_version == version),
-        None,
-    )
+def _sell_rule(version: str, reference: OperatorReference | None) -> ResistanceSellRule | None:
+    if reference is not None and reference.strategy_version == version:
+        return reference.sell_rule
+    try:
+        return operator_reference_for_version(version).sell_rule
+    except ValueError:
+        return None
 
 
 def _paper_targets(target: FlagExitTarget) -> PaperExitTargets | str:
@@ -57,9 +63,10 @@ def _paper_targets(target: FlagExitTarget) -> PaperExitTargets | str:
 
 
 def initialize_exit_targets(
-    lot: PaperLot, order: PaperOrder, fill: FillAttempt, market: DatasetSnapshot
+    lot: PaperLot, order: PaperOrder, fill: FillAttempt, market: DatasetSnapshot,
+    *, reference: OperatorReference | None = None,
 ) -> ExitTargetUpdate:
-    if _sell_rule(order.strategy_version) is None:
+    if _sell_rule(order.strategy_version, reference) is None:
         return None
     assert fill.price is not None and order.terms.rules is not None
     target = compute_flag_exit_target(
@@ -71,21 +78,22 @@ def initialize_exit_targets(
         lot_size=order.terms.rules.lot_size,
     )
     if target.reason:
-        reference = Decimal(str(fill.price))
+        entry_price = Decimal(str(fill.price))
         return PaperFallbackExitTargets(
             reason=target.reason,
-            raw_reference_price=reference,
-            reference_price=reference,
+            raw_reference_price=entry_price,
+            reference_price=entry_price,
         )
     return _paper_targets(target)
 
 
 def adjust_exit_targets(
-    lot: PaperLot, change: ActionAdjustment, market: DatasetSnapshot, session: date
+    lot: PaperLot, change: ActionAdjustment, market: DatasetSnapshot, session: date,
+    *, reference: OperatorReference | None = None,
 ) -> ExitTargetUpdate:
     targets = lot.exit_targets
     fallback = lot.exit_target_fallback
-    sell_rule = _sell_rule(lot.strategy_version)
+    sell_rule = _sell_rule(lot.strategy_version, reference)
     assert sell_rule is not None
     acquired = bisect_left(market.calendar, lot.acquired_on)
     if bisect_left(market.calendar, session) - acquired >= sell_rule.backstop_sessions:
@@ -155,12 +163,13 @@ def adjust_exit_targets(
 
 
 def close_exit_targets(
-    lots: tuple[PaperLot, ...], market: DatasetSnapshot, session: date
+    lots: tuple[PaperLot, ...], market: DatasetSnapshot, session: date,
+    *, reference: OperatorReference | None = None,
 ) -> tuple[PaperLot, ...]:
     closing = bisect_right(market.calendar, session)
     updated = []
     for lot in lots:
-        sell_rule = _sell_rule(lot.strategy_version)
+        sell_rule = _sell_rule(lot.strategy_version, reference)
         if sell_rule is not None:
             acquired = bisect_left(market.calendar, lot.acquired_on)
             held = closing - acquired
