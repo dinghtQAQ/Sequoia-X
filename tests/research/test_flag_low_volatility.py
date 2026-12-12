@@ -136,3 +136,53 @@ def test_research_opt_in_ranks_same_confirmation_day_and_consumes_actual_slot(pr
         run_entry_portfolio(
             sample, old_protocol, execution, low_vol_policy(), entry_rule=rule, signals=signals
         )
+
+
+@pytest.mark.parametrize(
+    ("state_available_on", "expected_winner"),
+    [
+        (date(2024, 1, 9), "BBB"),
+        (date(2024, 1, 21), "BBB"),
+        (date(2024, 1, 22), "AAA"),
+        (None, "AAA"),
+    ],
+)
+def test_known_suspension_disqualifies_the_score_and_changes_the_research_slot(
+    protocol_data, state_available_on, expected_winner
+):
+    sample = _sample(
+        sessions=25,
+        symbols=("AAA", "BBB"),
+        changes={
+            (8, "BBB"): {"high": 10.5, "close": 10.5},
+            (22, "AAA"): {"high": 10.4, "close": 10.4},
+            (22, "BBB"): {"high": 10.4, "close": 10.4},
+        },
+        state_changes={
+            (8, "AAA"): {"suspended": True, "available_on": state_available_on}
+        } if state_available_on is not None else {},
+        omit_states={(8, "AAA")} if state_available_on is None else set(),
+    )
+    rule = EntryRule(kind="rebound_close", wait_sessions=3, rebound_bps=200)
+    signals = (
+        Signal(symbol="AAA", signal_date=sample.calendar[20], strategy="flag"),
+        Signal(symbol="BBB", signal_date=sample.calendar[21], strategy="flag"),
+    )
+    policy = low_vol_policy()
+    execution = _execution()
+    frozen = _frozen(
+        protocol_data, sample, execution, policy, entry_order_time=rule.entry_order_time
+    )
+    result = run_entry_portfolio(
+        sample, frozen, execution, policy, entry_rule=rule, signals=signals
+    )
+    winner, skipped = [order for order in result.orders if order.side == "buy"]
+    assert (winner.symbol, winner.created_on) == (expected_winner, sample.calendar[22])
+    assert winner.filled_quantity > 0
+    assert skipped.reason == "daily_entry_slots"
+
+    scored = policy.bind(sample, signals)
+    assert scored.score(signals[0].signal_id) == (None if expected_winner == "BBB" else 0.0)
+    assert scored.score(signals[1].signal_id) == pytest.approx(
+        stdev([10.5 / 10 - 1, 10 / 10.5 - 1] + [0.0] * 18)
+    )
