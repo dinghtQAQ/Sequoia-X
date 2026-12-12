@@ -19,6 +19,7 @@ from sequoia_x.research.entry_allocation import (
     reserve_close_entries,
 )
 from sequoia_x.research.flag import replay_flag_signals
+from sequoia_x.research.flag_low_volatility import FlagLowVol20dPolicy
 from sequoia_x.research.registry import ResearchRegistry
 from sequoia_x.research.replay import (
     ExecutionPolicy,
@@ -45,7 +46,14 @@ from .models import (
     PlanRequest,
     TargetTier,
 )
-from .operator_selection import FLAG_REBOUND, OperatorReference, operator_transition_allowed
+from .operator_selection import (
+    FLAG_OPERATOR_REFERENCES,
+    FLAG_REBOUND,
+    FLAG_REBOUND_CLOSE_V2,
+    OperatorReference,
+    operator_transition_allowed,
+    retained_operator_reference,
+)
 from .rebound import OBSERVATION_REASONS, REBOUND_TRIGGER, observe_rebounds
 from .revisions import frozen_order_conflicts, signal_input_id
 
@@ -56,6 +64,8 @@ TARGET_EXIT_RULE = "实际入场次日起按下档、上档依次尝试开盘卖
 EXIT_PLANNER_VERSION = "flag-two-tier-exit-v1"
 OPERATOR_EXIT_VERSIONS = frozenset({FLAG_REBOUND.strategy_version})
 PRE_TARGET_OPERATOR_PLANNER = "5e8325b1576af301d00492aef739e4619eaf20ef54fa633d8d1831f91d7a4503"
+# planner_fingerprint() on master 77758efd8e480bc4725569304f4efdb248fc33dd.
+PRE_LOW_VOL20_PLANNER = "dfd65fbd78966c1c99808b2a69aebb276906f81b07e9671838e5f084b3b0306e"
 INVALIDATION = (
     "核实申报日证券状态、原始涨跌停价格、数量单位及费用，否则不申报",
     "只在指定交易日开盘申报；买单未成交或部分成交余量当日失效，不自动延期",
@@ -103,7 +113,12 @@ def planner_fingerprint() -> str:
         "revisions.py",
         "exit_targets.py",
     )
-    research = ("entry_allocation.py", "entry_rules.py", "entry_limit_execution.py")
+    research = (
+        "entry_allocation.py",
+        "entry_rules.py",
+        "entry_limit_execution.py",
+        "flag_low_volatility.py",
+    )
     paths = [root / name for name in names] + [root.parent / "research" / n for n in research]
     if (root / "limited_submission.py").exists():
         paths.append(root / "limited_submission.py")
@@ -122,6 +137,27 @@ def is_pre_target_operator_plan(plan: DailyPlan) -> bool:
         and plan.operator_reference == FLAG_REBOUND
         and plan.target_exit_strategy_version is None
     )
+
+
+def archived_operator_reference(plan: DailyPlan) -> OperatorReference | None:
+    """核对已知旧实现当时能冻结的策略，供次晨继续原批次。"""
+    if is_pre_target_operator_plan(plan):
+        return FLAG_REBOUND
+    if plan.planner_fingerprint == PRE_LOW_VOL20_PLANNER:
+        on = plan.request.signal_date
+        if on >= FLAG_REBOUND.effective_from:
+            expected = (
+                FLAG_REBOUND_CLOSE_V2
+                if on >= FLAG_REBOUND_CLOSE_V2.effective_from
+                else FLAG_REBOUND
+            )
+            if plan.operator_reference == expected:
+                return expected
+    return None
+
+
+def is_compatible_operator_planner(plan: DailyPlan, fingerprint: str) -> bool:
+    return plan.planner_fingerprint == fingerprint or archived_operator_reference(plan) is not None
 
 
 def _split_snapshot(snapshot: DatasetSnapshot) -> dict[str, DatasetSnapshot]:
@@ -323,8 +359,12 @@ def _capital_reasons(
     if account is None or active is None:
         return ()
     versions = {active.strategy_version}
-    if isinstance(active, OperatorReference) and operator_transition_allowed(FLAG_REBOUND, active):
-        versions.add(FLAG_REBOUND.strategy_version)
+    if isinstance(active, OperatorReference):
+        versions.update(
+            previous.strategy_version
+            for previous in FLAG_OPERATOR_REFERENCES
+            if operator_transition_allowed(previous, active)
+        )
     if any(position.strategy_version not in versions for position in account.positions) or any(
         order.strategy_version not in versions and order.status == "pending" and order.valid_on > on
         for order in account.orders
@@ -732,14 +772,8 @@ def generate_plan(
     next_session = _next_market_session(market, on)
     clock_reasons = _market_time_reasons(request, market)
     pre_open = _pre_open_cutoff(request, next_session)
-    legacy_operator_close = bool(
-        isinstance(active, OperatorReference)
-        and pre_open
-        and closing_plan
-        and is_pre_target_operator_plan(closing_plan)
-    )
-    if legacy_operator_close:
-        active = FLAG_REBOUND
+    if isinstance(active, OperatorReference) and pre_open and closing_plan:
+        active = archived_operator_reference(closing_plan) or active
     approved = active if isinstance(active, ApprovedStrategy) else None
     operator = active if isinstance(active, OperatorReference) else None
     target_exit_enabled = False
@@ -789,7 +823,7 @@ def generate_plan(
             closing_plan
             and closing_plan.operator_reference == operator
             and closing_plan.target_exit_strategy_version == frozen_target_exit_version
-            and (closing_plan.planner_fingerprint == fingerprint or legacy_operator_close)
+            and is_compatible_operator_planner(closing_plan, fingerprint)
             and closing_plan.request.study_id == request.study_id
             and closing_plan.request.signal_date == on
             and closing_plan.request.observation_start == request.observation_start
@@ -817,10 +851,7 @@ def generate_plan(
     elif (
         operator
         and previous_signal_plan
-        and (
-            previous_signal_plan.planner_fingerprint == fingerprint
-            or is_pre_target_operator_plan(previous_signal_plan)
-        )
+        and is_compatible_operator_planner(previous_signal_plan, fingerprint)
         and previous_signal_plan.operator_reference
         and (
             previous_signal_plan.operator_reference == operator
@@ -845,11 +876,12 @@ def generate_plan(
     version = active.strategy_version if active else None
     trading = active.trading if active else None
     selection = active.selection if active else None
-    ordering = (
-        f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
-        if selection
-        else "无通过策略，不提供收益排序"
-    )
+    if isinstance(selection, FlagLowVol20dPolicy):
+        ordering = "已冻结 FLAG 近20交易日低波动优先，缺分排末尾"
+    elif selection:
+        ordering = f"已冻结中性顺序：{selection.selection}（seed={selection.seed}），未验证收益排序"
+    else:
+        ordering = "无通过策略，不提供收益排序"
     parts = _split_snapshot(market.snapshot) if market else {}
     bars: dict[str, DailyBar] = {}
     observations: dict[str, Observation] = {}
@@ -926,7 +958,10 @@ def generate_plan(
         signals = [
             observation.signal for observation in observations.values() if observation.signal
         ]
-    if selection:
+    if isinstance(selection, FlagLowVol20dPolicy) and signals:
+        assert market is not None
+        selection = selection.bind(market.snapshot, signals)
+    if selection and signals:
         signals = selection.ordered_signals(signals, on)
     candidates: list[tuple[str, Signal | None]] = [(signal.symbol, signal) for signal in signals]
     candidates.extend(
@@ -1042,9 +1077,11 @@ def generate_plan(
         original_operator_position = (
             target_exit_enabled and position.strategy_version in OPERATOR_EXIT_VERSIONS
         )
-        selected_exit = (
-            operator if position.strategy_version == version or original_operator_position else None
-        )
+        selected_exit = operator
+        if operator and position.strategy_version != version:
+            selected_exit = retained_operator_reference(operator, position.strategy_version)
+            if selected_exit is None and original_operator_position:
+                selected_exit = operator
         if approved and position.strategy_version == version:
             exit_contract = ApprovedExit(
                 approved.frozen,
@@ -1067,7 +1104,13 @@ def generate_plan(
         reasons = (*data_reasons, *approval_reasons, *contract_reasons)
         target_orders = []
         target_reasons: tuple[str, ...] = ()
-        if target_exit_enabled and position.strategy_version == version and not due:
+        if (
+            target_exit_enabled
+            and selected_exit
+            and (position.strategy_version == version or selected_exit.sell_rule is not None)
+            and position.strategy_version == selected_exit.strategy_version
+            and not due
+        ):
             prior_position = closing_positions.get(position.position_id) if pre_open else position
             tiers, target_reasons = _frozen_target_tiers(
                 position, prior_position, market if pre_open else None, next_session

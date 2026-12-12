@@ -13,6 +13,7 @@ from .entry_limit_execution import (
     prepare_limited_buy,
 )
 from .entry_rules import EntryRule, EntryRuleObservation, EntryRuleObserver
+from .flag_low_volatility import FlagLowVol20dPolicy
 from .portfolio import (
     BenchmarkDay,
     PortfolioOrder,
@@ -71,6 +72,8 @@ def run_entry_portfolio(
         raise ValueError("外部信号日期必须属于重放窗口的全市场交易日历")
     if len({signal.signal_id for signal in signals}) != len(signals):
         raise ValueError("同一 signal_id 不可重复提交")
+    if isinstance(selection_policy, FlagLowVol20dPolicy):
+        selection_policy = selection_policy.bind(snapshot, signals)
     reference = _benchmark_series(calendar, benchmark, protocol.trading.initial_capital)
     account = (
         _LimitedEntryRuleAccount

@@ -38,10 +38,17 @@ MA 和 flag 分别通过不能组合为共享资金策略。账户中存在其�
 ## 用户选用的 FLAG 收盘反弹
 
 `flag-rebound` 从 2026-12-01 起观察新信号。自 2026-12-07 收盘起，新买入使用
-`flag-rebound-close-v2`，默认按高点分位分档卖出。已有的 `flag-rebound-close-v1`
-持仓按原 60 日规则退出。计划保存 `operator_selected`、选用日期、内容指纹、
+`flag-rebound-close-v2`，默认按高点分位分档卖出。自 2026-12-14 起首次可核实的交易日
+收盘，新买入改用 `flag-rebound-close-v3`。它在同一天确认反弹的候选中优先分配名额给
+近 20 个交易日波动较低的股票，沿用 v2 的入场、成交、仓位和卖出规则。盘前申报使用
+收盘时冻结的候选顺序。切换前的计划及持仓继续按各自原版本处理，v1 持仓沿用原 60 日
+退出，v2 持仓沿用原双档卖价。计划保存 `operator_selected`、选用日期、内容指纹、
 执行参数和工单来源。启动时可省略 `--report`、`--report-sha256` 和 `--registry`。
 FLAG 使用独立账户和计划存档。 [#18](https://github.com/dinghtQAQ/Sequoia-X/issues/18) [#19](https://github.com/dinghtQAQ/Sequoia-X/issues/19)
+
+分数用截至原始信号日（含当天）的连续 21 个市场交易日原始收盘价。按信号日已知的
+除权除息计算 `(收盘价 × 送转倍数 + 每股现金) / 前收 − 1`，取 20 个日收益的样本
+标准差。缺价、停牌或历史不足时排末尾，同分和缺分均按股票代码、信号 ID 排序。
 
 ```sh
 python main.py --study-id flag-rebound --date 2026-12-01 \
