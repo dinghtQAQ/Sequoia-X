@@ -13,9 +13,11 @@ from sequoia_x.planning.approval import ApprovedStrategy, resolve_exit, resolve_
 from sequoia_x.planning.daily import (
     MARKET_ZONE,
     OPENING_AUCTION_START,
+    PRE_LOW_VOL20_PLANNER,
     PRE_TARGET_OPERATOR_PLANNER,
+    archived_operator_reference,
     generate_plan,
-    is_pre_target_operator_plan,
+    is_compatible_operator_planner,
     planner_fingerprint,
 )
 from sequoia_x.planning.models import DailyPlan, MarketSnapshot, PlanRequest
@@ -24,6 +26,7 @@ from sequoia_x.planning.operator_selection import (
     FLAG_REBOUND_STUDY,
     OperatorReference,
     operator_transition_allowed,
+    retained_operator_reference,
     select_operator_reference,
 )
 from sequoia_x.planning.revisions import frozen_order_conflicts, signal_input_id
@@ -332,13 +335,14 @@ def _order_batch(
                 )
             elif item.strategy_version != expected_version:
                 lot = positions.get(item.signal_id)
+                retained = retained_operator_reference(reference, item.strategy_version)
                 if (
-                    operator_transition_allowed(FLAG_REBOUND, reference)
+                    retained
                     and lot
                     and lot.symbol == item.symbol
                     and lot.signal_date == item.signal_date
-                    and lot.strategy_version == FLAG_REBOUND.strategy_version
-                    and terms.target_tier is None
+                    and lot.strategy_version == retained.strategy_version
+                    and (terms.target_tier is None or retained.sell_rule is not None)
                 ):
                     expected_version = lot.strategy_version
         if (
@@ -803,8 +807,9 @@ class PaperAccount:
                 revision_reason="纸面申报前核对",
                 observation_start=config.first_session if using_operator else None,
             )
-            if is_pre_target_operator_plan(close_plan.plan) and frozen_reference == FLAG_REBOUND:
-                active, reasons = FLAG_REBOUND, ()
+            archived = archived_operator_reference(close_plan.plan)
+            if archived is not None and archived == frozen_reference:
+                active, reasons = archived, ()
             else:
                 active, reasons = resolve_plan_strategy(registry, request, report)
             if active is None:
@@ -821,15 +826,16 @@ class PaperAccount:
                 return alert("baseline_mismatch", ("申报策略与收盘冻结策略不一致",))
             if last.exit_only and not exit_only:
                 return alert("changed_plan_approval", ("通过报告与收盘冻结计划不一致",))
-            if close_plan.plan.planner_fingerprint != planner_fingerprint() and not (
+            fingerprint = planner_fingerprint()
+            if close_plan.plan.planner_fingerprint != fingerprint and not (
                 (
                     isinstance(frozen_reference, PaperBaseline)
                     and close_plan.plan.planner_fingerprint
-                    in (_PRE_REBOUND_PLANNER, PRE_TARGET_OPERATOR_PLANNER)
+                    in (_PRE_REBOUND_PLANNER, PRE_TARGET_OPERATOR_PLANNER, PRE_LOW_VOL20_PLANNER)
                 )
                 or (
-                    frozen_reference == FLAG_REBOUND
-                    and is_pre_target_operator_plan(close_plan.plan)
+                    isinstance(frozen_reference, OperatorReference)
+                    and is_compatible_operator_planner(close_plan.plan, fingerprint)
                 )
             ):
                 return alert("planner_implementation_changed", ("收盘后计划实现指纹已变化",))

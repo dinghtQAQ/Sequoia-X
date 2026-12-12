@@ -11,6 +11,19 @@
 
 高低价比不约束低点先于高点，也不是突破条件。这里不补充突破、回踩、排序或其他选股规则。
 
+## 收盘反弹回放可选低波动排序
+
+显式构造 `sequoia_x.research.flag_low_volatility.FlagLowVol20dPolicy(daily_entry_slots=5,
+selection="symbol_order", seed=20261114, rule="low_vol_20d_asc")`，把新政策的
+`selection_policy:<policy_id>` 写进新协议的 `trading.capacity` 后冻结。将政策传给
+`sequoia_x.research.entry_portfolio.run_entry_portfolio(..., selection_policy=policy,
+entry_rule=rule, signals=signals)` 即可使用。已有冻结协议继续使用各自登记的排序。
+
+也可调用 `policy.bind(snapshot, signals)`，再用返回对象的 `score(signal_id)` 和
+`ordered_signals(confirmed_signals, confirmation_date)` 核对原实验的分数和同日候选顺序。
+快照需包含信号日及之前的原始行情、市场交易日历和当时已知的公司行动。
+[日常计划的评分口径](daily-plan.md#用户选用的-flag-收盘反弹)
+
 ## 观察、重复与订单
 
 `replay_flag_signals(snapshot, through=..., window=...)` 返回每日每股观察、形态特征和公共 `Signal`。同一证券连续符合形态的日期共享一个 `episode_id`，首次日期和持续日期分别标注。每个符合日常选股定义的日期仍保留信号，账户依冻结协议的 `repeat_signal_policy` 处理持仓重复；重放层不暗中改变日常选股定义。允许独立 lot 的协议也不能把同一 episode 的多个日期当成独立统计机会。

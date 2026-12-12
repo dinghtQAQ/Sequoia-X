@@ -11,6 +11,7 @@ from sequoia_x.planning.operator_selection import (
     FLAG_REBOUND,
     FLAG_REBOUND_CLOSE_V1,
     FLAG_REBOUND_CLOSE_V2,
+    FLAG_REBOUND_CLOSE_V3,
     FLAG_REBOUND_ENTRY_OBSERVATION_START,
     FLAG_REBOUND_RESISTANCE,
     FLAG_REBOUND_SELL_SELECTION_DATE,
@@ -130,7 +131,12 @@ def test_selection_uses_the_decision_close_not_the_observation_start():
     assert select_operator_reference(date(2026, 12, 6)) == FLAG_REBOUND_CLOSE_V1
     assert select_operator_reference(date(2026, 12, 7)) == FLAG_REBOUND_CLOSE_V2
     assert select_operator_reference(date(2026, 12, 8)) == FLAG_REBOUND_CLOSE_V2
-    assert FLAG_OPERATOR_REFERENCES == (FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2)
+    assert select_operator_reference(date(2026, 12, 13)) == FLAG_REBOUND_CLOSE_V2
+    assert select_operator_reference(date(2026, 12, 14)) == FLAG_REBOUND_CLOSE_V3
+    assert select_operator_reference(date(2026, 12, 15)) == FLAG_REBOUND_CLOSE_V3
+    assert FLAG_OPERATOR_REFERENCES == (
+        FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2, FLAG_REBOUND_CLOSE_V3
+    )
     assert FLAG_REBOUND_RESISTANCE == FLAG_REBOUND_CLOSE_V2
 
 
@@ -152,6 +158,9 @@ def test_frozen_plan_reference_wins_over_later_selection():
     assert resolve_operator_reference(None, date(2026, 12, 6)) == FLAG_REBOUND_CLOSE_V1
     assert resolve_operator_reference(None, date(2026, 12, 7)) == FLAG_REBOUND_CLOSE_V2
     assert resolve_operator_reference(None, date(2026, 11, 30)) is None
+    assert resolve_operator_reference(FLAG_REBOUND_CLOSE_V2, date(2026, 12, 14)) == (
+        FLAG_REBOUND_CLOSE_V2
+    )
 
 
 def test_migration_only_identifies_the_known_old_reference():
@@ -161,10 +170,34 @@ def test_migration_only_identifies_the_known_old_reference():
     assert migration.to_reference == FLAG_REBOUND_CLOSE_V2
     assert migration.effective_from == FLAG_REBOUND_SELL_SELECTION_DATE
     assert migration.applies_to == "new_buys_only"
-    assert operator_migration(FLAG_REBOUND_CLOSE_V2) is None
+    v2_migration = operator_migration(FLAG_REBOUND_CLOSE_V2)
+    assert v2_migration is not None
+    assert v2_migration.from_reference == FLAG_REBOUND_CLOSE_V2
+    assert v2_migration.to_reference == FLAG_REBOUND_CLOSE_V3
+    assert v2_migration.effective_from == date(2026, 12, 14)
+    assert operator_migration(FLAG_REBOUND_CLOSE_V3) is None
 
     loaded_old = OperatorReference.model_validate_json(OLD_REFERENCE_JSON)
     assert operator_migration(loaded_old) == migration
+
+
+def test_low_volatility_changes_only_new_selection_and_capacity_identity():
+    old = FLAG_REBOUND_CLOSE_V2
+    new = FLAG_REBOUND_CLOSE_V3
+    assert old.strategy_fingerprint == (
+        "sha256:99b196b4ed1dc444041fe8757b968e0fdd8d0058184cc826a147952e66c7ee2f"
+    )
+    assert new.entry_rule == old.entry_rule
+    assert new.execution == old.execution
+    assert new.sell_rule == old.sell_rule
+    assert new.trading.model_dump(exclude={"capacity"}) == old.trading.model_dump(
+        exclude={"capacity"}
+    )
+    assert new.selection.daily_entry_slots == old.selection.daily_entry_slots
+    assert new.trading.capacity == f"selection_policy:{new.selection.policy_id}"
+    assert new.selection.policy_id != old.selection.policy_id
+    assert new.selection.model_dump()["rule"] == "low_vol_20d_asc"
+    assert OperatorReference.model_validate_json(new.model_dump_json()) == new
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ from sequoia_x.paper import PaperAccount, PaperConfig
 from sequoia_x.paper.models import PaperAlert, PaperDay, PaperSubmission
 from sequoia_x.planning.daily import generate_plan
 from sequoia_x.planning.models import MarketSnapshot, PlanRequest
+from sequoia_x.planning.operator_selection import FLAG_LOW_VOL20_EFFECTIVE_FROM
 from sequoia_x.planning.reporting import render_plan
 from sequoia_x.planning.store import PlanStore
 from sequoia_x.research.dataset import (
@@ -126,6 +127,30 @@ def test_flag_waits_without_reserving_cash_or_creating_an_order(tmp_path):
     assert candidate.entry_observation.status == "waiting"
     assert candidate.order is None
     assert not registry.decisions(STUDY)
+
+
+def test_low_volatility_first_applies_to_a_verified_close_after_a_holiday():
+    holiday = FLAG_LOW_VOL20_EFFECTIVE_FROM
+    index = CALENDAR.index(holiday)
+
+    def without_holiday(market):
+        snapshot = market.snapshot
+        return market.model_copy(update={
+            "snapshot": snapshot.model_copy(update={
+                "calendar": tuple(day for day in snapshot.calendar if day != holiday),
+                "bars": tuple(bar for bar in snapshot.bars if bar.date != holiday),
+                "states": tuple(
+                    state for state in snapshot.states if state.effective_date != holiday
+                ),
+            })
+        })
+
+    skipped = daily_plan(without_holiday(market_for(index)))
+    assert skipped.status == "data_unavailable"
+    assert any("不是已核实日历中的交易日" in reason for reason in skipped.reasons)
+    following = daily_plan(without_holiday(market_for(index + 1)))
+    assert following.status in ("ready", "no_candidates")
+    assert following.strategy_version == "flag-rebound-close-v3"
 
 
 def paper_run(tmp_path, *, first_index=SIGNAL):
