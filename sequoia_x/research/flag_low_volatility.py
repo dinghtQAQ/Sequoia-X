@@ -18,12 +18,17 @@ def _score(
     signal: Signal,
     sessions: tuple[date, ...],
     bars: Mapping[tuple[str, date], DailyBar],
+    suspensions: Mapping[tuple[str, date], date],
     actions: Mapping[tuple[str, date], list[CorporateAction]],
 ) -> float | None:
     returns: list[float] = []
     previous_close = None
     for session in sessions:
-        bar = bars.get((signal.symbol, session))
+        key = (signal.symbol, session)
+        suspension_available_on = suspensions.get(key)
+        if suspension_available_on is not None and suspension_available_on <= signal.signal_date:
+            return None
+        bar = bars.get(key)
         if (
             bar is None
             or bar.status != "trading"
@@ -38,7 +43,7 @@ def _score(
         if previous_close is not None:
             multiplier = 1.0
             cash = 0.0
-            for action in actions.get((signal.symbol, session), []):
+            for action in actions.get(key, []):
                 if action.available_on <= signal.signal_date:
                     multiplier *= action.share_multiplier
                     cash += action.cash_per_share
@@ -68,12 +73,21 @@ class FlagLowVol20dPolicy(PortfolioPolicy):
         indices = {day: index for index, day in enumerate(calendar)}
         symbols = {signal.symbol for signal in signals}
         bars: dict[tuple[str, date], DailyBar] = {}
+        suspensions: dict[tuple[str, date], date] = {}
         actions: dict[tuple[str, date], list[CorporateAction]] = defaultdict(list)
         if symbols:
             bars = {
                 (bar.symbol, bar.date): bar
                 for bar in snapshot.bars
                 if bar.symbol in symbols and bar.date <= cutoff
+            }
+            suspensions = {
+                (state.symbol, state.effective_date): state.available_on
+                for state in snapshot.states
+                if state.symbol in symbols
+                and state.suspended
+                and state.effective_date <= cutoff
+                and state.available_on <= cutoff
             }
             for action in snapshot.actions:
                 if action.symbol in symbols and action.ex_date <= cutoff:
@@ -82,7 +96,7 @@ class FlagLowVol20dPolicy(PortfolioPolicy):
         for signal in signals:
             index = indices.get(signal.signal_date)
             scores[signal.signal_id] = (
-                _score(signal, calendar[index - 20 : index + 1], bars, actions)
+                _score(signal, calendar[index - 20 : index + 1], bars, suspensions, actions)
                 if index is not None and index >= 20 and signal.signal_date <= cutoff
                 else None
             )
