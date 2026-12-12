@@ -3,9 +3,15 @@ from decimal import Decimal
 
 import pytest
 
+import sequoia_x.paper.account as paper_account
 from sequoia_x.paper.models import PaperAlert, PaperDay, PaperSubmission
 from sequoia_x.planning import daily
-from sequoia_x.planning.operator_selection import FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2
+from sequoia_x.planning.operator_selection import (
+    FLAG_LOW_VOL20_EFFECTIVE_FROM,
+    FLAG_REBOUND_CLOSE_V1,
+    FLAG_REBOUND_CLOSE_V2,
+    FLAG_REBOUND_CLOSE_V3,
+)
 from sequoia_x.research.dataset import CorporateAction
 from tests.test_flag_rebound_operation import (
     CALENDAR,
@@ -20,25 +26,26 @@ from tests.test_planning import ZONE
 OTHER_SYMBOL = "600002"
 
 
-def market_history(index, first_bars, second_bars, *, actions=(), rules=None):
+def market_history(index, first_bars, second_bars, *, actions=(), rules=None, additional_bars=None):
     market = market_for(index)
     snapshot = market.snapshot
     rules = rules or {}
+    histories = {SYMBOL: first_bars, OTHER_SYMBOL: second_bars, **(additional_bars or {})}
     bars = tuple(
         bar.model_copy(update={"symbol": symbol, **changes.get(bar.date, {})})
-        for symbol, changes in ((SYMBOL, first_bars), (OTHER_SYMBOL, second_bars))
+        for symbol, changes in histories.items()
         for bar in snapshot.bars
     )
     states = tuple(
         state.model_copy(update={
             "symbol": symbol, **rules.get((symbol, state.effective_date), {})
         })
-        for symbol in (SYMBOL, OTHER_SYMBOL)
+        for symbol in histories
         for state in snapshot.states
     )
     return market.model_copy(update={
         "snapshot": snapshot.model_copy(update={
-            "manifest": snapshot.manifest.model_copy(update={"symbols": (SYMBOL, OTHER_SYMBOL)}),
+            "manifest": snapshot.manifest.model_copy(update={"symbols": tuple(histories)}),
             "bars": bars,
             "states": states,
             "actions": tuple(
@@ -49,7 +56,7 @@ def market_history(index, first_bars, second_bars, *, actions=(), rules=None):
             state.model_copy(update={
                 "symbol": symbol, **rules.get((symbol, state.effective_date), {})
             })
-            for symbol in (SYMBOL, OTHER_SYMBOL)
+            for symbol in histories
             for state in market.next_session_rules
         ),
     })
@@ -205,6 +212,118 @@ def test_paper_rejects_an_unrecognized_legacy_planner(tmp_path, monkeypatch):
     _, continued = close(account, clock, plans, advance(market, close=18.02))
     assert continued.previous_signal_plan_id is None
     assert all(item.entry_observation is None for item in continued.items)
+
+
+@pytest.mark.parametrize("rollout_delay", [0, 1])
+def test_cutover_keeps_v2_auction_and_exit_and_allocates_v3_buys_in_low_volatility_order(
+    tmp_path, monkeypatch, rollout_delay
+):
+    cutover = CALENDAR.index(FLAG_LOW_VOL20_EFFECTIVE_FROM) + rollout_delay
+    before = cutover - 1
+    momentum_day = CALENDAR[SIGNAL - 30]
+    momentum_bar = {"open": 10.01, "high": 11, "low": 10, "close": 10.01}
+    first = {
+        momentum_day: momentum_bar,
+        CALENDAR[cutover - 2]: {"volume": 100},
+        CALENDAR[before]: {"close": 18.02},
+        CALENDAR[cutover]: {"open": 17.8, "volume": 70_000},
+        CALENDAR[cutover + 1]: {"open": 19.5, "high": 19.5, "volume": 70_000},
+    }
+    other = {
+        str(600000 + number): {
+            momentum_day: momentum_bar,
+            CALENDAR[cutover - 8]: {"close": 17.51 + (7 - number) / 10},
+            CALENDAR[cutover - (1 if number % 2 else 2)]: {"volume": 100},
+            CALENDAR[cutover]: {"close": 18.02},
+            CALENDAR[cutover + 1]: {"open": 17.8, "volume": 70_000},
+        }
+        for number in range(2, 8)
+    }
+    symbols_by_rank = list(reversed(other))
+
+    def market(index):
+        return market_history(
+            index, first, other[OTHER_SYMBOL],
+            additional_bars={symbol: other[symbol] for symbol in tuple(other)[1:]},
+        )
+
+    account, clock, plans = paper_run(tmp_path, first_index=cutover - 3)
+    with monkeypatch.context() as old_installation:
+        old_installation.setattr(
+            daily, "planner_fingerprint", lambda: daily.PRE_LOW_VOL20_PLANNER
+        )
+        for module in (daily, paper_account):
+            old_installation.setattr(
+                module, "resolve_plan_strategy", lambda *_: (FLAG_REBOUND_CLOSE_V2, ())
+            )
+        for index in range(cutover - 3, before):
+            close(account, clock, plans, market(index))
+            submit(account, clock, plans, market(index))
+        _, old_plan = close(account, clock, plans, market(before))
+
+    assert old_plan.operator_reference == FLAG_REBOUND_CLOSE_V2
+    old_order, = submit(account, clock, plans, market(before)).orders
+    assert old_order.symbol == SYMBOL
+    assert old_order.strategy_version == FLAG_REBOUND_CLOSE_V2.strategy_version
+    waiting = {
+        item.signal_id for item in old_plan.items
+        if item.entry_observation and item.entry_observation.status == "waiting"
+    }
+    assert len(waiting) == 6
+
+    switched, new_plan = close(account, clock, plans, market(cutover))
+    assert new_plan.previous_signal_plan_id == old_plan.plan_id
+    assert new_plan.operator_reference == switched.operator_reference == FLAG_REBOUND_CLOSE_V3
+    assert plans.get(old_plan.plan_id).plan == old_plan
+    old_lot, = switched.lots
+    assert old_lot.strategy_version == FLAG_REBOUND_CLOSE_V2.strategy_version
+    assert old_lot.exit_targets is not None
+    confirmed = [
+        item for item in new_plan.items
+        if item.entry_observation and item.entry_observation.status == "confirmed"
+    ]
+    assert [item.symbol for item in confirmed] == symbols_by_rank
+    assert {item.signal_id for item in confirmed} == waiting
+    assert len({item.signal_date for item in confirmed}) == 2
+
+    next_market = market(cutover)
+    bad_snapshot = next_market.snapshot.model_copy(update={
+        "bars": tuple(
+            bar.model_copy(update={"close": 18})
+            if bar.symbol == OTHER_SYMBOL and bar.date == CALENDAR[cutover - 8] else bar
+            for bar in next_market.snapshot.bars
+        )
+    })
+    clock.set(CALENDAR[cutover + 1], 9)
+    alert = account.submit(plans, None, next_market.model_copy(update={"snapshot": bad_snapshot}))
+    assert isinstance(alert, PaperAlert)
+    assert alert.code == "changed_signal_input"
+
+    batch = submit(account, clock, plans, next_market)
+    sells = [
+        order for order in batch.orders
+        if order.terms.side == "sell" and order.terms.planned_quantity
+    ]
+    assert [order.exit_target_tier for order in sells] == ["lower", "upper"]
+    assert all(order.strategy_version == old_lot.strategy_version for order in sells)
+    assert [Decimal(str(order.terms.limit_price)) for order in sells] == [
+        old_lot.exit_targets.lower.limit_price, old_lot.exit_targets.upper.limit_price
+    ]
+    bought_orders = [
+        order for order in batch.orders
+        if order.terms.side == "buy" and order.terms.planned_quantity
+    ]
+    # v2 的存量仍占用一个盘前名额，这批卖出也不能预先释放该名额。
+    assert [order.symbol for order in bought_orders] == symbols_by_rank[:4]
+    assert all(
+        order.strategy_version == FLAG_REBOUND_CLOSE_V3.strategy_version for order in bought_orders
+    )
+    settled, _ = close(account, clock, plans, market(cutover + 1))
+    buy_fills = [
+        result.order.symbol for result in settled.orders
+        if result.order.terms.side == "buy" and result.fill and result.fill.quantity
+    ]
+    assert buy_fills == symbols_by_rank[:4]
 
 
 def test_ex_date_resubmits_both_tiers_from_unrounded_prices(tmp_path):

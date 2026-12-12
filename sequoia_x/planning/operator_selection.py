@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from sequoia_x.research.entry_rules import EntryRule
+from sequoia_x.research.flag_low_volatility import FlagLowVol20dPolicy
 from sequoia_x.research.portfolio import PortfolioPolicy
 from sequoia_x.research.protocol import FrozenModel, TradingPolicy
 from sequoia_x.research.replay import ExecutionPolicy, FeeSchedule
@@ -21,6 +22,7 @@ FLAG_REBOUND_SOURCE_ISSUE_18 = "https://github.com/dinghtQAQ/Sequoia-X/issues/18
 FLAG_REBOUND_SOURCE_ISSUE_19 = "https://github.com/dinghtQAQ/Sequoia-X/issues/19"
 FLAG_REBOUND_ENTRY_OBSERVATION_START = date(2026, 12, 1)
 FLAG_REBOUND_SELL_SELECTION_DATE = date(2026, 12, 7)
+FLAG_LOW_VOL20_EFFECTIVE_FROM = date(2026, 12, 14)
 
 
 class ResistanceSellRule(FrozenModel):
@@ -59,7 +61,7 @@ class OperatorPolicy(FrozenModel):
     universe_id: str
     trading: TradingPolicy
     execution: ExecutionPolicy
-    selection: PortfolioPolicy
+    selection: FlagLowVol20dPolicy | PortfolioPolicy
     entry_rule: EntryRule
     sell_rule: ResistanceSellRule | None = None
 
@@ -154,7 +156,23 @@ FLAG_REBOUND_CLOSE_V2 = OperatorReference(
 )
 FLAG_REBOUND_RESISTANCE = FLAG_REBOUND_CLOSE_V2
 
-FLAG_OPERATOR_REFERENCES = (FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2)
+_LOW_VOL_SELECTION = FlagLowVol20dPolicy(**_SELECTION.model_dump(), rule="low_vol_20d_asc")
+_POLICY_V3 = _POLICY_V2.model_copy(
+    update={
+        "effective_from": FLAG_LOW_VOL20_EFFECTIVE_FROM,
+        "strategy_version": "flag-rebound-close-v3",
+        "selection": _LOW_VOL_SELECTION,
+        "trading": _POLICY_V2.trading.model_copy(
+            update={"capacity": f"selection_policy:{_LOW_VOL_SELECTION.policy_id}"}
+        ),
+    }
+)
+FLAG_REBOUND_CLOSE_V3 = OperatorReference(
+    **_POLICY_V3.model_dump(),
+    strategy_fingerprint="sha256:" + sha256(_POLICY_V3.model_dump_json().encode()).hexdigest(),
+)
+
+FLAG_OPERATOR_REFERENCES = (FLAG_REBOUND_CLOSE_V1, FLAG_REBOUND_CLOSE_V2, FLAG_REBOUND_CLOSE_V3)
 
 
 def select_operator_reference(trading_date: date) -> OperatorReference | None:
@@ -178,26 +196,45 @@ def resolve_operator_reference(
 
 
 def operator_migration(reference: OperatorReference) -> OperatorMigration | None:
-    """识别已知 v1 -> v2 迁移；返回关系不代表历史计划要改写。"""
-    if reference.strategy_fingerprint != FLAG_REBOUND_CLOSE_V1.strategy_fingerprint:
-        return None
-    return OperatorMigration(
-        from_reference=FLAG_REBOUND_CLOSE_V1,
-        to_reference=FLAG_REBOUND_CLOSE_V2,
-        effective_from=FLAG_REBOUND_SELL_SELECTION_DATE,
-    )
+    """给出已知版本的下一次迁移，历史引用仍保留。"""
+    for previous, current in zip(FLAG_OPERATOR_REFERENCES, FLAG_OPERATOR_REFERENCES[1:]):
+        if reference == previous:
+            return OperatorMigration(
+                from_reference=previous, to_reference=current, effective_from=current.effective_from
+            )
+    return None
 
 
 def operator_transition_allowed(previous: OperatorReference, current: OperatorReference) -> bool:
-    migration = operator_migration(previous)
-    return migration is not None and current == migration.to_reference
+    return (
+        previous in FLAG_OPERATOR_REFERENCES
+        and current in FLAG_OPERATOR_REFERENCES
+        and previous.effective_from < current.effective_from
+    )
+
+
+def retained_operator_reference(
+    current: OperatorReference, strategy_version: str
+) -> OperatorReference | None:
+    """找出同一账户可继续持有、且须按原规则退出的旧版本。"""
+    return next(
+        (
+            previous
+            for previous in FLAG_OPERATOR_REFERENCES
+            if previous.strategy_version == strategy_version
+            and operator_transition_allowed(previous, current)
+        ),
+        None,
+    )
 
 
 __all__ = [
     "FLAG_OPERATOR_REFERENCES",
+    "FLAG_LOW_VOL20_EFFECTIVE_FROM",
     "FLAG_REBOUND",
     "FLAG_REBOUND_CLOSE_V1",
     "FLAG_REBOUND_CLOSE_V2",
+    "FLAG_REBOUND_CLOSE_V3",
     "FLAG_REBOUND_ENTRY_OBSERVATION_START",
     "FLAG_REBOUND_RESISTANCE",
     "FLAG_REBOUND_SELL_SELECTION_DATE",
@@ -211,5 +248,6 @@ __all__ = [
     "operator_migration",
     "operator_transition_allowed",
     "resolve_operator_reference",
+    "retained_operator_reference",
     "select_operator_reference",
 ]
